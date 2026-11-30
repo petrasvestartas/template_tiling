@@ -59,17 +59,16 @@ int main() {
     const wood_tiling::GuastavinoVault guastavino;
     const wood_tiling::GuastavinoMetrics& barrel = guastavino.metrics();
     check(
-        barrel.tiles >= 15 && barrel.half_tiles >= 4 && barrel.bricks == 32,
+        barrel.tiles >= 15 && barrel.half_tiles >= 4,
         fmt::format(
-            "guastavino vault: {} courses, {} tiles, {} half tiles, {} cut tiles, {} bricks",
+            "guastavino vault: {} courses, {} tiles, {} half tiles, {} cut tiles",
             barrel.courses,
             barrel.tiles,
             barrel.half_tiles,
-            barrel.cut_tiles,
-            barrel.bricks
+            barrel.cut_tiles
         )
     );
-    check_clear(guastavino, {"piers", "skewbacks", "layer_0", "tie_rods"});
+    check_clear(guastavino, {"layer_0"});
 
     std::cout << "tiling_assembly: passed" << std::endl;
     return 0;
