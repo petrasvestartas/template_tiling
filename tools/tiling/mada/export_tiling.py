@@ -23,6 +23,11 @@ from pictures import Layer, proj
 from export_fabrication import stud_box, profile_mesh
 
 LAYER_COLOUR = {1: (0.80, 0.45, 0.33), 2: (0.88, 0.66, 0.46), 3: (0.93, 0.80, 0.62)}
+FILL_COLOUR = (0.91, 0.63, 0.48)     # the fills in layer 1, between the ribs
+
+
+def colour(t):
+    return FILL_COLOUR if t.layer == 1 and t.region.startswith('F') else LAYER_COLOUR[t.layer]
 NURBS_KNOT_STEP = 0.10      # knot spacing (m) of the bicubic NURBS fitted to the faired surface
 
 
@@ -69,13 +74,16 @@ def boundary_loops(V, T):
     return loops
 
 
-def nurbs_iges(M, path):
+def nurbs_iges(M, path, network=None):
     fair = M['fair']
     fit = nurbs_fit(fair['V'])
     w = IgesWriter()
     w.surface(fit['nu'], fit['nv'], 3, 3, fit['ku'], fit['kv'], fit['P'])
     for L in boundary_loops(fair['V'], fair['T']):
         w.polyline(L)
+    for curves in (network or {}).values():               # the rib band borders around every fill zone
+        for C in curves:
+            w.polyline(C)
     w.write(path)
     e = np.abs(fit['err'])
     return dict(control_points=[fit['nu'], fit['nv']], knot_step=NURBS_KNOT_STEP, fit_rms_mm=float(np.sqrt(np.mean(e ** 2)) * 1000),
@@ -90,8 +98,12 @@ def prism(t):
     return V, F
 
 
-def dxf_tiles(tiles, path):
+def dxf_tiles(tiles, path, network=None):
     doc = ezdxf.new('R2018'); msp = doc.modelspace()
+    doc.layers.add('RIB_NETWORK', color=1)
+    for curves in (network or {}).values():
+        for C in curves:
+            msp.add_polyline3d([tuple(map(float, p)) for p in C], dxfattribs={'layer': 'RIB_NETWORK'})
     for L, name in tg.LAYER_NAME.items():
         doc.layers.add(f'TILES_{name.upper()}', color={1: 1, 2: 30, 3: 40}[L])
         doc.layers.add(f'TILES_{name.upper()}_CUT', color=5)
@@ -145,14 +157,14 @@ def picture_exploded(F, path):
     for L, name in tg.LAYER_NAME.items():
         for t in tiles[L]:
             V, Fc = prism(t)
-            lay[name].faces(V, Fc, LAYER_COLOUR[L], edge=0.55, jitter=0.03, seed=t.id)
+            lay[name].faces(V, Fc, colour(t), edge=0.55, jitter=0.03, seed=t.id)
     fig, ax = plt.subplots(figsize=(13, 20))
     for name in ('falsework', 'rib', 'patch', 'top'):
         lay[name].draw(ax)
     labels = {'falsework': 'falsework: planar stud walls\nunder the ribs',
-              'rib': f'layer 1, ribs: {len(tiles[1])} tiles\none tile across the rib',
-              'patch': f'layer 2, patches: {len(tiles[2])} tiles\nfills from each patch\'s low side,\nplus two rows along the border ribs',
-              'top': f'layer 3, top: {len(tiles[3])} tiles\ncourses along the free edges,\nfrom the legs over the crown'}
+              'rib': f'layer 1, ribs: {len(tiles[1])} tiles\none tile across the rib,\ncontinuous through the nodes',
+              'patch': f'layer 2: {len(tiles[2])} tiles\nevery patch filled between the rib bands,\ntwo rows along every rib',
+              'top': f'layer 3, top: {len(tiles[3])} tiles\none running bond\nfrom the wall to the far end'}
     P3 = np.vstack([t.C for t in tiles[3]])
     xs = proj(P3, 0)[:, 0].min() - 0.5
     for name, L in lay.items():
@@ -170,8 +182,12 @@ def picture_plans(F, beds, path):
         polys, fc = [], []
         for t in tiles[L]:
             P = t.centre + np.outer(t.poly[:, 0], t.t) + np.outer(t.poly[:, 1], t.g) + 0.5 * tg.TILE_T * t.n
-            polys.append(P[:, :2]); fc.append((0.55, 0.72, 0.85) if t.cut else LAYER_COLOUR[L])
+            polys.append(P[:, :2]); fc.append((0.55, 0.72, 0.85) if t.cut else colour(t))
         ax.add_collection(PolyCollection(polys, facecolors=fc, edgecolors='0.2', linewidths=0.2))
+        if L == 2:
+            for curves in F.get('network', {}).values():  # the rib network: rib band borders around each fill zone
+                for C in curves:
+                    ax.plot(C[:, 0], C[:, 1], color=(0.75, 0.1, 0.1), lw=0.8)
         ax.autoscale(); ax.set_aspect('equal')
         ax.set_title(f'layer {L} ({tg.LAYER_NAME[L]}): {len(tiles[L])} tiles, {sum(t.cut for t in tiles[L])} cut (blue)', fontsize=15)
     ax = axs[1, 1]
@@ -194,8 +210,10 @@ def export_all(F, out):
     tiles = [t for L in (1, 2, 3) for t in F['tiles'][L]]
     byname = {f'F{f}': R for f, R in F['regions'].items()}; byname['top'] = F['top']
     beds = {t.id: tg.bed_spread(byname[t.region], t) for t in tiles if t.region in byname}
-    nurbs = nurbs_iges(F['M'], os.path.join(out, 'mada_surface_nurbs.igs'))
-    dxf_tiles(tiles, os.path.join(out, 'mada_tiles_3d.dxf'))
+    network = tg.rib_network(F['M'], tg.Surface(F['M'], F['strips'])) if (tg.FILL_LAYER == 1 or tg.RIB_ALONG == 'all') else {}
+    F['network'] = network
+    nurbs = nurbs_iges(F['M'], os.path.join(out, 'mada_surface_nurbs.igs'), network)
+    dxf_tiles(tiles, os.path.join(out, 'mada_tiles_3d.dxf'), network)
     obj_tiles(tiles, os.path.join(out, 'mada_tiles.obj'))
     csv_tiles(tiles, beds, os.path.join(out, 'mada_tiles.csv'))
     picture_exploded(F, os.path.join(out, 'tiling_exploded.png'))
