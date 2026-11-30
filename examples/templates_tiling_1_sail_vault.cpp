@@ -4,17 +4,17 @@
 using namespace laika_cpp;
 using namespace wood_session;
 
-/// A thin tile vault after IW Lab: lips on the four edge arches' extrusions, then a two-layer web in rings of whole tiles.
+/// A thin tile vault after IW Lab: two-layer lips on the four edge arches' extrusions, then a two-layer web in rings.
 int main() {
 
     wood_tiling::SailVault vault;
     const wood_tiling::SailMetrics& metrics = vault.metrics();
     std::cout << fmt::format(
-                     "{} rings, {} lip tiles, {} web tiles; widest joint {:.1f} mm, widest open end {:.1f} mm",
+                     "{} rings, {} lip tiles, {} web tiles, {} cut to length; widest end left to the joints {:.1f} mm",
                      metrics.rings,
                      metrics.lip_tiles,
                      metrics.web_tiles,
-                     metrics.widest_joint,
+                     metrics.cut_tiles,
                      metrics.widest_gap
                  )
               << std::endl;
@@ -25,7 +25,7 @@ int main() {
 
 /*
 |||||||| DESCRIPTION ||||||||
-A thin tile vault after IW Lab (Al Asali, Vaults from Buildings, 2021): a room of 4200 x 3300 mm roofed by a cross vault blended with a sail vault, its sections catenaries, standing on its four corners; the four edge arches rise 420 mm, a tenth of the long side, the centre 630 mm, 0.15 of it. The lips go first: every edge arch is extruded outward, level and square to its side, two courses wide, and tiles 280 x 140 x 15 are laid along the arch on that extrusion, three layers over the long sides and five over the short ones. The web follows on the vault from the edge arches in, in two layers, in rings of courses offset from the perimeter by a tile and a 10 mm joint, each ring on the one before it, until the long sides meet and one course along the middle closes the vault. Every tile is whole: at the diagonals the courses of two sides interlock, one running through the corner and the other stopping a joint short of it, the sides changing every ring and every layer as a brick corner is bonded; a course is laid from its middle in running bond with the ring before it, its joints opened by a joint at most, and where its end has no room for a whole tile it is left open.
+A thin tile vault after IW Lab (Al Asali, Vaults from Buildings, 2021): a room of 4200 x 3300 mm roofed by a cross vault blended with a sail vault, its sections catenaries, standing on its four corners; the four edge arches rise 420 mm, a tenth of the long side, the centre 630 mm, 0.15 of it. The lips go first: every edge arch is extruded outward, level and square to its side, two courses wide, and tiles 280 x 140 x 15 are laid along the arch on that extrusion in two layers. The web follows on the vault from the edge arches in, in two layers, in rings of courses offset from the perimeter by a tile and a 10 mm joint, each ring on the one before it, until the long sides meet and one course along the middle closes the vault. At the diagonals the courses of two sides interlock, one running through the corner and the other stopping a joint short of it, the sides changing every ring and every layer as a brick corner is bonded. Every course is laid from its middle in running bond with the ring before it, whole tiles out to each end, and each end closed by a tile cut to length, so the corners are filled.
 
 |||||||| DIRECTORY ||||||||
 cd wood_research/wood

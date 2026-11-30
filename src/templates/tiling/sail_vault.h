@@ -22,17 +22,17 @@ struct SailMetrics {
     size_t rings = 0; // The web's rings.
     size_t lip_tiles = 0;
     size_t web_tiles = 0;
-    double widest_joint = 0.0; // mm, the widest joint of a course, spread a little so its whole tiles fill it.
-    double widest_gap = 0.0; // mm, the widest end of a course left open where no whole tile fits, at a band's corner.
+    size_t cut_tiles = 0; // Tiles cut to length to close a course at its ends.
+    double widest_gap = 0.0; // mm, the widest end of a course left to the joints, where less than a tile's width was left.
 };
 
 /// A thin tile vault after IW Lab: a cross vault blended with a sail vault over a rectangular room, its sections catenaries,
 /// standing on its four corners. The lips go first: every edge arch extruded outward, level and square to its side, and tiles
 /// laid along the arch on that extrusion, in layers. The web follows on the vault from the edge arches in, in rings of courses
-/// offset from the perimeter, each ring on the one before it. Every tile is whole: at the diagonals the courses of two sides
+/// offset from the perimeter, each ring on the one before it. At the diagonals the courses of two sides
 /// interlock, one side's course running through the corner and the other's stopping a joint short of it, the sides changing
 /// every ring and every layer, as a brick corner is bonded; a course is laid from its middle, each ring and each layer
-/// breaking the joints of the one before it, and where its end has no room for a whole tile, it is left open.
+/// breaking the joints of the one before it, and each end closed by a tile cut to length.
 class SailVault : public WoodSession {
 public:
     const SailGuide guide; // The room, the arches, the tile and the layers.
@@ -75,16 +75,17 @@ private:
     /// apart, until the long sides meet, where a last course along the middle closes the vault when there is room for it.
     std::vector<Ring> compute_rings();
 
-    /// Adds every ring's courses, layer by layer, every course of whole tiles interlocking at the diagonals, in the groups
+    /// Adds every ring's courses, layer by layer, its courses interlocking at the diagonals, in the groups
     /// web_<layer>.
     void add_web(const std::vector<Ring>& rings);
 
-    /// The middles of the tiles of a course total long, along it, laid from its middle: a tile on the middle when centred,
-    /// else a joint; each half closed with whole tiles, its joints spread by a joint at most, the rest left open.
-    std::vector<double> compute_course(double total, bool centred);
+    /// The tiles of a course total long, laid from its middle, as (middle along the course, length): a whole tile on the middle
+    /// when centred, else a joint, whole tiles out to each end, and each end closed by a tile cut to what is left, or by two cut
+    /// to the same length where less than a tile's width is left.
+    std::vector<std::array<double, 2>> compute_course(double total, bool centred);
 
-    /// Adds one tile: its middle at, along and up its frame (up the normal of the surface it is laid on), lifted by lift.
-    void add_tile(const Point& at, const Vector& along, const Vector& up, double lift, const std::string& name, const std::shared_ptr<TreeNode>& group);
+    /// Adds one tile length long: its middle at, along and up its frame (up the normal of the surface it is laid on), lifted by lift.
+    void add_tile(const Point& at, const Vector& along, const Vector& up, double length, double lift, const std::string& name, const std::shared_ptr<TreeNode>& group);
 };
 
 } // namespace wood_tiling
