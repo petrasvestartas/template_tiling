@@ -45,7 +45,11 @@ surface under its footprint; the remaining departure (p50 under 2 mm, p90 about 
 **Layers.** In the order the builders laid them: 1 ribs on the falsework, one tile across the rib; 2 the fills,
 each patch filled in one direction from its lowest side upward, rib to rib, and on the border ribs two rows of tiles
 along the rib (turned 90 degrees to layer 1); 3 one continuous running bond over the whole shell, its courses following
-the free edges from the legs over the crown, with a seam where courses from two edges meet. Border ribs so carry three
+the free edges from the legs over the crown, with a seam where courses from two edges meet. Where an edge turns away
+from the shell (an opening corner, a notch of the outline) each side's courses run straight on past the corner and meet
+the other side's on the mitre line, like the offsets of a polygon with mitre joins (the straight skeleton), instead of
+fanning around the corner. A seam that runs along the courses is closed the mason's way: one side's tiles stay whole
+and the other side's last course is cut lengthwise against them. Border ribs so carry three
 layers (across, along, top) and inner ribs two (across, top); over an inner rib the fills of its two patches meet at
 the rib centreline.
 

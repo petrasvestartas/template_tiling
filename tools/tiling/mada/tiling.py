@@ -68,6 +68,13 @@ TOP_SOURCE = 'edges'     # layer 3, as built (construction video): courses run a
                          # from the legs up over the crown, one field per edge chain; where two chains' courses meet (on
                          # the crown) the tiles are cut on the seam. 'wall': parallels of the wall springing only;
                          # 'outline': one field from the whole outline
+REFLEX_DEG = 30.0        # layer 3: an edge chain that turns away from the shell by more than this (an opening corner, a notch
+                         # of the outline) is split there; each side's courses run straight on past the corner and meet the
+                         # other side's on a mitre (the polygon offset with mitre joins, the straight skeleton), not in a fan
+EDGE_MIN = 0.50          # ... unless a side would be shorter than this
+SEAM_PARALLEL = 0.5      # a seam within 30 deg of the courses is closed the mason's way: the tiles of one side are laid
+                         # whole, the other side's last course is cut lengthwise against them (no sliver gap on the seam)
+EXT_LEN = 1.5            # ... and the courses are carried straight on for at most this far past the corner
 BORDER_ALONG = True      # as built: on the border ribs (shell edge, openings) layer 2 is two rows of tiles along the rib, and
                          # the patch fill stops at the rib's inner edge; on inner ribs the fills of the two patches meet on
                          # the rib centreline. So border ribs have 3 layers, inner ribs and fills 2 + the fill over them
@@ -658,6 +665,8 @@ class Region:
     def clip(self, tile):
         """Clip a tile by the cut planes of the outline samples under its footprint (the plane through a sample: a
         tile is kept on the inner side, with its whole thickness, and the setback)."""
+        if self.cell is not None:
+            self.clip_seam(tile)
         r = 0.5 * np.hypot(TILE_L, TILE_W) + 0.04
         idx = self.btree.query_ball_point(tile.centre, r)
         if not idx:
@@ -669,13 +678,11 @@ class Region:
         for i in idx[near]:
             m = self.BM[i]
             tile.clip(m, m @ self.BP[i] + self.BH[i], self.bwhy[i])
-        if self.cell is not None:
-            self.clip_seam(tile)
 
     def clip_seam(self, tile):
         """Cut a tile of edge chain `cell` on the seam to every other chain whose courses reach under its footprint: the
         seam is where both distances are equal; fit f = d_other - d_own over the footprint (linear in the tile plane) and
-        keep f >= JOINT / 2 (half a joint each side of the seam)."""
+        keep f >= JOINT / 2 (half a joint each side of the seam). On a corner's mitre f = d_own - d_other."""
         if getattr(self, 'vtree', None) is None:
             self.vtree = cKDTree(self.V)
         k = self.cell
@@ -684,11 +691,20 @@ class Region:
         dist, idx = self.vtree.query(P)
         for l in set(self.owner[idx].tolist()) - {k}:
             f = self.dk[l, idx] - self.dk[k, idx]
-            A = np.column_stack([np.ones(len(G)), G])
-            a, b, c = np.linalg.lstsq(A, f, rcond=None)[0]
+            for A, B, w in getattr(self, 'wedges', []):
+                if {A, B} == {k, l}:                   # on a corner's mitre the edge with the larger distance keeps the point
+                    f = np.where(w[idx], -f, f)
+            ok = np.isfinite(f)
+            if ok.sum() < 8:
+                continue
+            A_ = np.column_stack([np.ones(len(G)), G])[ok]
+            a, b, c = np.linalg.lstsq(A_, f[ok], rcond=None)[0]
             gn = np.hypot(b, c)
             if gn < 0.2:
                 continue
+            if k < l and abs(b) < SEAM_PARALLEL * gn:
+                continue                               # a seam along the courses: the lower edge's tile stays whole, and
+                                                       # the other edge's last course is cut against it (a closing course)
             m = b * tile.t + c * tile.g
             tile.clip(m, m @ tile.C + 0.5 * JOINT * gn - a, 'seam')
 
@@ -841,23 +857,175 @@ def shell_region(M, strips, surf, h=None, layer=3):
             on_wall = kd == 'support' and abs(p[0] - dg.WALL_X) < WALL_TOL and abs(q[0] - dg.WALL_X) < WALL_TOL
             if (TOP_SOURCE == 'wall' and on_wall) or (TOP_SOURCE == 'outline' and kd in ('edge', 'end', 'support')):
                 lines.append(np.array([p, q]))
+    meta = None
     if TOP_SOURCE == 'edges':
-        groups = [np.unique(np.concatenate([on_polyline(V2, sg) for sg in ch])) for ch in chains]
-        groups = [g for g, ch in zip(groups, chains) if sum(np.linalg.norm(sg[1] - sg[0]) for sg in ch) > 0.3]
+        edges, ends, corners = split_reflex(chains)
+        rays = [(C, u, ray_length(C, u, loops)) for (e, C, u) in ends]
+        VS = snap_to_rays(VS, T, [(C, u, L) for C, u, L in rays], h, surf)
+        V2 = VS[:, :2]
+        groups, ext_groups = [], []
+        for e, pts in enumerate(edges):
+            g = [on_polyline(V2, pts)]
+            groups.append(g[0])
+            for (ee, C, u), (_, _, L) in zip(ends, rays):
+                if ee == e and L > 0:
+                    g.append(on_polyline(V2, np.array([C, C + L * u]), tol=1e-6))
+            ext_groups.append(np.unique(np.concatenate(g)) if len(g) > 1 else None)
         src = np.unique(np.concatenate(groups))
+        meta = dict(edges=edges, ext_groups=ext_groups, ends=[(e, C, u, L) for (e, C, u), (_, _, L) in zip(ends, rays)], corners=corners)
     else:
         groups = None
         src = np.unique(np.concatenate([on_polyline(V2, s) for s in lines]))
     how = {'wall': 'parallel to the wall springing', 'outline': 'parallel to the shell edges, the openings and the springings',
-           'edges': f'along the free edges ({len(groups) if groups else 0} edge chains, seams where they meet)'}[TOP_SOURCE]
+           'edges': f'along the free edges ({len(groups) if groups else 0} edges, mitred at the opening corners, seams where they meet)'}[TOP_SOURCE]
     R = Region('top', layer, VS, T, src, JOINT if TOP_SOURCE == 'wall' else 0.0, how)
-    R.groups = groups
+    R.groups, R.edge_meta = groups, meta
     R.loops = loops
     R.set_boundary(M, surf, loops)
     return R
 
 
 # ============================================================================================== fields
+def split_reflex(chains):
+    """Split the free-edge chains (lists of plan segments, the shell on their left) at the corners where they turn away
+    from the shell (to the right) by more than REFLEX_DEG. Returns the edges (plan polylines), the corner ends
+    [(edge, corner point, direction pointing past the corner along the edge)] and the corners [(edge before, edge after,
+    corner point, direction of the edge before, direction of the edge after)]."""
+    edges, ends, corners = [], [], []
+    for ch in chains:
+        pts = [ch[0][0]] + [sg[1] for sg in ch]
+        closed = np.linalg.norm(pts[0] - pts[-1]) < 1e-9
+        if closed:
+            pts = pts[:-1]
+        n = len(pts)
+        P = np.array(pts)
+        def turn(i):                                   # signed turn at vertex i (right turn < 0), degrees
+            a, b = P[i] - P[i - 1], P[(i + 1) % n] - P[i]
+            return np.degrees(np.arctan2(dg.cross2(a, b), a @ b))
+        cand = range(n) if closed else range(1, n - 1)
+        cuts = [i for i in cand if turn(i) < -REFLEX_DEG]
+        def seg_len(a, b):                             # length of the polyline from vertex a to vertex b (along the chain)
+            idx = [(a + j) % n for j in range(((b - a) % n if closed else b - a) + 1)]
+            return arclen(P[idx])[-1], idx
+        changed = True
+        while changed and cuts:                        # merge sides shorter than EDGE_MIN: drop the gentler of their corners
+            changed = False
+            bounds = cuts if closed else [0] + cuts + [n - 1]
+            m = len(cuts) if closed else len(bounds) - 1
+            for j in range(m):
+                a, b = bounds[j], bounds[(j + 1) % len(bounds)]
+                if closed and len(cuts) == 1:
+                    break
+                if seg_len(a, b)[0] < EDGE_MIN:
+                    opts = [c for c in (a, b) if c in cuts]
+                    if opts:
+                        cuts.remove(max(opts, key=lambda c: turn(c)))
+                        changed = True
+                        break
+        if not cuts:
+            edges.append(np.vstack([P, P[:1]]) if closed else P)
+            continue
+        bounds = cuts + [cuts[0]] if closed else [0] + cuts + [n - 1]
+        first = len(edges)
+        for j in range(len(bounds) - 1):
+            a, b = bounds[j], bounds[j + 1]
+            idx = [(a + i) % n for i in range(((b - a) % n or n) + 1)] if closed else list(range(a, b + 1))
+            edges.append(P[idx])
+        k = len(edges) - first
+        for j in range(k):
+            e = first + j
+            E = edges[e]
+            if closed or j > 0:                        # starts at a cut corner
+                ends.append((e, E[0], unit(np.append(E[0] - E[1], 0.0))[:2]))
+            if closed or j < k - 1:                    # ends at a cut corner
+                ends.append((e, E[-1], unit(np.append(E[-1] - E[-2], 0.0))[:2]))
+                nxt = first + (j + 1) % k
+                corners.append((e, nxt, E[-1].copy(), unit(np.append(E[-1] - E[-2], 0.0))[:2],
+                                unit(np.append(edges[nxt][1] - edges[nxt][0], 0.0))[:2]))
+    return edges, ends, corners
+
+
+def ray_length(C, u, loops):
+    """How far the plan ray C + s u runs inside the shell (to the first outline segment it meets), at most EXT_LEN."""
+    best = EXT_LEN
+    for P, kinds, owner in loops:
+        A, B = P, np.roll(P, -1, axis=0)
+        for a, b in zip(A, B):
+            if min(np.linalg.norm(a - C), np.linalg.norm(b - C)) < 1e-7:
+                continue
+            M2 = np.column_stack([u, a - b])
+            det = np.linalg.det(M2)
+            if abs(det) < 1e-12:
+                continue
+            s_, t_ = np.linalg.solve(M2, a - C)
+            if s_ > 1e-6 and -1e-9 <= t_ <= 1 + 1e-9:
+                best = min(best, s_)
+    return max(best - 0.5 * JOINT, 0.0)
+
+
+def snap_to_rays(VS, T, rays, h, surf):
+    """Move the mesh vertices next to each corner ray onto it (plan), so the ray is a clean source line; boundary vertices
+    stay, and a move that would fold a triangle is undone."""
+    V = VS.copy()
+    E = np.sort(np.vstack([T[:, [0, 1]], T[:, [1, 2]], T[:, [2, 0]]]), axis=1)
+    Eu, cnt = np.unique(E, axis=0, return_counts=True)
+    bnd = np.zeros(len(V), bool); bnd[Eu[cnt == 1].ravel()] = True
+    moved = {}
+    for C, u, L in rays:
+        if L <= 0:
+            continue
+        D = V[:, :2] - C
+        s_ = D @ u
+        off = D @ np.array([-u[1], u[0]])
+        near = np.where((s_ > 0.25 * h) & (s_ < L) & (np.abs(off) < 0.45 * h) & ~bnd)[0]
+        for i in near:
+            if i in moved:
+                continue
+            moved[i] = V[i, :2].copy()
+            V[i, :2] = C + s_[i] * u
+    if moved:
+        idx = np.array(list(moved))
+        V[idx, 2] = surf.z(V[idx, :2])
+    for _ in range(5):
+        a = dg.cross2(V[T[:, 1], :2] - V[T[:, 0], :2], V[T[:, 2], :2] - V[T[:, 0], :2])
+        a0 = dg.cross2(VS[T[:, 1], :2] - VS[T[:, 0], :2], VS[T[:, 2], :2] - VS[T[:, 0], :2])
+        bad = np.where((np.sign(a) != np.sign(a0)) | (np.abs(a) < 1e-3 * np.abs(a0)))[0]
+        if not len(bad):
+            break
+        for i in np.unique(T[bad]):
+            if i in moved:
+                V[i] = VS[i]
+                moved.pop(i)
+    return V
+
+
+def edge_ownership(R, D, E):
+    """Which edge's courses cover each vertex. D[e]: distance from edge e; E[e]: distance from edge e carried straight on
+    past its corner ends (None without such ends). Every vertex goes to the nearest edge (D), except in the wedge past a
+    corner, between the two edges carried on: there the edges compete with E, and the one with the LARGER distance takes
+    the vertex. So the courses of both edges run straight on to the corner's mitre line (the bisector), as in the straight
+    skeleton, instead of fanning around the corner point. Returns the course field of every edge (D, with E in its
+    wedges) and the owner of every vertex."""
+    X = R.S[:, :2]
+    F = D.copy()
+    meta = R.edge_meta
+    R.wedges = []
+    for A, B, C, tA, tB in meta['corners']:
+        if E[A] is None or E[B] is None:
+            continue
+        r = X - C
+        L = max([L for e, CC, u, L in meta['ends'] if e in (A, B) and np.linalg.norm(CC - C) < 1e-9] + [0.0])
+        w = (r @ tA >= 0) & (r @ tB <= 0) & (np.linalg.norm(r, axis=1) < L + 0.3)
+        F[A, w], F[B, w] = E[A][w], E[B][w]
+        R.wedges.append((A, B, w))
+    cand = F.copy()
+    for A, B, w in R.wedges:
+        a_wins = F[A] >= F[B]
+        cand[B, w & a_wins] = np.inf
+        cand[A, w & ~a_wins] = np.inf
+    return F, cand.argmin(0)
+
+
 def heat_field(R):
     """Geodesic distance on the layer mid-surface from the source vertices: the heat method on the intrinsic Delaunay
     triangulation (CGAL Heat_method_3 with Intrinsic_Delaunay; compas_cgal binds only the direct mode, which fails on the
@@ -865,8 +1033,13 @@ def heat_field(R):
     10 m long, the heat dies out after about 7 m on its 20 mm mesh)."""
     if getattr(R, 'groups', None):
         D = np.array([geodesic.heat_idt_far(R.V, R.T, g, log=print)[0] for g in R.groups])
-        R.dk, R.owner = D, D.argmin(0)
-        d = D.min(0)
+        if getattr(R, 'edge_meta', None):
+            E = [None if g is None else geodesic.heat_idt_far(R.V, R.T, g, log=print)[0] for g in R.edge_meta['ext_groups']]
+            D, R.owner = edge_ownership(R, D, E)
+        else:
+            R.owner = D.argmin(0)
+        R.dk = D
+        d = D[R.owner, np.arange(D.shape[1])]
     else:
         d, R.heat_stages = geodesic.heat_idt_far(R.V, R.T, R.src, log=print)
     R.d = d
