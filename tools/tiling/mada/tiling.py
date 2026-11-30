@@ -44,6 +44,7 @@ TILE_L, TILE_W, TILE_T = dg.TILE_L, dg.TILE_W, dg.TILE_T
 JOINT, BED = dg.JOINT, dg.BED
 JOINT_MIN = 0.005        # smallest joint accepted between two tiles of one layer (the mortar takes 5-15 mm)
 BED_MIN = 0.005          # smallest mortar bed accepted between two layers
+LIFT_MAX = 0.020         # a tile clashing with the layer below is lifted (thicker bed) up to this much, else cut
 JOINT_MAX = 0.015        # widest joint used to share out a short leftover along a rib
 PIECE_MIN_W = 0.020      # a cut tile narrower than this is left out (spot closed on site)
 PIECE_MIN_AREA = 0.20    # ... or smaller than this fraction of a full tile
@@ -1726,9 +1727,13 @@ def check_and_repair(tiles, max_rounds=8, log=print):
                 touched.add(i if cut is A else j)
             else:
                 lo, up = (A, Bt) if A.layer < Bt.layer else (Bt, A)
-                up.lift += min_lift(lo, up) + 2e-4
-                if 'lifted' not in up.notes:
-                    up.notes.append('lifted')
+                dz = min_lift(lo, up)
+                if up.lift + dz > LIFT_MAX:            # a bed this thick is not mortar any more: cut the tile instead
+                    repair_in_layer(lo, up, lo.vertices(), up.vertices())
+                else:
+                    up.lift += dz + 2e-4
+                    if 'lifted' not in up.notes:
+                        up.notes.append('lifted')
                 touched.add(i if up is A else j)
     return [t for t in tiles if t.ok_size()], history
 
