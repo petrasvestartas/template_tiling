@@ -242,7 +242,7 @@ void GuastavinoVault::add_tiles(const std::vector<std::vector<Course>>& courses)
         }
     }
 
-    _metrics.thinnest_bed = std::numeric_limits<double>::infinity();
+    _metrics.thinnest_bed = courses.size() > 1 ? std::numeric_limits<double>::infinity() : 0.0;
     for (size_t layer = 1; layer < courses.size(); layer++)
         _metrics.thinnest_bed = std::min(_metrics.thinnest_bed, lowest[layer] - highest[layer - 1]);
 }

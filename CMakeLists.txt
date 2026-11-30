@@ -1,4 +1,4 @@
-# template_tiling: Tiling: the oculus vault in patches of one standard tile, a template of wood (https://github.com/petrasvestartas/wood).
+# template_tiling: Tiling: thin tile vaults, a sail vault and a barrel, a template of wood (https://github.com/petrasvestartas/wood).
 #
 # Built two ways:
 #   - inside wood, as the submodule wood/templates/tiling: wood is configured already and builds this
@@ -44,7 +44,7 @@ endif()
 # ═══════════════════════════════════════════════════════════════════════════
 # Headers are included from this repository's root, as `src/templates/tiling/...`, the same path as inside wood.
 add_library(template_tiling STATIC
-    src/templates/tiling/tiling.cpp
+    src/templates/tiling/sail_vault.cpp
     src/templates/tiling/guastavino_vault.cpp
 )
 target_include_directories(template_tiling PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
@@ -66,7 +66,7 @@ endif()
 # Examples
 # ═══════════════════════════════════════════════════════════════════════════
 set(TEMPLATE_TILING_EXAMPLES
-    templates_tiling_1_oculus_vault
+    templates_tiling_1_sail_vault
     templates_tiling_2_guastavino_vault
 )
 foreach(example IN LISTS TEMPLATE_TILING_EXAMPLES)

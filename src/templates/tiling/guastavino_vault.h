@@ -23,7 +23,7 @@ struct GuastavinoMetrics {
     size_t bricks = 0; // Of the piers, without the skewbacks.
     double radius = 0.0; // mm, of the intrados.
     double springing_degrees = 0.0; // The intrados' slope at the springing.
-    double thinnest_bed = 0.0; // mm, between the highest corner of a tile and the lowest of the layer over it.
+    double thinnest_bed = 0.0; // mm, between the highest corner of a tile and the lowest of the layer over it; 0 for one layer.
 };
 
 /// A simple Guastavino vault: a shallow barrel of thin tiles laid flat in layers, each course one tile wide and parallel to
