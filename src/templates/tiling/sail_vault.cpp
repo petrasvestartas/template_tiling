@@ -17,11 +17,9 @@ SailVault::SailVault(const SailGuide& guide, const std::string& name)
     // lips: every edge arch extruded outward, its tiles laid along the arch on the extrusion, in layers
     add_lips();
 
-    // rings: the web's rings, a tile and a joint apart from a joint inside the edge arches in, measured along the vault
-    const std::vector<Ring> rings = compute_rings();
-
-    // web: ring by ring on the vault, every course of whole tiles interlocking at the diagonals
-    add_web(rings);
+    // web: layer by layer, each in rings offset from the edge arches, the second layer's tiles turned square to the first's, its
+    // courses interlocking at the diagonals
+    add_web();
 }
 
 const SailMetrics& SailVault::metrics() const {
@@ -120,17 +118,17 @@ void SailVault::add_lips() {
         for (int course = 0; course < guide.lip_courses; course++) {
             const double offset = guide.joint + course * module + 0.5 * guide.tile_width;
             for (int layer = 0; layer < side.layers; layer++) {
-                const std::vector<double> middles = compute_course(arc.back(), (course + layer) % 2 == 0);
-                for (size_t n = 0; n < middles.size(); n++) {
-                    const size_t k = std::clamp(static_cast<size_t>(std::upper_bound(arc.begin(), arc.end(), middles[n]) - arc.begin()), size_t(1), arc.size() - 1);
-                    const double share = (middles[n] - arc[k - 1]) / (arc[k] - arc[k - 1]);
+                const std::vector<std::array<double, 2>> tiles = compute_course(arc.back(), (course + layer) % 2 == 0, guide.tile_length);
+                for (size_t n = 0; n < tiles.size(); n++) {
+                    const size_t k = std::clamp(static_cast<size_t>(std::upper_bound(arc.begin(), arc.end(), tiles[n][0]) - arc.begin()), size_t(1), arc.size() - 1);
+                    const double share = (tiles[n][0] - arc[k - 1]) / (arc[k] - arc[k - 1]);
                     const double t = side.span * ((static_cast<double>(k - 1) + share) / steps - 0.5);
                     const double rise = guide.edge_rise * catenary(2.0 * t / side.span);
                     const double slope = guide.edge_rise * catenary_slope(2.0 * t / side.span) * 2.0 / side.span;
                     const Point at = Point(0.0, 0.0, rise) + side.along * t + side.outward * (side.edge + offset);
                     const Vector along = (side.along + Vector(0.0, 0.0, slope)).normalized();
                     const Vector up = (Vector(0.0, 0.0, 1.0) - side.along * slope).normalized();
-                    add_tile(at, along, up, layer * (guide.tile_thickness + guide.bed), fmt::format("lip_{}_{}_{}_{}", side.name, course, layer, n), lips);
+                    add_tile(at, along, up, tiles[n][1], guide.tile_width, layer * (guide.tile_thickness + guide.bed), fmt::format("lip_{}_{}_{}_{}", side.name, course, layer, n), lips);
                     _metrics.lip_tiles++;
                 }
             }
@@ -138,7 +136,7 @@ void SailVault::add_lips() {
     }
 }
 
-std::vector<Ring> SailVault::compute_rings() {
+std::vector<Ring> SailVault::compute_rings(double band) {
 
     // the middle sections from the edges in, as arc length to the distance from the middle: y on x 0, x on y 0
     const int steps = 4000;
@@ -161,17 +159,17 @@ std::vector<Ring> SailVault::compute_rings() {
     };
 
     std::vector<Ring> rings;
-    const double module = guide.tile_width + guide.joint;
+    const double module = band + guide.joint;
     for (size_t k = 0;; k++) {
         Ring ring;
         ring.long_out = inward(long_arc, 0.5 * guide.width, guide.joint + k * module);
-        ring.long_in = inward(long_arc, 0.5 * guide.width, guide.joint + k * module + guide.tile_width);
+        ring.long_in = inward(long_arc, 0.5 * guide.width, guide.joint + k * module + band);
         ring.short_out = inward(short_arc, 0.5 * guide.length, guide.joint + k * module);
-        ring.short_in = inward(short_arc, 0.5 * guide.length, guide.joint + k * module + guide.tile_width);
+        ring.short_in = inward(short_arc, 0.5 * guide.length, guide.joint + k * module + band);
 
         // the long sides meet: one course along the middle closes the vault when there is room for it
         if (ring.long_in < 0.5 * guide.joint) {
-            if (ring.long_out >= 0.5 * guide.tile_width) {
+            if (ring.long_out >= 0.5 * band) {
                 ring.closing = true;
                 rings.push_back(ring);
             }
@@ -179,19 +177,17 @@ std::vector<Ring> SailVault::compute_rings() {
         }
         rings.push_back(ring);
     }
-    _metrics.rings = rings.size();
-
     return rings;
 }
 
-void SailVault::add_web(const std::vector<Ring>& rings) {
+void SailVault::add_web() {
 
     std::vector<std::shared_ptr<TreeNode>> webs;
     for (int layer = 0; layer < guide.web_layers; layer++)
         webs.push_back(add_group(fmt::format("web_{}", layer)));
 
-    // one course along a line of the plan, its tiles flat on the vault at their middles
-    const auto course = [&](const Point& from, const Point& to, double lift, bool centred, const std::string& name, const std::shared_ptr<TreeNode>& group) {
+    // one course along a line of the plan, its tiles flat on the vault at their middles, `along` long on it and `across` wide
+    const auto course = [&](const Point& from, const Point& to, double lift, bool centred, double along_size, double across_size, const std::string& name, const std::shared_ptr<TreeNode>& group) {
         const int steps = 400;
         std::vector<Point> line;
         std::vector<double> arc = {0.0};
@@ -203,107 +199,124 @@ void SailVault::add_web(const std::vector<Ring>& rings) {
             if (k > 0)
                 arc.push_back(arc.back() + line[k].distance(line[k - 1]));
         }
-        const std::vector<double> middles = compute_course(arc.back(), centred);
-        for (size_t n = 0; n < middles.size(); n++) {
-            const size_t k = std::clamp(static_cast<size_t>(std::upper_bound(arc.begin(), arc.end(), middles[n]) - arc.begin()), size_t(1), arc.size() - 1);
-            const double share = (middles[n] - arc[k - 1]) / (arc[k] - arc[k - 1]);
+        const std::vector<std::array<double, 2>> tiles = compute_course(arc.back(), centred, along_size);
+        for (size_t n = 0; n < tiles.size(); n++) {
+            const size_t k = std::clamp(static_cast<size_t>(std::upper_bound(arc.begin(), arc.end(), tiles[n][0]) - arc.begin()), size_t(1), arc.size() - 1);
+            const double share = (tiles[n][0] - arc[k - 1]) / (arc[k] - arc[k - 1]);
             const Point on = line[k - 1] + (line[k] - line[k - 1]) * share;
             const Vector up = normal(on[0], on[1]);
             Vector along = line[k] - line[k - 1];
             along = (along - up * along.dot(up)).normalized();
-            add_tile(on, along, up, lift, fmt::format("{}_{}", name, n), group);
+            add_tile(on, along, up, tiles[n][1], across_size, lift, fmt::format("{}_{}", name, n), group);
             _metrics.web_tiles++;
         }
     };
 
-    for (size_t r = 0; r < rings.size(); r++) {
-        const Ring& ring = rings[r];
-        for (int layer = 0; layer < guide.web_layers; layer++) {
-            const std::shared_ptr<TreeNode>& group = webs[static_cast<size_t>(layer)];
-            const double lift = layer * (guide.tile_thickness + guide.bed);
-            const bool centred = (r + static_cast<size_t>(layer)) % 2 == 0;
+    for (int layer = 0; layer < guide.web_layers; layer++) {
+        const std::shared_ptr<TreeNode>& group = webs[static_cast<size_t>(layer)];
+        const double lift = layer * (guide.tile_thickness + guide.bed);
+
+        // the first layer's tiles along the rings, the next one's turned square to them: its rings a tile long wide
+        const bool turned = layer % 2 == 1;
+        const double band = turned ? guide.tile_length : guide.tile_width;
+        const double along_size = turned ? guide.tile_width : guide.tile_length;
+        const std::vector<Ring> rings = compute_rings(band);
+        if (layer == 0)
+            _metrics.rings = rings.size();
+
+        for (size_t r = 0; r < rings.size(); r++) {
+            const Ring& ring = rings[r];
+            const bool centred = r % 2 == 0;
 
             // the closing course along the middle, between the short sides' last courses
             if (ring.closing) {
-                course(Point(-ring.short_out, 0.0, 0.0), Point(ring.short_out, 0.0, 0.0), lift, centred, fmt::format("web_{}_middle_{}", r, layer), group);
+                course(Point(-ring.short_out, 0.0, 0.0), Point(ring.short_out, 0.0, 0.0), lift, centred, along_size, band, fmt::format("web_{}_middle_{}", r, layer), group);
                 continue;
             }
 
             // the long sides and the short sides run through the corners in turn, ring by ring and layer by layer
             const bool long_through = (r + static_cast<size_t>(layer)) % 2 == 0;
 
-            // the long sides' courses along x, to the short sides' outer edge, or a joint short of their inner one
-            const double long_reach = long_through ? ring.short_out : ring.short_in - guide.joint;
+            // the long sides' courses along x, to a joint short of the short sides' outer edge, or of their inner one
+            const double long_reach = (long_through ? ring.short_out : ring.short_in) - guide.joint;
             const double long_middle = 0.5 * (ring.long_out + ring.long_in);
-            course(Point(-long_reach, long_middle, 0.0), Point(long_reach, long_middle, 0.0), lift, centred, fmt::format("web_{}_north_{}", r, layer), group);
-            course(Point(long_reach, -long_middle, 0.0), Point(-long_reach, -long_middle, 0.0), lift, centred, fmt::format("web_{}_south_{}", r, layer), group);
+            course(Point(-long_reach, long_middle, 0.0), Point(long_reach, long_middle, 0.0), lift, centred, along_size, band, fmt::format("web_{}_north_{}", r, layer), group);
+            course(Point(long_reach, -long_middle, 0.0), Point(-long_reach, -long_middle, 0.0), lift, centred, along_size, band, fmt::format("web_{}_south_{}", r, layer), group);
 
             // the short sides' courses along y, the same way
-            const double short_reach = long_through ? ring.long_in - guide.joint : ring.long_out;
+            const double short_reach = (long_through ? ring.long_in : ring.long_out) - guide.joint;
             const double short_middle = 0.5 * (ring.short_out + ring.short_in);
-            course(Point(short_middle, -short_reach, 0.0), Point(short_middle, short_reach, 0.0), lift, centred, fmt::format("web_{}_east_{}", r, layer), group);
-            course(Point(-short_middle, short_reach, 0.0), Point(-short_middle, -short_reach, 0.0), lift, centred, fmt::format("web_{}_west_{}", r, layer), group);
+            course(Point(short_middle, -short_reach, 0.0), Point(short_middle, short_reach, 0.0), lift, centred, along_size, band, fmt::format("web_{}_east_{}", r, layer), group);
+            course(Point(-short_middle, short_reach, 0.0), Point(-short_middle, -short_reach, 0.0), lift, centred, along_size, band, fmt::format("web_{}_west_{}", r, layer), group);
         }
     }
 }
 
-std::vector<double> SailVault::compute_course(double total, bool centred) {
+std::vector<std::array<double, 2>> SailVault::compute_course(double total, bool centred, double whole) {
 
-    const double whole = guide.tile_length;
+    const double shortest = 0.5 * whole; // A cut tile shorter than this is not laid: its joints take the rest.
     const double reach = 0.5 * total;
-    if (total < whole) {
-        _metrics.widest_gap = std::max(_metrics.widest_gap, total);
-        return {};
+
+    // a course too short for a whole tile is one tile cut to it
+    if (total < whole + 2.0 * guide.joint) {
+        if (total - 2.0 * guide.joint < shortest) {
+            _metrics.widest_gap = std::max(_metrics.widest_gap, total);
+            return {};
+        }
+        _metrics.cut_tiles++;
+        return {{reach, total - 2.0 * guide.joint}};
     }
 
-    // a tile on the middle, else a joint; with no room for a tile either side of the joint, a tile on the middle after all
-    if (!centred && 0.5 * guide.joint + whole > reach)
-        centred = true;
-
-    // whole tiles out to each end, the joints spread by a joint at most, the rest left open at the end
+    // a tile on the middle, else a joint; whole tiles out to each end
+    std::vector<double> lengths;
     double edge = centred ? 0.5 * whole : -0.5 * guide.joint;
-    int count = 0;
-    while (edge + guide.joint + whole <= reach) {
+    while (edge + guide.joint + whole <= reach - guide.joint) {
         edge += guide.joint + whole;
-        count++;
+        lengths.push_back(whole);
     }
-    const double spread = count > 0 ? std::min((reach - edge) / count, guide.joint) : 0.0;
-    _metrics.widest_joint = std::max(_metrics.widest_joint, guide.joint + spread);
-    _metrics.widest_gap = std::max(_metrics.widest_gap, reach - edge - count * spread);
 
-    std::vector<double> middles;
+    // each end closed by a tile cut to what is left when that stays a tile, three quarters of one at least; less is spread over
+    // the half's joints, a joint more at most, so no square piece is laid; a short course too far for that takes the cut tile
+    const double rest = reach - edge - 2.0 * guide.joint;
+    double spread = 0.0;
+    if (rest >= 0.75 * whole || (rest >= shortest && rest > guide.joint * lengths.size())) {
+        lengths.push_back(rest);
+        _metrics.cut_tiles += 2;
+    } else if (!lengths.empty()) {
+        spread = std::min((rest + guide.joint) / static_cast<double>(lengths.size()), guide.joint);
+        _metrics.widest_gap = std::max(_metrics.widest_gap, rest + guide.joint - spread * lengths.size());
+    }
+
+    std::vector<std::array<double, 2>> tiles;
     if (centred)
-        middles.push_back(reach);
+        tiles.push_back({reach, whole});
     double at = centred ? 0.5 * whole : -0.5 * guide.joint;
-    for (int n = 0; n < count; n++) {
+    for (const double length : lengths) {
         at += guide.joint + spread;
-        middles.push_back(reach + at + 0.5 * whole);
-        middles.push_back(reach - at - 0.5 * whole);
-        at += whole;
+        tiles.push_back({reach + at + 0.5 * length, length});
+        tiles.push_back({reach - at - 0.5 * length, length});
+        at += length;
     }
 
-    return middles;
+    return tiles;
 }
 
-void SailVault::add_tile(const Point& at, const Vector& along, const Vector& up, double lift, const std::string& name, const std::shared_ptr<TreeNode>& group) {
+void SailVault::add_tile(const Point& at, const Vector& along, const Vector& up, double length, double width, double lift, const std::string& name, const std::shared_ptr<TreeNode>& group) {
 
     const Vector across = up.cross(along);
     const Point middle = at + up * lift;
-    const Vector half_length = along * (0.5 * guide.tile_length);
-    const Vector half_width = across * (0.5 * guide.tile_width);
+    const Vector half_length = along * (0.5 * length);
+    const Vector half_width = across * (0.5 * width);
     const Vector thickness = up * guide.tile_thickness;
-    const std::vector<Point> points = {
+    // a solid between its bottom and top loops, a BRep as every block is, so the viewer outlines it as a solid
+    const Polyline bottom = Polyline({
         middle - half_length - half_width,
         middle + half_length - half_width,
         middle + half_length + half_width,
         middle - half_length + half_width,
-        middle - half_length - half_width + thickness,
-        middle + half_length - half_width + thickness,
-        middle + half_length + half_width + thickness,
-        middle - half_length + half_width + thickness,
-    };
-    const Mesh tile = Mesh::from_vertices_and_faces(points, {{3, 2, 1, 0}, {4, 5, 6, 7}, {0, 1, 5, 4}, {1, 2, 6, 5}, {2, 3, 7, 6}, {3, 0, 4, 7}});
-    add(std::make_shared<NodeBlockElement>(tile, name), group);
+    }).closed();
+    const Polyline top = bottom.translated(thickness);
+    add(std::make_shared<NodeBlockElement>(std::vector<Polyline>{bottom, top}, name), group);
 }
 
 } // namespace wood_tiling

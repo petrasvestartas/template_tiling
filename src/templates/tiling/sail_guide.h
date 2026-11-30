@@ -25,8 +25,8 @@ struct SailGuide {
     double bed = 10.0; // Of mortar between two layers.
 
     int lip_courses = 2; // How wide the lips are, in courses: about a tenth of the short side.
-    int long_lip_layers = 3; // Of the lips over the long sides.
-    int short_lip_layers = 5; // Of the lips over the short sides.
+    int long_lip_layers = 2; // Of the lips over the long sides.
+    int short_lip_layers = 2; // Of the lips over the short sides.
     int web_layers = 2; // Of the web, each breaking the joints of the one under it.
 };
 

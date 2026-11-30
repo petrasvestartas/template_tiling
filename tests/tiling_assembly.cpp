@@ -34,17 +34,17 @@ static void check_clear(const WoodSession& session, const std::vector<std::strin
 /// The tiled vaults: their tiles counted, no two solids clash.
 int main() {
 
-    // The tile vault after IW Lab: lips on the edge arches' extrusions, a two-layer web of whole tiles, no two tiles clash
+    // The tile vault after IW Lab: two-layer lips, a two-layer web, its second layer turned square to the first, no clash
     const wood_tiling::SailVault sail;
     const wood_tiling::SailMetrics& vault = sail.metrics();
     check(
-        vault.rings > 8 && vault.lip_tiles > 100 && vault.web_tiles > 300 && vault.widest_joint <= 2.0 * sail.guide.joint + 1e-6,
+        vault.rings > 8 && vault.lip_tiles > 100 && vault.web_tiles > 300 && vault.widest_gap < sail.guide.tile_width + 2.0 * sail.guide.joint,
         fmt::format(
-            "tile vault: {} rings, {} lip and {} web tiles, widest joint {:.1f} mm, widest open end {:.1f} mm",
+            "tile vault: {} rings, {} lip and {} web tiles, {} cut to length, widest end left to the joints {:.1f} mm",
             vault.rings,
             vault.lip_tiles,
             vault.web_tiles,
-            vault.widest_joint,
+            vault.cut_tiles,
             vault.widest_gap
         )
     );
@@ -63,7 +63,7 @@ int main() {
             barrel.cut_tiles
         )
     );
-    check_clear(guastavino, {"layer_0"});
+    check_clear(guastavino, {"layer_0", "layer_1"});
 
     std::cout << "tiling_assembly: passed" << std::endl;
     return 0;
