@@ -4,20 +4,18 @@
 using namespace laika_cpp;
 using namespace wood_session;
 
-/// A sail vault of thin tiles: lips along the four edge arches, then rings offset from the perimeter up to the crown.
+/// A thin tile vault after IW Lab: lips along the four edge arches, then a two-layer web in rings of whole tiles.
 int main() {
 
     wood_tiling::SailVault vault;
     const wood_tiling::SailMetrics& metrics = vault.metrics();
     std::cout << fmt::format(
-                     "radius {:.0f} mm, crown {:.0f} mm; {} rings, {} lip tiles; {} whole and {} cut tiles, {} pieces left out",
-                     metrics.radius,
-                     metrics.crown,
+                     "{} rings, {} lip tiles, {} web tiles, {} halves; widest joint {:.1f} mm",
                      metrics.rings,
                      metrics.lip_tiles,
-                     metrics.tiles,
-                     metrics.cut_tiles,
-                     metrics.left_out
+                     metrics.web_tiles,
+                     metrics.half_tiles,
+                     metrics.widest_joint
                  )
               << std::endl;
     vault.pb_dump(pb_path("live"));
@@ -27,7 +25,7 @@ int main() {
 
 /*
 |||||||| DESCRIPTION ||||||||
-A sail vault of thin tiles after the vaults of IW Lab (Al Asali, Vaults from Buildings, 2021): a square room of 2400 mm roofed by part of a dome, the sphere through four edge arches with a rise of a tenth of the side, standing on its four corners, its crown a fifth of the side over them. The edge arches are laid first, the lips: a band of tiles 280 x 140 x 15 along each arch. The vault is filled from them inward in rings, every course offset from the perimeter by a tile and a 10 mm joint, laid along the four sides and mitred at the diagonals, in running bond from ring to ring, up to the crown. Every tile is flat, tangent to the dome at its middle, and cut to its ring, its side and the ground.
+A thin tile vault after IW Lab (Al Asali, Vaults from Buildings, 2021): a room of 4200 x 3300 mm roofed by a cross vault blended with a sail vault, its sections catenaries, standing on its four corners; the four edge arches rise 420 mm, a tenth of the long side, the centre 630 mm, 0.15 of it. The edge arches go first, the lips: two courses of tiles 280 x 140 x 15 along each arch, in three layers over the long sides and five over the short ones. The web follows in two layers, in rings of courses offset from the perimeter by a tile and a 10 mm joint, each ring resting on the one before it, until the long sides meet and one course along the middle closes the vault. No tile is cut: at the diagonals the courses of two sides interlock, one running through the corner and the other stopping a joint short of it, the sides changing every ring and every layer as a brick corner is bonded; a course closes with a half tile and its joints spread. Each layer breaks the joints of the one under it along the courses.
 
 |||||||| DIRECTORY ||||||||
 cd wood_research/wood
