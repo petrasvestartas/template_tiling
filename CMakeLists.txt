@@ -45,6 +45,7 @@ endif()
 # Headers are included from this repository's root, as `src/templates/tiling/...`, the same path as inside wood.
 add_library(template_tiling STATIC
     src/templates/tiling/tiling.cpp
+    src/templates/tiling/guastavino_vault.cpp
 )
 target_include_directories(template_tiling PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(template_tiling PUBLIC $<COMPILE_ONLY:wood_core>)
@@ -66,6 +67,7 @@ endif()
 # ═══════════════════════════════════════════════════════════════════════════
 set(TEMPLATE_TILING_EXAMPLES
     templates_tiling_1_oculus_vault
+    templates_tiling_2_guastavino_vault
 )
 foreach(example IN LISTS TEMPLATE_TILING_EXAMPLES)
     ADD_EXE(${example} examples/${example}.cpp)
