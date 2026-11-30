@@ -73,6 +73,9 @@ TOP_SOURCE = 'cross'     # petras 2026-11-30: turned 90 deg against 'wall'. Was:
                          # from the legs up over the crown, one field per edge chain; where two chains' courses meet (on
                          # the crown) the tiles are cut on the seam. 'wall': parallels of the wall springing only;
                          # 'outline': one field from the whole outline
+SECTION_ITERS = 3
+TOP_COURSES = 'sections'  # petras 23:33 CET: the top courses as plain offsets (sections square to the wall), borders cut;
+                         # 'geodesic': geodesic parallels of the line (wrapped around the openings, kinked behind them)
 KNOTS = True             # petras: every node a knot, a few tiles mortared together, cut to the node polygon
 EXT_END = 0.30           # courses run on this far past their ends at the outline (then cut to it)
 REFLEX_CUT = 15.0        # an outline corner turning inward by more than this is cut around (the tile becomes an L)
@@ -907,20 +910,21 @@ class Region:
         if self.cell is not None:
             self.clip_seam(tile)
         r = 0.5 * np.hypot(TILE_L, TILE_W) + 0.04
-        idx = self.btree.query_ball_point(tile.centre, r)
+        c0 = tile.C - OFFSET[tile.layer] * tile.n          # the tile's foot on S: the outline samples are on S
+        idx = self.btree.query_ball_point(c0, r)
         if not idx:
             self.drop_over_opening(tile)
             return tile
         idx = np.array(idx)
-        D = self.BP[idx] - tile.centre
+        D = self.BP[idx] - c0
         x, y, z = D @ tile.t, D @ tile.g, D @ tile.n
         near = (np.abs(x) <= TILE_L / 2 + 0.02) & (np.abs(y) <= TILE_W / 2 + 0.02) & (np.abs(z) <= 0.12)
         idx = idx[near]
         corner = None
         if self.rtree is not None and len(idx):
-            jj = self.rtree.query_ball_point(tile.centre[:2], 0.5 * np.hypot(TILE_L, TILE_W) + 0.01)
+            jj = self.rtree.query_ball_point(c0[:2], 0.5 * np.hypot(TILE_L, TILE_W) + 0.01)
             if jj:
-                jj = min(jj, key=lambda j: np.linalg.norm(self.reflex[j][2] - tile.centre[:2]))
+                jj = min(jj, key=lambda j: np.linalg.norm(self.reflex[j][2] - c0[:2]))
                 corner = self.reflex[jj]
         if corner is None:
             for i in idx:
@@ -1702,6 +1706,49 @@ def edge_ownership(R, D, E):
     return F, cand.argmin(0)
 
 
+def section_field(R):
+    """Course field of the top layer as plain offsets: the arc length along the vertical sections square to the wall
+    (x = const), measured from the line through the middle of the wall. Each mesh edge asks for d_j - d_i = dy (1 +
+    f_y^2)^(1/2) (f_y the slope across the courses); least squares over all edges with d = 0 on the line. The level
+    sets are smooth parallels: no wrapping around the openings (the mesh spans them), no kinks behind them."""
+    import scipy.sparse as sp, scipy.sparse.linalg as spla
+    V, T = R.V, R.T
+    E = np.unique(np.sort(np.vstack([T[:, [0, 1]], T[:, [1, 2]], T[:, [2, 0]]]), axis=1), axis=0)
+    N = R.N
+    fy = -N[:, 1] / np.maximum(N[:, 2], 0.15)
+    sec = np.sqrt(1.0 + (0.5 * (fy[E[:, 0]] + fy[E[:, 1]])) ** 2)
+    dy = V[E[:, 1], 1] - V[E[:, 0], 1]
+    m, n = len(E), len(V)
+    A = sp.coo_matrix((np.r_[-np.ones(m), np.ones(m)], (np.r_[np.arange(m), np.arange(m)], np.r_[E[:, 0], E[:, 1]])), shape=(m, n)).tocsr()
+    src = np.asarray(R.src)
+    P = sp.coo_matrix((np.full(len(src), 1e3), (np.arange(len(src)), src)), shape=(len(src), n)).tocsr()
+    K = (A.T @ A + P.T @ P).tocsc()
+    solve = spla.factorized(K)
+    d = solve(A.T @ (dy * sec))
+    e3 = V[E[:, 1]] - V[E[:, 0]]
+    for _ in range(SECTION_ITERS):                     # then towards unit spacing: the target of each edge from the
+        g = tri_grad(V, T, d)                          # unit gradient direction of the last field (smoothed over the
+        gv = np.zeros((n, 3))                          # vertices), solved again in least squares: smooth parallels
+        for i in range(3):                             # whose spacing is the pitch, no kinks (least squares spreads
+            np.add.at(gv, T[:, i], g)                  # what a geodesic field would fold)
+        gv -= np.einsum('ij,ij->i', gv, N)[:, None] * N
+        u = unit(gv)
+        um = unit(u[E[:, 0]] + u[E[:, 1]])
+        d = solve(A.T @ np.einsum('ij,ij->i', e3, um))
+    return d
+
+
+def tri_grad(V, T, d):
+    """Gradient (3D) per triangle of a piecewise linear field."""
+    e1, e2 = V[T[:, 1]] - V[T[:, 0]], V[T[:, 2]] - V[T[:, 0]]
+    nrm = np.cross(e1, e2); A2 = np.linalg.norm(nrm, axis=1); nh = nrm / A2[:, None]
+    g = np.zeros((len(T), 3))
+    for i, (a, b) in enumerate(((1, 2), (2, 0), (0, 1))):
+        e = V[T[:, b]] - V[T[:, a]]
+        g += d[T[:, i]][:, None] * np.cross(nh, e) / A2[:, None]
+    return g
+
+
 def heat_field(R):
     """Geodesic distance on the layer mid-surface from the source vertices: the heat method on the intrinsic Delaunay
     triangulation (CGAL Heat_method_3 with Intrinsic_Delaunay; compas_cgal binds only the direct mode, which fails on the
@@ -1716,6 +1763,11 @@ def heat_field(R):
             R.owner = D.argmin(0)
         R.dk = D
         d = D[R.owner, np.arange(D.shape[1])]
+    elif getattr(R, 'cross_y', None) is not None and TOP_COURSES == 'sections':
+        d = section_field(R)                           # petras: plain offsets, the borders just cut
+        d0 = -d.min()
+        d = d + d0
+        R.o0 = (d0 - 0.5 * JOINT) % PITCH - PITCH      # a joint centred on the source line
     else:
         d, R.heat_stages = geodesic.heat_idt_far(R.V, R.T, R.src, log=print)
         if getattr(R, 'cross_y', None) is not None:     # signed by the side of the source line, shifted to start at 0
@@ -1970,7 +2022,8 @@ def lay_piece(R, P, Nn, kink0, kink1, course, piece_no, prev_joints, shift, gcut
                 gap = gjk(Vp, tl.vertices())[0]
                 if abs(gap - JOINT) < 3e-4:
                     break
-                a += (JOINT - gap) + (2e-4 if gap < JOINT else 0.0)
+                a += float(np.clip(JOINT - gap, -0.02, 0.06)) + (2e-4 if gap < JOINT else 0.0)   # bounded: the line
+                                                       # always moves on (a far gap over a fold could pull it back)
                 tl = make_tile(R, P, s, Nn, a, course, i, shift, prio0 + (piece_no, i))
             if a >= S + ext1:
                 break
@@ -2498,6 +2551,81 @@ def check_and_repair(tiles, max_rounds=8, log=print):
     return [t for t in tiles if t.ok_size()], history
 
 
+def fill_holes(M, tiles, layer, R, gcuts, h=0.005, min_area=5e-4, log=print):
+    """Close the open spots a layer still has (wider than a 15 mm joint, larger than min_area): seen from above at the
+    layer's level, every spot gets the tiles of its nearest course carried on over it (running bond, the same
+    frame, each bedded on the network), cut to the outline; the collision repair then trims them against their
+    neighbours with a joint. Returns the new tiles."""
+    from scipy import ndimage
+    NS = net_surface(M)
+    mine = [t for t in tiles if t.layer == layer]
+    if NS is None or not mine:
+        return []
+    P0 = np.vstack([P for P, _, _ in R.loops])
+    lo = P0.min(0) - 0.1; hi = P0.max(0) + 0.1
+    nx, ny = int((hi[0] - lo[0]) / h) + 1, int((hi[1] - lo[1]) / h) + 1
+    X, Y = np.meshgrid(lo[0] + h * np.arange(nx), lo[1] + h * np.arange(ny))
+    G = np.c_[X.ravel(), Y.ravel()]
+    up = lambda P: (NS.point(P) + OFFSET[layer] * NS.normal(P))[:, :2]
+    dom = np.zeros(len(G), bool)
+    for li, (P, _, _) in enumerate(R.loops):
+        inside = Path(up(P)).contains_points(G)
+        dom = inside if li == 0 else dom ^ inside
+    dom = ndimage.binary_erosion(dom.reshape(ny, nx), iterations=int(0.015 / h))
+    cov = np.zeros((ny, nx), bool)
+    cen = []
+    for t in mine:
+        for part in t.parts:
+            if len(part) < 3:
+                continue
+            Q = (t.centre + np.outer(part[:, 0], t.t) + np.outer(part[:, 1], t.g))[:, :2]
+            a, b = Q.min(0), Q.max(0)
+            ix = slice(max(0, int((a[0] - lo[0]) / h)), int((b[0] - lo[0]) / h) + 2)
+            iy = slice(max(0, int((a[1] - lo[1]) / h)), int((b[1] - lo[1]) / h) + 2)
+            sub = np.c_[X[iy, ix].ravel(), Y[iy, ix].ravel()]
+            cov[iy, ix] |= Path(Q).contains_points(sub).reshape(X[iy, ix].shape)
+        cen.append(t.centre[:2])
+    hole = dom & (ndimage.distance_transform_edt(~cov) * h > 0.0075)
+    lab, n = ndimage.label(hole)
+    if not n:
+        return []
+    tree = cKDTree(np.array(cen))
+    full = np.array([[-TILE_L / 2, -TILE_W / 2], [TILE_L / 2, -TILE_W / 2], [TILE_L / 2, TILE_W / 2], [-TILE_L / 2, TILE_W / 2]])
+    new = []
+    for c in range(1, n + 1):
+        yy, xx = np.where(lab == c)
+        if len(yy) * h * h < min_area:
+            continue
+        pts = np.c_[lo[0] + h * xx, lo[1] + h * yy]
+        ref = mine[tree.query(pts.mean(0))[1]]
+        hp = Path(np.array([[0, 0]]))
+        done = set()
+        for p in pts[:: max(1, len(pts) // 60)]:
+            d = np.array([(np.r_[p, ref.centre[2]] - ref.centre) @ ref.t, (np.r_[p, ref.centre[2]] - ref.centre) @ ref.g])
+            j = int(np.round(d[1] / PITCH))
+            sh = 0.5 * (TILE_L + JOINT) * (j % 2)
+            i = int(np.round((d[0] - sh) / (TILE_L + JOINT)))
+            if (i, j) in done:
+                continue
+            done.add((i, j))
+            C = ref.centre + (sh + i * (TILE_L + JOINT)) * ref.t + j * PITCH * ref.g
+            xy = C[:2][None]
+            for _ in range(3):                         # its foot on the network, the tile on the layer above it
+                Q, N = NS.point(xy), NS.normal(xy)
+                xy = (C[None] - ((C[None] - Q) @ N[0])[:, None] * N)[:, :2]
+            nn = N[0]; T = unit(ref.t - (ref.t @ nn) * nn)
+            tl = Tile(layer, ref.region, ref.course, 900 + len(new), Q[0] + OFFSET[layer] * nn, T, np.cross(nn, T), nn,
+                      full.copy(), (9999, c, i, j))
+            R.clip(tl)
+            apply_global(tl, gcuts)
+            if tl.ok_size() and on_network(NS, tl):
+                tl.cut = True
+                tl.notes.append('fill')
+                new.append(tl)
+    log(f'layer {layer}: {n} open spots, {len(new)} tiles laid over the larger ones')
+    return new
+
+
 def final_gaps(tiles):
     """Smallest exact gap of every tile to its neighbours, in its layer and to the layer below."""
     Vpad, Vs = padded_vertices(tiles)
@@ -2944,6 +3072,10 @@ def lay_tiles(F, log=print):
         tiles2, tiles3 = keep2, keep3
     log('collision check (GJK on every pair of neighbouring tiles):')
     tiles, history = check_and_repair(tiles1 + tiles2 + tiles3, log=log)
+    extra = fill_holes(M, tiles, 2, top, gcuts, log=log) + fill_holes(M, tiles, 3, top, gcuts, log=log)
+    if extra:                                          # the new tiles are trimmed against the laid ones (lowest priority)
+        tiles, h2 = check_and_repair(tiles + extra, log=log)
+        history += h2
     gin, gbed, npairs = final_gaps(tiles)
     log(f'final: {npairs} pairs; smallest joint in a layer {gin.min() * 1000:.1f} mm (minimum {JOINT_MIN * 1000:.0f}),'
         f' smallest bed between layers {gbed.min() * 1000:.1f} mm (minimum {BED_MIN * 1000:.0f})')
