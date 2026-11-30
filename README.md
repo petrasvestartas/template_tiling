@@ -1,6 +1,6 @@
 # template_tiling
 
-Tiling: thin tile vaults, a sail vault filled in rings from its edge arches and a barrel on brick piers. A template of [wood](https://github.com/petrasvestartas/wood), the timber joinery library: its code
+Tiling: thin tile vaults, a sail vault filled in rings from its edge arches and a barrel. A template of [wood](https://github.com/petrasvestartas/wood), the timber joinery library: its code
 lives here, its documentation in wood's docs: [Tiling](https://petrasvestartas.github.io/wood/templates_tiling.html).
 
 ## Build and run on its own

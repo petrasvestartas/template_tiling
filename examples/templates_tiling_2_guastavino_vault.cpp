@@ -4,21 +4,19 @@
 using namespace laika_cpp;
 using namespace wood_session;
 
-/// A simple Guastavino vault: a shallow barrel of two layers of thin tiles on four brick piers, held by two tie rods.
+/// A simple Guastavino vault: a shallow barrel of thin tiles springing from the ground, tiles alone.
 int main() {
 
     wood_tiling::GuastavinoVault vault;
     const wood_tiling::GuastavinoMetrics& metrics = vault.metrics();
     std::cout << fmt::format(
-                     "radius {:.1f} mm, springing at {:.1f} degrees; {} courses, {} tiles, {} half tiles, {} cut tiles; {} bricks; thinnest bed {:.1f} mm",
+                     "radius {:.1f} mm, springing at {:.1f} degrees; {} courses, {} tiles, {} half tiles, {} cut tiles",
                      metrics.radius,
                      metrics.springing_degrees,
                      metrics.courses,
                      metrics.tiles,
                      metrics.half_tiles,
-                     metrics.cut_tiles,
-                     metrics.bricks,
-                     metrics.thinnest_bed
+                     metrics.cut_tiles
                  )
               << std::endl;
     vault.pb_dump(pb_path("live"));
@@ -28,7 +26,7 @@ int main() {
 
 /*
 |||||||| DESCRIPTION ||||||||
-A simple Guastavino vault, the way a tile barrel is built on a bench: a shallow circular barrel, 900 mm between the springings with a 300 mm rise, 860 mm deep, of two layers of thin tiles 280 x 140 x 15 laid flat with 10 mm joints and a 10 mm bed between the layers. Each course is one tile wide and parallel to the springing. The first layer is laid from both springings at once toward the crown and closed there by a key cut to what is left; the second is laid from a whole course on the crown outward, its courses at the springings cut, so its joints fall between the first layer's. Along the barrel the courses are in running bond, a course of three whole tiles beside one of two whole and two halves. The vault springs from a brick on each of four piers cut so its face is square to the arch; the piers are of 240 x 115 x 65 bricks, two a course and turned every course, and two tie rods through their top course, with an anchor plate on each outer face, take the thrust.
+A simple Guastavino vault, the way a tile barrel is built without centering: a shallow circular barrel, 900 mm between the springings with a 300 mm rise, 860 mm deep, of thin tiles 280 x 140 x 15 laid flat in one layer with 10 mm joints, springing from the ground, tiles alone. Each course is one tile wide and parallel to the springing, laid from both springings at once toward the crown and closed there by a key cut to what is left; along the barrel the courses are in running bond, a course of three whole tiles beside one of two whole and two halves. More layers (guide.layers) are laid the other way, from a course on the crown to cut courses at the springings, so each breaks the joints of the one under it.
 
 |||||||| DIRECTORY ||||||||
 cd wood_research/wood
