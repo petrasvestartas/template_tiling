@@ -41,14 +41,18 @@ jobs:
     - name: Tests
       run: ctest --test-dir build -C Release --output-on-failure --timeout 2400
 
-    # every example runs, one after another: the docs never show code that does not
+    # every example runs, one after another: the docs never show code that does not (macOS has no `timeout`: the step
+    # carries the limit)
     - name: Examples
       shell: bash
+      timeout-minutes: 120
       run: |
+        failed=""
         for source in examples/*.cpp examples/elements/*.cpp; do
           [ -f "$source" ] || continue
           name=$(basename "$source" .cpp)
           if [ -f "build/Release/$name.exe" ]; then exe="build/Release/$name.exe"; else exe="build/$name"; fi
           echo "$exe"
-          timeout 2400 "$exe" > /dev/null
+          "$exe" > /dev/null || failed="$failed $name"
         done
+        if [ -n "$failed" ]; then echo "failed:$failed"; exit 1; fi
