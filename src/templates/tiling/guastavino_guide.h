@@ -19,7 +19,7 @@ struct GuastavinoGuide {
     double tile_thickness = 15.0;
     double joint = 10.0; // Between two tiles of a layer.
     double bed = 10.0; // Of mortar between two layers.
-    int layers = 2; // Each breaks the joints of the one under it.
+    int layers = 1; // More break the joints of the one under them.
     double min_cut = 20.0; // A cut course narrower than this is left to the mortar.
 
     double brick_length = 240.0; // The piers' bricks.
