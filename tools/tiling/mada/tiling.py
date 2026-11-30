@@ -73,6 +73,8 @@ REFLEX_DEG = 30.0        # layer 3: an edge chain that turns away from the shell
                          # of the outline) is split there; each side's courses run straight on past the corner and meet the
                          # other side's on a mitre (the polygon offset with mitre joins, the straight skeleton), not in a fan
 EDGE_MIN = 0.50          # ... unless a side would be shorter than this
+FILL_OPENINGS = True     # layer 3 laid in one direction ('wall'): its courses run on over the openings as if they were
+                         # closed (as a mason carries a course past a window), and the tiles over an opening are cut away
 SEAM_PARALLEL = 0.5      # a seam within 30 deg of the courses is closed the mason's way: the tiles of one side are laid
                          # whole, the other side's last course is cut lengthwise against them (no sliver gap on the seam)
 EXT_LEN = 1.5            # ... and the courses are carried straight on for at most this far past the corner
@@ -624,6 +626,7 @@ class Region:
         self.d = None
         self.groups, self.cell = None, None
         self.free_ribs = set()
+        self.hole_paths = []
 
     def set_boundary(self, M, surf, loops, step=0.01):
         """Cut planes along the outline loops [(points, kinds, owners)]: rib seams and strip edges are cut square to the
@@ -671,6 +674,7 @@ class Region:
         r = 0.5 * np.hypot(TILE_L, TILE_W) + 0.04
         idx = self.btree.query_ball_point(tile.centre, r)
         if not idx:
+            self.drop_over_opening(tile)
             return
         idx = np.array(idx)
         D = self.BP[idx] - tile.centre
@@ -679,6 +683,15 @@ class Region:
         for i in idx[near]:
             m = self.BM[i]
             tile.clip(m, m @ self.BP[i] + self.BH[i], self.bwhy[i])
+        self.drop_over_opening(tile)
+
+    def drop_over_opening(self, tile):
+        """A tile whose (cut) outline lies over an opening is left out."""
+        if not getattr(self, 'hole_paths', None) or len(tile.poly) < 3:
+            return
+        c = tile.centre + tile.poly.mean(0) @ np.array([tile.t, tile.g])
+        if any(p.contains_point(c[:2]) for p in self.hole_paths):
+            tile.poly = np.zeros((0, 2))
 
     def clip_seam(self, tile):
         """Cut a tile of edge chain `cell` on the seam to every other chain whose courses reach under its footprint: the
@@ -825,6 +838,25 @@ def patch_region(M, f, strips, surf, h=None, layer=2, top=None):
     return R
 
 
+def membrane_fill(V2, T, Z, holes):
+    """Heights over the openings: a harmonic membrane (graph Laplacian) spanning each opening, held by the shell around it."""
+    import scipy.sparse as sp, scipy.sparse.linalg as spla
+    inside = np.zeros(len(V2), bool)
+    for P in holes:
+        inside |= Path(np.vstack([P, P[:1]]), closed=True).contains_points(V2, radius=-1e-4)
+    if not inside.any():
+        return Z
+    E = np.vstack([T[:, [0, 1]], T[:, [1, 2]], T[:, [2, 0]]])
+    E = np.unique(np.sort(E, axis=1), axis=0)
+    n = len(V2)
+    A = sp.coo_matrix((np.ones(2 * len(E)), (np.r_[E[:, 0], E[:, 1]], np.r_[E[:, 1], E[:, 0]])), shape=(n, n)).tocsr()
+    L = sp.diags(np.asarray(A.sum(1)).ravel()) - A
+    i, b = np.where(inside)[0], np.where(~inside)[0]
+    Z = Z.copy()
+    Z[i] = spla.spsolve(L[i][:, i].tocsc(), -L[i][:, b] @ Z[b])
+    return Z
+
+
 def shell_region(M, strips, surf, h=None, layer=3):
     """Layer-3 region: the whole shell (all patches and free half strips) as one CGAL mesh with the two openings as
     holes and all rib centrelines as constraints; source: the springing line at the wall."""
@@ -833,8 +865,13 @@ def shell_region(M, strips, surf, h=None, layer=3):
     loops = union_outline(outl)
     dense = [resample_loop(*L, surf, h) for L in loops]
     curves = [r['P'][:, :2] for r in M['ribs']]
-    V2, T = mesh_region(dense[0][0], [L[0] for L in dense[1:]], curves, h)
-    VS, T = remesh3d(np.column_stack([V2, surf.z(V2)]), T, h)
+    holes = [L[0] for L in dense[1:]]
+    fill = FILL_OPENINGS and TOP_SOURCE != 'edges'
+    V2, T = mesh_region(dense[0][0], [] if fill else holes, curves, h)
+    Z = surf.z(V2)
+    if fill:                                              # the courses run on over the openings as if they were closed:
+        Z = membrane_fill(V2, T, Z, holes)               # a membrane spans each opening, the tiles there are cut away
+    VS, T = remesh3d(np.column_stack([V2, Z]), T, h)
     V2 = VS[:, :2]
     lines, chains = [], []
     for P, kinds, owner in loops:
@@ -881,6 +918,7 @@ def shell_region(M, strips, surf, h=None, layer=3):
            'edges': f'along the free edges ({len(groups) if groups else 0} edges, mitred at the opening corners, seams where they meet)'}[TOP_SOURCE]
     R = Region('top', layer, VS, T, src, JOINT if TOP_SOURCE == 'wall' else 0.0, how)
     R.groups, R.edge_meta = groups, meta
+    R.hole_paths = [Path(np.vstack([P, P[:1]]), closed=True) for P in holes] if fill else []
     R.loops = loops
     R.set_boundary(M, surf, loops)
     return R
