@@ -6,20 +6,28 @@ using namespace wood_session;
 
 namespace wood_tiling {
 
-/// The inputs of a tiled sail vault after the thin tile vaults of IW Lab (Al Asali, Vaults from Buildings, 2021): a square
-/// room roofed by part of a dome, the sphere through the four edge arches on the room's sides, standing on its four corners.
-/// The edge arches are laid first, a band of tiles along each, the lips; the vault is then filled from them inward in courses
-/// offset from the perimeter, one ring after the other up to the crown. x and y run along the sides, z up from the corners; the
-/// vault is centred on the origin. Every length is in mm.
+/// The inputs of a thin tile vault after IW Lab (Al Asali, Vaults from Buildings, 2021): a rectangular room roofed by a cross
+/// vault blended with a sail vault, its sections catenaries, standing on its four corners. The edge arches are built first
+/// as thick bands of tiles, the lips; the web follows in rings of courses offset from the perimeter, each ring resting on the
+/// lips or on the ring before it, the courses of two sides interlocking at the diagonals so every tile is whole. x runs along
+/// the long side, y along the short one, z up from the corners; the vault is centred on the origin. Every length is in mm.
 struct SailGuide {
-    double side = 2400.0; // Of the square plan.
-    double edge_rise = 240.0; // Of the edge arches over the sides, a tenth of the side.
+    double length = 4200.0; // The long side, along x.
+    double width = 3300.0; // The short side, along y.
+    double edge_rise = 420.0; // Of the four edge arches, a tenth of the long side.
+    double crown = 630.0; // Of the vault's centre over the corners, 0.15 of the long side.
+    double catenary = 1.0; // The catenary's shape a of cosh(a u) on the half span; near 0 a parabola.
 
     double tile_length = 280.0; // Along a course.
     double tile_width = 140.0; // A course is one tile wide.
     double tile_thickness = 15.0;
-    double joint = 10.0; // Between two tiles, along a course and between courses.
-    double min_piece = 20.0; // A cut piece with less area than a strip this wide across a tile is left out.
+    double joint = 10.0; // Between two tiles of a course, and between two courses.
+    double bed = 10.0; // Of mortar between two layers.
+
+    int lip_courses = 2; // How wide the lips are, in courses: about a tenth of the short side.
+    int long_lip_layers = 3; // Of the lips over the long sides.
+    int short_lip_layers = 5; // Of the lips over the short sides.
+    int web_layers = 2; // Of the web, each breaking the joints of the one under it.
 };
 
 } // namespace wood_tiling

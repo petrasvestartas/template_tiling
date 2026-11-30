@@ -34,26 +34,21 @@ static void check_clear(const WoodSession& session, const std::vector<std::strin
 /// The tiled vaults: their tiles counted, no two solids clash.
 int main() {
 
-    // The sail vault: lips along the four edge arches, rings offset from them up to the crown, no two tiles clash
+    // The tile vault after IW Lab: lips and a two-layer web of whole tiles interlocking at the diagonals, no two tiles clash
     const wood_tiling::SailVault sail;
-    const wood_tiling::SailMetrics& dome = sail.metrics();
+    const wood_tiling::SailMetrics& vault = sail.metrics();
     check(
-        dome.rings > 5 && dome.lip_tiles > 20 && dome.tiles > 100 && std::abs(dome.crown - 0.2 * sail.guide.side) < 0.02 * sail.guide.side,
+        vault.rings > 8 && vault.lip_tiles > 50 && vault.web_tiles > 200 && vault.widest_joint < 5.0 * sail.guide.joint,
         fmt::format(
-            "sail vault: radius {:.0f} mm, crown {:.0f} mm, {} rings, {} lip tiles, {} whole and {} cut tiles, {} left out",
-            dome.radius,
-            dome.crown,
-            dome.rings,
-            dome.lip_tiles,
-            dome.tiles,
-            dome.cut_tiles,
-            dome.left_out
+            "tile vault: {} rings, {} lip and {} web tiles, {} halves, widest joint {:.1f} mm",
+            vault.rings,
+            vault.lip_tiles,
+            vault.web_tiles,
+            vault.half_tiles,
+            vault.widest_joint
         )
     );
-    std::vector<std::string> rings = {"lips"};
-    for (size_t k = 1; k < dome.rings; k++)
-        rings.push_back(fmt::format("ring_{}", k));
-    check_clear(sail, rings);
+    check_clear(sail, {"lips", "web_0", "web_1"});
 
     // The Guastavino barrel: whole, half and cut tiles in running bond, no two solids clash
     const wood_tiling::GuastavinoVault guastavino;
