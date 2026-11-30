@@ -26,17 +26,39 @@ jobs:
 
     runs-on: ${{ matrix.os }}
     name: Build (${{ matrix.name }})
+    env:
+      SCCACHE_GHA_ENABLED: "true"
 
     steps:
     - uses: actions/checkout@v4
 
+    # every object compiled before is kept between runs (sccache in the Actions cache): protobuf, abseil, laika, manifold and
+    # wood are compiled once, and a run compiles again only what changed. The cache cannot keep what precompiled headers
+    # build, so they are off here.
+    - uses: mozilla-actions/sccache-action@v0.0.9
+
+    # Windows: Ninja in the MSVC environment, since the Visual Studio generator cannot hand the compiler to a cache
+    - uses: ilammy/msvc-dev-cmd@v1
+      if: runner.os == 'Windows'
+
     # wood (main, without its template submodules), laika_cpp and protobuf arrive through FetchContent
     - name: Configure
-      run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+      shell: bash
+      run: |
+        generator=()
+        if [ "$RUNNER_OS" = Windows ]; then
+          command -v ninja > /dev/null || choco install ninja -y --no-progress
+          generator=(-G Ninja -DCMAKE_C_COMPILER=cl -DCMAKE_CXX_COMPILER=cl)
+        fi
+        cmake -S . -B build -DCMAKE_BUILD_TYPE=Release "${generator[@]}" -DCMAKE_C_COMPILER_LAUNCHER=sccache -DCMAKE_CXX_COMPILER_LAUNCHER=sccache -DCMAKE_DISABLE_PRECOMPILE_HEADERS=ON
 
     # everything is built, not one target: a failure in one layer hides the next one behind it
     - name: Build
       run: cmake --build build --config Release --parallel 4
+
+    - name: Cache hits
+      shell: bash
+      run: sccache --show-stats
 
     - name: Tests
       run: ctest --test-dir build -C Release --output-on-failure --timeout 2400
