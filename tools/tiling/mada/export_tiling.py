@@ -151,8 +151,8 @@ def picture_exploded(F, path):
         lay[name].draw(ax)
     labels = {'falsework': 'falsework: planar stud walls\nunder the ribs',
               'rib': f'layer 1, ribs: {len(tiles[1])} tiles\none tile across the rib',
-              'patch': f'layer 2, patches: {len(tiles[2])} tiles\none running bond per patch',
-              'top': f'layer 3, top: {len(tiles[3])} tiles\none running bond over the shell'}
+              'patch': f'layer 2, patches: {len(tiles[2])} tiles\nfills from each patch\'s low side,\nplus two rows along the border ribs',
+              'top': f'layer 3, top: {len(tiles[3])} tiles\ncourses along the free edges,\nfrom the legs over the crown'}
     P3 = np.vstack([t.C for t in tiles[3]])
     xs = proj(P3, 0)[:, 0].min() - 0.5
     for name, L in lay.items():

@@ -19,7 +19,7 @@ python tiling.py               # 3. the three tile layers      -> build/mada/til
 | `formfind_mada.py` | TNA form finding (compas_tna): pattern, 19 supports, openings, force diagram, `horizontal_nodal`, `vertical_from_zmax` |
 | `develop_geometry.py` | From the thrust network to the built geometry: ribs straightened in plan, rib curves, the shell surface, rib strips twisted to the surface, one planar stud wall per rib segment with two masonite profiles |
 | `export_fabrication.py`, `pictures.py` | The fabrication exports and pictures of step 2 |
-| `tiling.py` | The three tile layers of the paper and Fig. 2b: rib layer (one tile across each rib, on the falsework), patch layer (one running bond per patch, courses along geodesic parallel offsets), top layer (one running bond over the whole shell). Tiles 140 x 65 x 20 mm, 10 mm joints and beds, every tile pair checked for collisions |
+| `tiling.py` | The three tile layers of the paper and Fig. 2b: rib layer (one tile across each rib, on the falsework), fill layer (each patch from its lowest side, two rows along the border ribs), top layer (one running bond along the free edges, seams where they meet). Tiles 140 x 65 x 20 mm, 10 mm joints and beds, every tile pair checked for collisions |
 | `export_tiling.py`, `iges.py` | The tiling exports: tiles as 3D DXF (layers TILES_RIB/PATCH/TOP, cut tiles on *_CUT) and OBJ, the tile list with every cut outline (CSV), the faired surface as a bicubic NURBS (IGES, with its outline and openings as trim polylines), the exploded view and the layer plans |
 | `geodesic.py` | Geodesic distance for the courses: the heat method on the intrinsic Delaunay triangulation (CGAL's robust mode), and a Steiner-graph shortest-path solver that checks it |
 | `fig2b/` | Measurements of the tile layers on Fig. 2b of the paper (tile size, rib pitch, course directions). They read the page-25 vector drawing, extracted from the paper with pdfplumber; the paper is not part of this repository |
@@ -42,14 +42,16 @@ boundaries and lifted the edge arches by up to 0.3 m. The ribs become curves on 
 stay within 4 mm rms (19 mm at most) of the thrust network. Every tile is bedded on the least-squares plane of the
 surface under its footprint; the remaining departure (p50 under 2 mm, p90 about 5 mm) is taken up by the 10 mm bed.
 
-**Layers.** As in the paper ("three layers along the ribs, transitioning to two layers for the fills"): 1 ribs on the
-falsework, one tile across the rib; 2 one running bond per patch, over the ribs up to the centreline seam, its courses
-along the patch side that crosses the top courses most squarely; 3 one continuous running bond laid from the springing
-at the wall to the far end. Each layer crosses the one below.
+**Layers.** In the order the builders laid them: 1 ribs on the falsework, one tile across the rib; 2 the fills,
+each patch filled in one direction from its lowest side upward, rib to rib, and on the border ribs two rows of tiles
+along the rib (turned 90 degrees to layer 1); 3 one continuous running bond over the whole shell, its courses following
+the free edges from the legs over the crown, with a seam where courses from two edges meet. Border ribs so carry three
+layers (across, along, top) and inner ribs two (across, top); over an inner rib the fills of its two patches meet at
+the rib centreline.
 
 **Cuts and joints.** Every cut is a straight saw cut square to the tile face, placed with the tile's thickness so the
 whole prism stays on the kept side. Joints between tiles of one layer and beds between layers are 10 mm; after
-placement no pair may be closer than 6 mm in a layer or 5 mm between layers.
+placement no pair may be closer than 5 mm in a layer or 5 mm between layers.
 
 **Courses.** The courses of the patch and top layers are level sets of the geodesic distance from a source curve
 (a rib, the shell edge or the wall), spaced one tile width plus a joint apart, so neighbouring courses are parallel
