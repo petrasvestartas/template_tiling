@@ -264,34 +264,34 @@ std::vector<std::array<double, 2>> SailVault::compute_course(double total, bool 
     }
 
     // a tile on the middle, else a joint; whole tiles out to each end
-    std::vector<std::array<double, 2>> tiles;
-    if (centred)
-        tiles.push_back({reach, whole});
+    std::vector<double> lengths;
     double edge = centred ? 0.5 * whole : -0.5 * guide.joint;
     while (edge + guide.joint + whole <= reach - guide.joint) {
         edge += guide.joint + whole;
-        tiles.push_back({reach + edge - 0.5 * whole, whole});
-        tiles.push_back({reach - edge + 0.5 * whole, whole});
+        lengths.push_back(whole);
     }
 
-    // each end closed by a tile cut to what is left, a joint short of the end; with less than a tile's width left, the last
-    // whole tile and the rest are shared by two tiles cut to the same length
+    // each end closed by a tile cut to what is left when that stays a tile, three quarters of one at least; less is spread over
+    // the half's joints, a joint more at most, so no square piece is laid; a short course too far for that takes the cut tile
     const double rest = reach - edge - 2.0 * guide.joint;
-    if (rest >= shortest) {
-        tiles.push_back({reach + edge + guide.joint + 0.5 * rest, rest});
-        tiles.push_back({reach - edge - guide.joint - 0.5 * rest, rest});
+    double spread = 0.0;
+    if (rest >= 0.75 * whole || (rest >= shortest && rest > guide.joint * lengths.size())) {
+        lengths.push_back(rest);
         _metrics.cut_tiles += 2;
-    } else if (tiles.size() >= 2 && edge > 0.5 * whole) {
-        tiles.resize(tiles.size() - 2);
-        const double start = edge - whole;
-        const double length = 0.5 * (reach - guide.joint - start - 2.0 * guide.joint);
-        for (const double side : {1.0, -1.0}) {
-            tiles.push_back({reach + side * (start + guide.joint + 0.5 * length), length});
-            tiles.push_back({reach + side * (start + 2.0 * guide.joint + 1.5 * length), length});
-        }
-        _metrics.cut_tiles += 4;
-    } else {
-        _metrics.widest_gap = std::max(_metrics.widest_gap, rest + 2.0 * guide.joint);
+    } else if (!lengths.empty()) {
+        spread = std::min((rest + guide.joint) / static_cast<double>(lengths.size()), guide.joint);
+        _metrics.widest_gap = std::max(_metrics.widest_gap, rest + guide.joint - spread * lengths.size());
+    }
+
+    std::vector<std::array<double, 2>> tiles;
+    if (centred)
+        tiles.push_back({reach, whole});
+    double at = centred ? 0.5 * whole : -0.5 * guide.joint;
+    for (const double length : lengths) {
+        at += guide.joint + spread;
+        tiles.push_back({reach + at + 0.5 * length, length});
+        tiles.push_back({reach - at - 0.5 * length, length});
+        at += length;
     }
 
     return tiles;

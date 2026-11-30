@@ -23,7 +23,7 @@ struct SailMetrics {
     size_t lip_tiles = 0;
     size_t web_tiles = 0;
     size_t cut_tiles = 0; // Tiles cut to length to close a course at its ends.
-    double widest_gap = 0.0; // mm, the widest end of a course left to the joints, where less than a tile's width was left.
+    double widest_gap = 0.0; // mm, what the joints could not take at the widest end of a course.
 };
 
 /// A thin tile vault after IW Lab: a cross vault blended with a sail vault over a rectangular room, its sections catenaries,
@@ -80,8 +80,8 @@ private:
     void add_web(const std::vector<Ring>& rings);
 
     /// The tiles of a course total long, laid from its middle, as (middle along the course, length): a whole tile on the middle
-    /// when centred, else a joint, whole tiles out to each end, and each end closed by a tile cut to what is left, or by two cut
-    /// to the same length where less than a tile's width is left.
+    /// when centred, else a joint, whole tiles out to each end, and each end closed by a tile cut to what is left when that is
+    /// three quarters of a tile at least, else the rest spread over the half's joints, so no square piece is laid.
     std::vector<std::array<double, 2>> compute_course(double total, bool centred);
 
     /// Adds one tile length long: its middle at, along and up its frame (up the normal of the surface it is laid on), lifted by lift.
