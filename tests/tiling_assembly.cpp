@@ -34,7 +34,7 @@ static void check_clear(const WoodSession& session, const std::vector<std::strin
 /// The tiled vaults: their tiles counted, no two solids clash.
 int main() {
 
-    // The tile vault after IW Lab: two-layer lips on the edge arches' extrusions, a two-layer web closed by cut tiles, no clash
+    // The tile vault after IW Lab: two-layer lips, a two-layer web, its second layer turned square to the first, no clash
     const wood_tiling::SailVault sail;
     const wood_tiling::SailMetrics& vault = sail.metrics();
     check(
