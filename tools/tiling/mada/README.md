@@ -11,7 +11,7 @@ Python, run from this folder. Inputs are read from `data/templates/mada/`, resul
 pip install compas compas_tna compas_cgal numpy scipy matplotlib ezdxf
 python formfind_mada.py        # 1. thrust network            -> data/templates/mada/mada_thrust_network.json
 python develop_geometry.py     # 2. ribs, shell, falsework     -> build/mada/fabrication/ (DXF, OBJ, CSV, JSON, PNG)
-python tiling.py               # 3. the three tile layers      -> build/mada/tiling/
+python tiling.py               # 3. the three tile layers      -> build/mada/tiling/ (DXF, OBJ, CSV, IGES, JSON, PNG)
 ```
 
 | File | What it does |
@@ -20,6 +20,7 @@ python tiling.py               # 3. the three tile layers      -> build/mada/til
 | `develop_geometry.py` | From the thrust network to the built geometry: ribs straightened in plan, rib curves, the shell surface, rib strips twisted to the surface, one planar stud wall per rib segment with two masonite profiles |
 | `export_fabrication.py`, `pictures.py` | The fabrication exports and pictures of step 2 |
 | `tiling.py` | The three tile layers of the paper and Fig. 2b: rib layer (one tile across each rib, on the falsework), patch layer (one running bond per patch, courses along geodesic parallel offsets), top layer (one running bond over the whole shell). Tiles 140 x 65 x 20 mm, 10 mm joints and beds, every tile pair checked for collisions |
+| `export_tiling.py`, `iges.py` | The tiling exports: tiles as 3D DXF (layers TILES_RIB/PATCH/TOP, cut tiles on *_CUT) and OBJ, the tile list with every cut outline (CSV), the faired surface as a bicubic NURBS (IGES, with its outline and openings as trim polylines), the exploded view and the layer plans |
 | `geodesic.py` | Geodesic distance for the courses: the heat method on the intrinsic Delaunay triangulation (CGAL's robust mode), and a Steiner-graph shortest-path solver that checks it |
 | `fig2b/` | Measurements of the tile layers on Fig. 2b of the paper (tile size, rib pitch, course directions). They read the page-25 vector drawing, extracted from the paper with pdfplumber; the paper is not part of this repository |
 | `trace/` | The scripts used while tracing the form and force diagrams from the published figures, kept as run (they read pictures and intermediate files that are not part of this repository) |
@@ -33,6 +34,19 @@ python tiling.py               # 3. the three tile layers      -> build/mada/til
 
 ## Methods
 
+**Surface.** One smooth surface over the whole shell instead of one surface per patch (those creased at every rib).
+Its heights minimise the thin-plate (Hessian) energy in plan, discretised with mixed finite elements and natural
+boundary conditions (Stein et al. 2018), plus a weighted misfit to the heights of all network nodes; supports and the
+lines between them are held. The cotan form L'M^-1 L was tried first and rejected: it forces dz/dn = 0 at free
+boundaries and lifted the edge arches by up to 0.3 m. The ribs become curves on the surface, as in the paper. Nodes
+stay within 4 mm rms (19 mm at most) of the thrust network. Every tile is bedded on the least-squares plane of the
+surface under its footprint; the remaining departure (p50 under 2 mm, p90 about 5 mm) is taken up by the 10 mm bed.
+
+**Layers.** As in the paper ("three layers along the ribs, transitioning to two layers for the fills"): 1 ribs on the
+falsework, one tile across the rib; 2 one running bond per patch, over the ribs up to the centreline seam, its courses
+along the patch side that crosses the top courses most squarely; 3 one continuous running bond laid from the springing
+at the wall to the far end. Each layer crosses the one below.
+
 **Cuts and joints.** Every cut is a straight saw cut square to the tile face, placed with the tile's thickness so the
 whole prism stays on the kept side. Joints between tiles of one layer and beds between layers are 10 mm; after
 placement no pair may be closer than 6 mm in a layer or 5 mm between layers.
@@ -40,7 +54,11 @@ placement no pair may be closer than 6 mm in a layer or 5 mm between layers.
 **Courses.** The courses of the patch and top layers are level sets of the geodesic distance from a source curve
 (a rib, the shell edge or the wall), spaced one tile width plus a joint apart, so neighbouring courses are parallel
 offsets on the curved surface. The distance comes from the heat method (Crane et al.) on the intrinsic Delaunay
-triangulation of a CGAL mesh of each region (Mesh_2 refinement in plan, then isotropic remeshing in 3D).
+triangulation of a CGAL mesh of each region (Mesh_2 refinement in plan, then isotropic remeshing in 3D). The heat
+decays like exp(-d / h) and underflows about 380 edge lengths from the source (7 m on the 20 mm top mesh), so the top
+field is restarted there from the region already reached (1.7 mm rms misfit in the overlap). Along a course each next
+tile is pushed until its exact distance to the previous one is the joint at the tightest point, so head joints open
+into wedges where the course or the surface curves.
 
 **Collisions.** Every tile pair that could touch is measured exactly with GJK on the two prisms (checked against a
 small quadratic programme); a pair too close in one layer is cut, a pair too close between layers is lifted, until no

@@ -62,7 +62,14 @@ WALL_X = 0.0           # face of the existing wall that carries supports 0-4 (x 
 H_RIB = 0.025          # sampling step along the ribs
 H_PATCH = 0.05         # mesh size inside the patches
 CURVE_FREE = 0.15      # the patch curves are not imposed within this distance of the ribs (smooth join at the rib)
-SLOPE_STEP = 0.06      # cross slope of a patch at a rib: finite difference over this distance into the patch
+SURFACE = 'fair'       # 'fair': one smooth surface over the whole shell, fitted to the heights of all network nodes, the ribs
+                       # are curves on it (as in the paper: ribs tangent to the compression surface) and there is no crease at a
+                       # rib; 'patch': every patch solved on its own through the rib splines and its patch curves (creases at
+                       # the ribs, bumps at the patch centres)
+FAIR_WEIGHT = 3000.0   # weight of a node height against the bending energy of the faired surface: 3000 keeps the nodes
+                       # within 4 mm rms, 19 mm at most, of the thrust network
+SLOPE_STEP = 0.06      # cross slope of a patch at a rib: finite difference over this distance into the patch (a quarter of it on
+                       # the faired surface, which has no crease: the left and right slopes then differ only by curvature x step)
 SLOPE_SMOOTH = 0.05    # and smoothed along the rib with a Gaussian of this width
 
 T_FILL = FILL_LAYERS * TILE_T + (FILL_LAYERS - 1) * BED      # fills: reference surface +- T_FILL / 2 (50 mm)
@@ -302,6 +309,47 @@ def cot_laplacian(V2, T):
     return L, Mdiag
 
 
+def grad_operator(V2, T):
+    """per-face gradient of the piecewise linear interpolant: Gx, Gy (m x n) and face areas"""
+    m, n = len(T), len(V2)
+    P0, P1, P2 = V2[T[:, 0]], V2[T[:, 1]], V2[T[:, 2]]
+    A2 = (P1[:, 0] - P0[:, 0]) * (P2[:, 1] - P0[:, 1]) - (P1[:, 1] - P0[:, 1]) * (P2[:, 0] - P0[:, 0])   # twice the signed area
+    rows = np.repeat(np.arange(m), 3); cols = T.ravel()
+    # grad phi_i = perp(opposite edge) / (2A), opposite edge oriented ccw
+    E = [P2 - P1, P0 - P2, P1 - P0]                      # edge opposite vertex 0, 1, 2
+    gx = np.column_stack([-e[:, 1] for e in E]) / A2[:, None]
+    gy = np.column_stack([e[:, 0] for e in E]) / A2[:, None]
+    Gx = sp.csr_matrix((gx.ravel(), (rows, cols)), shape=(m, n))
+    Gy = sp.csr_matrix((gy.ravel(), (rows, cols)), shape=(m, n))
+    return Gx, Gy, 0.5 * np.abs(A2)
+
+def boundary_edges(T):
+    E = np.vstack([T[:, [0, 1]], T[:, [1, 2]], T[:, [2, 0]]]); f = np.tile(np.arange(len(T)), 3)
+    key = np.sort(E, axis=1); _, inv, cnt = np.unique(key, axis=0, return_inverse=True, return_counts=True)
+    b = cnt[inv.ravel()] == 1
+    return E[b], f[b]                                    # oriented as in their face (ccw), so the outward normal is to the right
+
+def hessian_energy(V2, T):
+    """Q (n x n) with z' Q z = sum over a, b of int (d_a d_b z)^2, the vertex Hessians found from the weak form
+    int V : W = - int grad z . div W + int_boundary grad z . W n, with lumped mass; also returns the lumped mass."""
+    n = len(V2)
+    Gx, Gy, A = grad_operator(V2, T)
+    G = {0: Gx, 1: Gy}
+    Mk = np.zeros(n); np.add.at(Mk, T.ravel(), np.repeat(A / 3, 3))
+    Eb, fb = boundary_edges(T)
+    d = V2[Eb[:, 1]] - V2[Eb[:, 0]]; le = np.linalg.norm(d, axis=1)
+    nout = np.column_stack([d[:, 1], -d[:, 0]]) / le[:, None]          # ccw face: outward normal is the edge turned clockwise
+    Q = sp.csr_matrix((n, n)); Minv = sp.diags(1.0 / Mk)
+    for a in (0, 1):
+        for b in (0, 1):
+            Dint = -(G[a].T @ sp.diags(A) @ G[b])
+            w = 0.5 * le * nout[:, a]
+            S = sp.csr_matrix((np.concatenate([w, w]), (np.concatenate([Eb[:, 0], Eb[:, 1]]), np.concatenate([fb, fb]))), shape=(n, len(T)))
+            D = (Dint + S @ G[b]).tocsr()
+            Q = Q + D.T @ Minv @ D
+    return Q.tocsr(), Mk
+
+
 def cross_curves(f, G, cls, X, Z):
     """The patch lines through the patch centre f as interpolating curves: each pair of opposite neighbours
     (a, f, c) gives a plan polyline a-f-c with z(s) a shape-preserving cubic (PCHIP) through the three node heights.
@@ -433,6 +481,56 @@ def falsework(D, segs, ribs, cls, X):
 
 
 # ---------------------------------------------------------------------------------------------- main
+def fair_surface(patches, ribs, cls, X, Z, weight):
+    """One smooth surface over all patches (welded at their shared rib samples): the heights z minimise the thin-plate
+    Hessian energy int |Hess z|^2 in plan (natural boundary conditions, so the free edge arches keep their shape) plus
+    weight x the squared misfit to the network heights of
+    every rib crossing, rib mid-node and patch centre, with the supports and the closing lines between them held.
+    The patch meshes and the rib samples take their heights from it, so the ribs become curves on the surface and two
+    patches meet at a rib without a crease. Returns the welded mesh, its heights and the misfit per node."""
+    offs, Vs, Ts, off = {}, [], [], 0
+    for f in sorted(patches):
+        p = patches[f]
+        offs[f] = off; Vs.append(p['V'][:, :2]); Ts.append(p['T'] + off); off += len(p['V'])
+    V2 = np.vstack(Vs); T = np.vstack(Ts)
+    parent = np.arange(len(V2))
+    def find(i):
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]; i = parent[i]
+        return i
+    for i, j in cKDTree(V2).query_pairs(1e-9):
+        ri, rj = find(i), find(j)
+        if ri != rj:
+            parent[max(ri, rj)] = min(ri, rj)
+    root = np.array([find(i) for i in range(len(V2))])
+    keep, glob = np.unique(root, return_inverse=True)
+    VW, TW = V2[keep], glob[T]
+    n = len(VW)
+    zcur = np.zeros(n); fixed = set()
+    for f, p in patches.items():
+        g = glob[offs[f] + np.arange(len(p['V']))]
+        zcur[g] = p['V'][:, 2]
+        fixed.update(int(g[i]) for i, tg in enumerate(p['tags']) if tg is None)    # closing line between two supports
+    tree = cKDTree(VW)
+    for v in (v for v in cls if cls[v] == 'S'):
+        d, i = tree.query(X[v]); assert d < 1e-9; fixed.add(int(i)); zcur[i] = Z[v]
+    nodes = [v for v in sorted(cls) if cls[v] in 'VEF']
+    d, vid = tree.query(X[nodes]); assert d.max() < 1e-9, 'a network node is not a mesh vertex'
+    fixed = np.array(sorted(fixed)); free = np.setdiff1d(np.arange(n), fixed)
+    Q, _ = hessian_energy(VW, TW)          # not L' M^-1 L: that one flattens the free edges (dz/dn -> 0 at the arches)
+    Wd = sp.coo_matrix((np.full(len(vid), weight), (vid, vid)), shape=(n, n))
+    A = (Q + Wd).tocsr()
+    rhs = np.zeros(n); np.add.at(rhs, vid, weight * Z[nodes])
+    z = zcur.copy()
+    z[free] = spla.spsolve(A[free][:, free].tocsc(), rhs[free] - A[free][:, fixed] @ z[fixed])
+    for f, p in patches.items():
+        p['V'][:, 2] = z[glob[offs[f] + np.arange(len(p['V']))]]
+    for k, r in enumerate(ribs):
+        d, idx = tree.query(r['P'][:, :2]); assert d.max() < 1e-9, f'rib {k}: a sample is not a mesh vertex'
+        r['P'][:, 2] = np.maximum(z[idx], 0.0)
+    return dict(V=np.column_stack([VW, z]), T=TW, misfit={v: float(z[i] - Z[v]) for v, i in zip(nodes, vid)})
+
+
 def main():
     D, XY, Z = load()
     G, cls = classify(D, XY)
@@ -466,6 +564,13 @@ def main():
         nb = len(B3)
         z = solve_patch(V2, T, np.arange(nb + 1 + len(C3)), np.concatenate([B3[:, 2], [Z[f]], C3[:, 2]]))
         patches[f] = dict(V=np.column_stack([V2, z]), T=T, nb=nb, tags=tags, poly=poly, curves=curve_lines)
+    fair = None
+    if SURFACE == 'fair':
+        fair = fair_surface(patches, ribs, cls, X, Z, FAIR_WEIGHT)
+        mis = fair['misfit']
+        print(f'4a. faired surface: one thin-plate surface over {len(fair["V"])} vertices, fitted to {len(mis)} network heights'
+              f' (weight {FAIR_WEIGHT:g}): misfit rms {np.sqrt(np.mean(np.square(list(mis.values())))) * 1000:.0f} mm,'
+              f' at most {max(abs(v) for v in mis.values()) * 1000:.0f} mm (node {max(mis, key=lambda v: abs(mis[v]))})')
     nv = sum(len(p['V']) for p in patches.values()); nt = sum(len(p['T']) for p in patches.values())
     itp = {f: mtri.LinearTriInterpolator(mtri.Triangulation(p['V'][:, 0], p['V'][:, 1], p['T']), p['V'][:, 2]) for f, p in patches.items()}
     dev = []                                             # surface vs the straight patch lines of the network
@@ -493,7 +598,7 @@ def main():
             col = 0 if sgn > 0 else 1
             for i in range(n_s):
                 C = r['P'][i]
-                for step in (SLOPE_STEP, SLOPE_STEP / 2, SLOPE_STEP / 4):
+                for step in ((SLOPE_STEP / 4, SLOPE_STEP / 8) if SURFACE == 'fair' else (SLOPE_STEP, SLOPE_STEP / 2, SLOPE_STEP / 4)):
                     q = C[:2] + sgn * step * r['n']
                     zq = [float(np.ma.filled(itp[f](q[0], q[1]), np.nan)) for f in fs]
                     zq = [v for v in zq if np.isfinite(v)]
@@ -537,7 +642,11 @@ def main():
                  crease_p90=float(np.percentile(crease, 90)), edge_offset_median=float(np.median(np.concatenate(edge_off))),
                  n_studs=ns, timber_m=float(sum(st['length'] for w in walls for st in w['studs'])),
                  masonite_m2=float(sum(w['profile_area'] for w in walls)))
-    return dict(D=D, XY=XY, Z=Z, G=G, cls=cls, segs=segs, X=X, lines=lines, ribs=ribs, patches=patches, walls=walls, stats=stats)
+    if fair is not None:
+        mv = np.array(list(fair['misfit'].values()))
+        stats.update(fair_weight=FAIR_WEIGHT, fair_misfit_rms=float(np.sqrt(np.mean(mv ** 2))), fair_misfit_max=float(np.abs(mv).max()))
+    return dict(D=D, XY=XY, Z=Z, G=G, cls=cls, segs=segs, X=X, lines=lines, ribs=ribs, patches=patches, walls=walls, stats=stats,
+                fair=fair)
 
 
 if __name__ == '__main__':

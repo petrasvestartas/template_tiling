@@ -157,8 +157,37 @@ def heat_idt(V, T, sources, t_factor=1.0, return_info=False):
     Lff = Lc[free][:, free].tocsc()
     phi[free] = spla.splu(Lff, permc_spec='MMD_AT_PLUS_A', diag_pivot_thresh=0.0, options=dict(SymmetricMode=True)).solve(b[free])
     if return_info:
-        return phi, dict(flips=flips, t=t, h=h, neg_weights=int((cot < -1e-12).sum()), umin=float(u.min()))
+        return phi, dict(flips=flips, t=t, h=h, neg_weights=int((cot < -1e-12).sum()), umin=float(u.min()), u=u)
     return phi
+
+
+def heat_idt_far(V, T, sources, u_min=1e-200, margin=1.0, overlap=(0.1, 0.6), log=None):
+    """heat_idt for a domain many heat lengths across. The heat u decays like exp(-d / sqrt(t)), sqrt(t) = mean edge
+    length, and underflows to 0 about 380 edge lengths from the source (7 m on a 20 mm mesh): beyond, d is meaningless.
+    Then restart: the vertices with d <= D (D = margin before the first underflowed vertex) become the source of a new
+    heat solve, d2 = distance from that region, and beyond D the distance is d2 + c, c fitted where both are valid
+    (overlap band above D), blended linearly across that band. Repeats until no vertex underflows."""
+    d, info = heat_idt(V, T, sources, return_info=True)
+    stages = []
+    while True:
+        bad = info['u'] <= u_min
+        if not bad.any():
+            break
+        D = d[bad].min() - margin
+        region = np.where(d <= D)[0]
+        d2, info = heat_idt(V, T, region, return_info=True)
+        lo, hi = D + overlap[0], D + overlap[1]
+        band = (d >= lo) & (d <= hi) & (info['u'] > u_min)
+        c = float(np.median(d[band] - d2[band]))
+        res = d[band] - d2[band] - c
+        w = np.clip((d - lo) / (hi - lo), 0.0, 1.0)          # 0 below the band (keep d), 1 above (take d2 + c)
+        valid_old = ~bad
+        dn = np.where(valid_old, (1 - w) * d + w * (d2 + c), d2 + c)
+        stages.append(dict(D=float(D), c=float(c), overlap_rms=float(np.sqrt(np.mean(res ** 2))), overlap_max=float(np.abs(res).max())))
+        if log:
+            log(f'    heat restart at d = {D:.2f} m: overlap misfit rms {stages[-1]["overlap_rms"] * 1000:.1f} mm, max {stages[-1]["overlap_max"] * 1000:.1f} mm')
+        d = dn
+    return d, stages
 
 
 # ---------------------------------------------------------------------------------------------- Steiner graph reference
