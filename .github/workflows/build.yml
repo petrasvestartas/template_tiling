@@ -1,0 +1,54 @@
+name: Build and test
+
+on:
+  push:
+    branches: ['**'] # every branch: template work is gated on the runners before it reaches main
+  pull_request:
+    branches: [main]
+  workflow_dispatch: # after a wood change, to check this template against wood main
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # ubuntu-22.04's GCC 11 cannot compile wood's C++23; 24.04 ships GCC 13
+          - os: ubuntu-24.04
+            name: Linux
+          - os: macos-15
+            name: macOS-ARM64
+          - os: windows-latest
+            name: Windows
+
+    runs-on: ${{ matrix.os }}
+    name: Build (${{ matrix.name }})
+
+    steps:
+    - uses: actions/checkout@v4
+
+    # wood (main, without its template submodules), laika_cpp and protobuf arrive through FetchContent
+    - name: Configure
+      run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+
+    # everything is built, not one target: a failure in one layer hides the next one behind it
+    - name: Build
+      run: cmake --build build --config Release --parallel 4
+
+    - name: Tests
+      run: ctest --test-dir build -C Release --output-on-failure --timeout 2400
+
+    # every example runs, one after another: the docs never show code that does not
+    - name: Examples
+      shell: bash
+      run: |
+        for source in examples/*.cpp examples/elements/*.cpp; do
+          [ -f "$source" ] || continue
+          name=$(basename "$source" .cpp)
+          if [ -f "build/Release/$name.exe" ]; then exe="build/Release/$name.exe"; else exe="build/$name"; fi
+          echo "$exe"
+          timeout 2400 "$exe" > /dev/null
+        done
