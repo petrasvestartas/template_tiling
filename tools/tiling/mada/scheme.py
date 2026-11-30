@@ -279,6 +279,238 @@ def coons_grid(S, sides, h=0.02):
             - ((1 - u) * (1 - v) * B0[0] + u * (1 - v) * B0[-1] + (1 - u) * v * T0[0] + u * v * T0[-1]))
 
 
+# ---------------------------------------------------------------------------------------------- skeleton
+TILE_W = 0.065                # tile width: the cells of an edge quad hold one tile each, laid across the rib
+JOINT = 0.010
+JOINT_MIN, JOINT_MAX = 0.005, 0.015
+WALL_X = dg.WALL_X
+FACADE = (71, 74)
+
+
+def edge_rows(st, end):
+    """Right and left edge rows of a strip going away from its end 0 (anchor a) or 1 (anchor b), as (polyline, u)."""
+    g, u = st['grid'], st['u']
+    if end == 0:
+        return (g[0], u), (g[-1], u)
+    return (g[-1][::-1], u[::-1]), (g[0][::-1], u[::-1])
+
+
+def u_of(Pu, sidx):
+    P, u = Pu
+    i = min(int(np.floor(sidx)), len(u) - 2)
+    return u[i] + (sidx - i) * (u[i + 1] - u[i])
+
+
+def ruling(st, u):
+    """The geodesic across the strip at centreline distance u: plan points from the right edge to the left edge."""
+    g, uu = st['grid'], st['u']
+    return np.array([[np.interp(u, uu, g[i][:, c]) for c in range(2)] for i in range(len(g))])
+
+
+def edge_between(st, side, u0, u1):
+    """The left (side=1) or right (side=0) edge of a strip between centreline distances u0 < u1."""
+    P = st['grid'][-1 if side else 0]; uu = st['u']
+    inner = (uu > u0) & (uu < u1)
+    return np.vstack([[np.interp(u0, uu, P[:, c]) for c in range(2)], P[inner], [np.interp(u1, uu, P[:, c]) for c in range(2)]])
+
+
+def skeleton(M, strips, pieces):
+    """compas_skeleton-style decomposition of the shell on S: node faces at the rib crossings, one edge quad per rib
+    segment (one tile wide, from node face to node face, split into cells of exactly one tile and one joint), and the
+    patch faces inside. All boundaries are rib edges (geodesic offsets on S) or geodesic rulings across the ribs."""
+    segs, X, cls = M['segs'], M['X'], M['cls']
+    inc = {}
+    for k, (a, e, b) in enumerate(segs):
+        inc.setdefault(a, []).append((k, 0)); inc.setdefault(b, []).append((k, 1))
+    away = lambda k, end: M['ribs'][k]['d'] * (1 if end == 0 else -1)
+    corner = {}                                  # (k, end, side) -> distance u from the node along the rib to the corner
+    node_corners = {}
+    for v, ks in inc.items():
+        ks = sorted(ks, key=lambda ke: np.arctan2(*away(*ke)[::-1]))
+        cs = []
+        if len(ks) > 1:
+            for i, (kA, eA) in enumerate(ks):
+                kB, eB = ks[(i + 1) % len(ks)]
+                dA, dB = away(kA, eA), away(kB, eB)
+                th = np.degrees(np.arctan2(dA[0] * dB[1] - dA[1] * dB[0], dA @ dB)) % 360
+                _, AL = edge_rows(strips[kA], eA); BR, _ = edge_rows(strips[kB], eB)
+                if abs(th - 180) < 5:
+                    uA = 0.0 if eA == 0 else M['ribs'][kA]['L']; uB = 0.0 if eB == 0 else M['ribs'][kB]['L']
+                    pA = ruling(strips[kA], uA)[-1 if eA == 0 else 0]; pB = ruling(strips[kB], uB)[0 if eB == 0 else -1]
+                    c = (None, None, 0.5 * (pA + pB)); sa = sb = None
+                    corner[(kA, eA, 'L')] = 0.0; corner[(kB, eB, 'R')] = 0.0
+                else:
+                    c = crossing(AL[0], BR[0], X[v])
+                    corner[(kA, eA, 'L')] = abs(u_of(AL, c[0]) - (0.0 if eA == 0 else M['ribs'][kA]['L']))
+                    corner[(kB, eB, 'R')] = abs(u_of(BR, c[1]) - (0.0 if eB == 0 else M['ribs'][kB]['L']))
+                cs.append(((kA, eA), (kB, eB), c[2]))
+        node_corners[v] = (ks, cs)
+    # feet: ribs to different supports whose facing edges cross before the support line (the patch lost that piece)
+    feet = []
+    for f, pcs in pieces.items():
+        n = len(pcs)
+        for i in range(n):
+            (ka, A, PA), (kb, B, PB) = pcs[i], pcs[(i + 1) % n]
+            if ka != 'rib' or kb != 'rib' or set(segs[A][::2]) & set(segs[B][::2]):
+                continue
+            c = PA[-1]
+            ends = []
+            for k in (A, B):
+                e = 0 if cls[segs[k][0]] == 'S' and np.linalg.norm(X[segs[k][0]] - c) < np.linalg.norm(X[segs[k][2]] - c) else 1
+                t, side = edge_distance(M, strips, k, e, c)
+                corner[(k, e, side)] = max(corner.get((k, e, side), 0.0), t)
+                ends.append((k, e, side))
+            feet.append(dict(patch=f, ends=ends, c=c))
+    # edge quads: from the farther corner at each end, a whole number of cells of one tile and one joint
+    quads = {}
+    for k, r in enumerate(M['ribs']):
+        a, _, b = segs[k]
+        lo = max(corner.get((k, 0, 'L'), 0.0), corner.get((k, 0, 'R'), 0.0))
+        hi = r['L'] - max(corner.get((k, 1, 'L'), 0.0), corner.get((k, 1, 'R'), 0.0))
+        for end, node in ((0, a), (1, b)):       # supports on the wall or the facade: the quad stops where both edges are inside
+            if cls[node] == 'S' and len(inc[node]) == 1:
+                wall = wall_line(M, node)
+                if wall is not None:
+                    m_, c_ = wall
+                    us = []
+                    for row in (strips[k]['grid'][0], strips[k]['grid'][-1]):
+                        h_ = row @ m_ - c_
+                        sgn = np.sign(h_[np.argmin(np.abs(strips[k]['u'] - r['L'] / 2))])
+                        ins = np.where(np.sign(h_) == sgn)[0]
+                        us.append(strips[k]['u'][ins.min()] if end == 0 else strips[k]['u'][ins.max()])
+                    if end == 0: lo = max(lo, max(us))
+                    else: hi = min(hi, min(us))
+        L = hi - lo
+        cand = [n for n in range(1, int(L / (TILE_W + JOINT_MIN)) + 2) if JOINT_MIN <= L / n - TILE_W <= JOINT_MAX]
+        if cand:                                   # whole tiles, the joint evened out within the mortar tolerance
+            n = min(cand, key=lambda n: abs(L / n - TILE_W - JOINT))
+        else:                                      # else whole tiles with 10 mm joints, the rest to both ends
+            n = max(1, int(L // (TILE_W + JOINT))); rest = L - n * (TILE_W + JOINT)
+            lo, hi = lo + rest / 2, hi - rest / 2
+        uc = np.linspace(lo, hi, n + 1)
+        quads[k] = dict(lo=lo, hi=hi, n=n, joint=(hi - lo) / n - TILE_W, u=uc, rulings=[ruling(strips[k], x) for x in uc])
+    # node faces: around each node, counter-clockwise: out along the right edge of a rib from the corner before it to
+    # its quad end, across the quad end, back along its left edge to the corner after it, and on to the next rib
+    def side_path(k, e, side, t0, t1):
+        """Edge `side` ('R' or 'L', looking away from end e) of rib k from distance t0 to t1 from that end."""
+        r = M['ribs'][k]; idx = (0 if side == 'R' else 1) if e == 0 else (1 if side == 'R' else 0)
+        u0, u1 = (t0, t1) if e == 0 else (r['L'] - t0, r['L'] - t1)
+        E = edge_between(strips[k], idx, min(u0, u1), max(u0, u1))
+        return E if u0 <= u1 else E[::-1]
+
+    def end_ruling(k, e):
+        """Quad end of rib k at end e, from its right to its left edge (looking away from that end)."""
+        q = quads[k]
+        return q['rulings'][0] if e == 0 else q['rulings'][-1][::-1]
+
+    def t_end(k, e):
+        q = quads[k]; return q['lo'] if e == 0 else M['ribs'][k]['L'] - q['hi']
+    faces = {}
+    for v, (ks, cs) in node_corners.items():
+        if len(ks) < 2:
+            continue
+        poly = []
+        for i, (k, e) in enumerate(ks):
+            poly += [side_path(k, e, 'R', corner[(k, e, 'R')], t_end(k, e)), end_ruling(k, e),
+                     side_path(k, e, 'L', t_end(k, e), corner[(k, e, 'L')]), cs[i][2][None]]
+        faces[('node', v)] = dedupe(np.vstack(poly))
+    # leg feet: ribs landing on neighbouring supports, chained by the crossings of their facing edges. The face runs
+    # like a node face around the crossings, and is closed below by the outer edges down to the supports
+    foot_ends = set()
+    chains = []
+    for ft in feet:
+        chains.append([ft])
+    merged = True
+    while merged:
+        merged = False
+        for i in range(len(chains)):
+            for j in range(i + 1, len(chains)):
+                ei = {(k, e) for ft in chains[i] for k, e, _ in ft['ends']}; ej = {(k, e) for ft in chains[j] for k, e, _ in ft['ends']}
+                if ei & ej:
+                    chains[i] += chains.pop(j); merged = True; break
+            if merged:
+                break
+    for ci, ch in enumerate(chains):
+        ends = sorted({(k, e) for ft in ch for k, e, _ in ft['ends']})
+        foot_ends |= set(ends)
+        cen = np.mean([X[segs[k][0 if e == 0 else 2]] for k, e in ends], axis=0)
+        up = np.mean([away(k, e) for k, e in ends], axis=0); up /= np.linalg.norm(up)
+        side_of = lambda ke: float(dg.cross2(up, X[segs[ke[0]][0 if ke[1] == 0 else 2]] - cen))
+        ends = sorted(ends, key=side_of)          # from right to left, looking up the leg
+        poly = []
+        # left-most rib: up its left (outer) edge; then for each rib from left to right: ruling, edge down to the crossing
+        kl, el = ends[-1]
+        poly.append(side_path(kl, el, 'L', 0.0, t_end(kl, el)))
+        for idx in range(len(ends) - 1, -1, -1):
+            k, e = ends[idx]
+            R_ = end_ruling(k, e)[::-1]           # left to right
+            poly.append(R_)
+            if idx > 0:
+                poly.append(side_path(k, e, 'R', t_end(k, e), corner.get((k, e, 'R'), 0.0)))
+                kn, en = ends[idx - 1]
+                poly.append(side_path(kn, en, 'L', corner.get((kn, en, 'L'), 0.0), t_end(kn, en)))
+        kr, er = ends[0]
+        poly.append(side_path(kr, er, 'R', t_end(kr, er), 0.0))
+        P = dedupe(np.vstack(poly))
+        faces[('foot', ci)] = P if signed_area(P) > 0 else P[::-1]
+    for k, r in enumerate(M['ribs']):            # ends against the wall or the facade
+        for e, node in ((0, segs[k][0]), (1, segs[k][2])):
+            if cls[node] != 'S' or len(inc[node]) != 1 or wall_line(M, node) is None or (k, e) in foot_ends:
+                continue
+            m_, c_ = wall_line(M, node)
+            ends = []
+            for side in ('R', 'L'):
+                E = side_path(k, e, side, t_end(k, e), -EXT + 1e-6)
+                h_ = E @ m_ - c_
+                j = np.where(np.sign(h_) != np.sign(h_[0]))[0]
+                if not len(j):
+                    ends.append(E); continue
+                j = j[0]; lam = h_[j - 1] / (h_[j - 1] - h_[j])
+                ends.append(np.vstack([E[:j], E[j - 1] + lam * (E[j] - E[j - 1])]))
+            P = dedupe(np.vstack([end_ruling(k, e)[::-1], ends[0], ends[1][::-1]]))
+            if len(P) >= 3 and abs(signed_area(P)) > 1e-6:
+                faces[('wall', k, e)] = P if signed_area(P) > 0 else P[::-1]
+    return dict(quads=quads, faces=faces, feet=feet, corner=corner)
+
+
+def dedupe(P, tol=1e-7):
+    keep = np.r_[True, np.linalg.norm(np.diff(P, axis=0), axis=1) > tol]
+    P = P[keep]
+    return P[:-1] if np.linalg.norm(P[0] - P[-1]) < tol else P
+
+
+def signed_area(P):
+    x, y = P[:, 0], P[:, 1]
+    return 0.5 * float(np.sum(x * np.roll(y, -1) - np.roll(x, -1) * y))
+
+
+def edge_distance(M, strips, k, e, c):
+    """Distance from end e of rib k, along its centreline, of the ruling through the plan point c on one of its edges,
+    and which edge ('R' or 'L', looking away from that end)."""
+    st = strips[k]; best = None
+    for idx in (0, -1):
+        P = st['grid'][idx]; A, D = P[:-1], np.diff(P, axis=0)
+        t = np.clip(((c - A) * D).sum(1) / np.maximum((D ** 2).sum(1), 1e-30), 0, 1)
+        dist = np.linalg.norm(A + t[:, None] * D - c, axis=1); i = int(np.argmin(dist))
+        if best is None or dist[i] < best[0]:
+            best = (dist[i], st['u'][i] + t[i] * (st['u'][i + 1] - st['u'][i]), idx)
+    _, u, idx = best
+    L = M['ribs'][k]['L']
+    side = ('R' if idx == 0 else 'L') if e == 0 else ('L' if idx == 0 else 'R')
+    return (u if e == 0 else L - u), side
+
+
+def wall_line(M, node):
+    """(m, c): the plan line m . x = c of the wall or the facade a support stands on, or None."""
+    X = M['X']
+    if abs(X[node][0] - WALL_X) < 0.01:
+        return np.array([1.0, 0.0]), WALL_X
+    if node in FACADE:
+        p, q = X[FACADE[0]], X[FACADE[1]]; d = (q - p) / np.linalg.norm(q - p); m = np.array([-d[1], d[0]])
+        return m, m @ p
+    return None
+
+
 # ---------------------------------------------------------------------------------------------- B-spline fits
 def clamped(n_spans, deg=3):
     return np.r_[[0.0] * deg, np.linspace(0, 1, n_spans + 1), [1.0] * deg]
@@ -305,41 +537,17 @@ def eval_surface(F, n=(30, 10)):
 
 
 # ---------------------------------------------------------------------------------------------- the scheme
-def build(log=print):
-    import io, contextlib
-    with contextlib.redirect_stdout(io.StringIO()):
-        M = dg.main()
+def apply(M, log=print):
+    """Put the scheme into the develop_geometry model M: S (M['S']), the rib frames and edges from S, the falsework
+    under them, the patch meshes lifted onto S, and the patch outlines (M['scheme_pieces'])."""
     S = Shell(M['fair']['V'])
-    e = np.abs(S.err)
-    log(f'S: bicubic B-spline height field, {S.C.shape[0]} x {S.C.shape[1]} control points, knots every {S_KNOT * 1000:.0f} mm;'
-        f' to the faired surface rms {np.sqrt(np.mean(e ** 2)) * 1000:.2f} mm, p99 {np.percentile(e, 99) * 1000:.2f} mm, max {e.max() * 1000:.1f} mm')
+    if log:
+        e = np.abs(S.err)
+        log(f'S: bicubic B-spline height field, {S.C.shape[0]} x {S.C.shape[1]} control points, knots every {S_KNOT * 1000:.0f} mm;'
+            f' to the faired surface rms {np.sqrt(np.mean(e ** 2)) * 1000:.2f} mm, p99 {np.percentile(e, 99) * 1000:.2f} mm, max {e.max() * 1000:.1f} mm')
     strips = [rib_strip(S, r) for r in M['ribs']]
-    ends = rib_ends(M, strips)
-    ribs = {}
-    for k, st in enumerate(strips):
-        G = rib_surface_grid(M, k, st, ends)
-        P3 = np.stack([S.point(row) for row in G])          # rows x m x 3
-        n_along = max(1, int(np.ceil(arclen(P3[len(P3) // 2])[-1] / RIB_SPAN)))
-        F, err = fit_grid(np.transpose(P3, (1, 0, 2)), n_along, 1, deg_v=3)
-        ribs[k] = dict(grid=G, P3=P3, nurbs=F, fit=err)
-    log(f'ribs: {len(ribs)} rib surfaces (geodesic strips of +-{HALF * 1000:.0f} mm, mitred where a rib runs on through a node);'
-        f' fit to the strip at most {max(r["fit"] for r in ribs.values()) * 1000:.2f} mm')
-    patches = {}
-    for f in sorted(M['patches']):
-        pieces = patch_sides(M, f, strips)
-        sides, kinds = four_sides(pieces)
-        G = coons_grid(S, sides)
-        P3 = S.point(G.reshape(-1, 2)).reshape(G.shape[0], G.shape[1], 3)
-        L = [arclen(S.point(s))[-1] for s in sides]
-        F, err = fit_grid(P3, max(2, int(np.ceil(max(L[0], L[2]) / PATCH_SPAN))), max(2, int(np.ceil(max(L[1], L[3]) / PATCH_SPAN))))
-        Q = eval_surface(F, (60, 60)).reshape(-1, 3)
-        dev = Q[:, 2] - S.f(Q[:, :2])
-        patches[f] = dict(pieces=pieces, sides=sides, kinds=kinds, grid=G, P3=P3, nurbs=F, fit=err, dev=float(np.abs(dev).max()))
-        dropped = len(M['patches'][f]['poly']) and [pc[0] for pc in pieces]
-        log(f'  P{f}: sides {" | ".join(kinds)}; surface {F["CV"].shape[0]} x {F["CV"].shape[1]} control points,'
-            f' off S at most {patches[f]["dev"] * 1000:.2f} mm')
-    # rib frames from S for the falsework: centreline, cross direction, normal and edges at the rib samples
-    for k, r in enumerate(M['ribs']):
+    pieces = {f: patch_sides(M, f, strips) for f in sorted(M['patches'])}
+    for k, r in enumerate(M['ribs']):                    # rib frames from S at the rib samples
         st = strips[k]; u = r['u']
         idx = [int(np.argmin(np.abs(st['u'] - x))) for x in u]
         r['P'] = S.point(r['A'] + np.outer(u, r['d']))
@@ -348,11 +556,51 @@ def build(log=print):
         r['left'], r['right'] = S.point(st['grid'][-1][idx]), S.point(st['grid'][0][idx])
         Nl, Nr = S.normal(st['grid'][-1][idx]), S.normal(st['grid'][0][idx])
         r['left_in'], r['right_in'] = r['left'] - dg.C_INTRADOS * Nl, r['right'] - dg.C_INTRADOS * Nr
+    for p in M['patches'].values():
+        p['V'][:, 2] = S.f(p['V'])
+    M['fair']['V'][:, 2] = S.f(M['fair']['V'])
     M['walls'] = dg.falsework(M['D'], M['segs'], M['ribs'], M['cls'], M['X'])
-    twist = [np.degrees(np.ptp(np.arctan(r['sigma']))) for r in M['ribs']]
-    log(f'falsework: {len(M["walls"])} planar stud walls, {sum(len(w["studs"]) for w in M["walls"])} studs;'
-        f' rib twist along a segment median {np.median(twist):.0f} deg, max {np.max(twist):.0f} deg')
-    return dict(M=M, S=S, strips=strips, ribs=ribs, patches=patches)
+    M['S'], M['scheme_strips'], M['scheme_pieces'] = S, strips, pieces
+    if log:
+        twist = [np.degrees(np.ptp(np.arctan(r['sigma']))) for r in M['ribs']]
+        log(f'falsework: {len(M["walls"])} planar stud walls, {sum(len(w["studs"]) for w in M["walls"])} studs;'
+            f' rib twist along a segment median {np.median(twist):.0f} deg, max {np.max(twist):.0f} deg')
+    return M
+
+
+def build(log=print):
+    import io, contextlib
+    with contextlib.redirect_stdout(io.StringIO()):
+        M = dg.main()
+    apply(M, log)
+    S, strips = M['S'], M['scheme_strips']
+    sk = skeleton(M, strips, M['scheme_pieces'])
+    ribs = {}
+    for k, q in sk['quads'].items():                   # edge quads: one knot span per tile cell
+        uu = np.linspace(q['lo'], q['hi'], 4 * q['n'] + 1)
+        G = np.stack([ruling(strips[k], x) for x in uu], axis=1)     # rows x m
+        P3 = np.stack([S.point(row) for row in G])
+        F, err = fit_grid(np.transpose(P3, (1, 0, 2)), q['n'], 1, deg_v=3)
+        ribs[k] = dict(grid=G, P3=P3, nurbs=F, fit=err, n=q['n'], joint=q['joint'])
+    J = np.array([q['joint'] for q in sk['quads'].values()])
+    log(f'skeleton: {len(ribs)} edge quads of one tile (140 mm) across, {sum(q["n"] for q in sk["quads"].values())} cells of one tile'
+        f' and one joint ({J.min() * 1000:.1f}-{J.max() * 1000:.1f} mm); {sum(1 for k in sk["faces"] if k[0] == "node")} node faces,'
+        f' {sum(1 for k in sk["faces"] if k[0] == "foot")} leg feet, {sum(1 for k in sk["faces"] if k[0] == "wall")} wall ends;'
+        f' edge quad surfaces fit to their strips within {max(r["fit"] for r in ribs.values()) * 1000:.2f} mm')
+    patches = {}
+    for f in sorted(M['patches']):
+        pieces = M['scheme_pieces'][f]
+        sides, kinds = four_sides(pieces)
+        G = coons_grid(S, sides)
+        P3 = S.point(G.reshape(-1, 2)).reshape(G.shape[0], G.shape[1], 3)
+        L = [arclen(S.point(s))[-1] for s in sides]
+        F, err = fit_grid(P3, max(2, int(np.ceil(max(L[0], L[2]) / PATCH_SPAN))), max(2, int(np.ceil(max(L[1], L[3]) / PATCH_SPAN))))
+        Q = eval_surface(F, (60, 60)).reshape(-1, 3)
+        dev = Q[:, 2] - S.f(Q[:, :2])
+        patches[f] = dict(pieces=pieces, sides=sides, kinds=kinds, grid=G, P3=P3, nurbs=F, fit=err, dev=float(np.abs(dev).max()))
+        log(f'  P{f}: sides {" | ".join(kinds)}; surface {F["CV"].shape[0]} x {F["CV"].shape[1]} control points,'
+            f' off S at most {patches[f]["dev"] * 1000:.2f} mm')
+    return dict(M=M, S=S, strips=strips, ribs=ribs, patches=patches, skeleton=sk)
 
 
 # ---------------------------------------------------------------------------------------------- export (laika)
@@ -371,15 +619,59 @@ def to_laika(F):
     return srf
 
 
+def sub_surface(S, P, pad=0.0):
+    """The part of S over the plan box of P as a fit dict (its own knot spans, unclamped; same surface there)."""
+    k = 3; out = {}
+    for d, (t, lo, hi) in enumerate(((S.ku, P[:, 0].min() - pad, P[:, 0].max() + pad), (S.kv, P[:, 1].min() - pad, P[:, 1].max() + pad))):
+        ja = max(k, int(np.searchsorted(t, lo, side='right')) - 1); jb = min(len(t) - k - 2, int(np.searchsorted(t, hi, side='right')) - 1)
+        out[d] = (t[ja - k:jb + k + 2], slice(ja - k, jb + 1))
+    C = S.C[out[0][1], out[1][1]]
+    gu = np.array([out[0][0][i + 1:i + 4].mean() for i in range(C.shape[0])])
+    gv = np.array([out[1][0][j + 1:j + 4].mean() for j in range(C.shape[1])])
+    CV = np.stack(np.broadcast_arrays(gu[:, None], gv[None, :], C), axis=-1)
+    return dict(ku=out[0][0], kv=out[1][0], CV=CV, du=3, dv=3)
+
+
 def write_step(scheme, path):
-    """The rib and patch surfaces as faces of one open shell (AP214, millimetres), written by laika."""
+    """One open shell (AP214, millimetres) written by laika: the edge quads and patch surfaces as untrimmed faces, the
+    node faces, leg feet and wall ends as S trimmed by their outline (S is a height field, so its UV is the plan)."""
     from laika_py import NurbsCurve, NurbsSurfaceTrimmed, Point
     from laika_py.file_step import write_file_step_nurbssurfaces_trimmed
     faces = []
     for F in [r['nurbs'] for r in scheme['ribs'].values()] + [p['nurbs'] for p in scheme['patches'].values()]:
         loop = NurbsCurve.create(False, 1, [Point(0, 0, 0), Point(1, 0, 0), Point(1, 1, 0), Point(0, 1, 0), Point(0, 0, 0)])
-        faces.append(NurbsSurfaceTrimmed.create(to_laika(dict(F, CV=1000.0 * F['CV'])), loop))   # laika writes millimetres
+        faces.append(NurbsSurfaceTrimmed.create(to_laika(dict(F, CV=1000.0 * F['CV'])), loop))
+    for key, P in scheme['skeleton']['faces'].items():
+        F = sub_surface(scheme['S'], P, 0.01)
+        F['CV'] = F['CV'] * [1000.0, 1000.0, 1000.0]
+        F['ku'], F['kv'] = F['ku'] * 1000.0, F['kv'] * 1000.0        # parameters in mm too: UV = plan in mm
+        loop = NurbsCurve.create(False, 1, [Point(float(x) * 1000, float(y) * 1000, 0) for x, y in np.vstack([P, P[:1]])])
+        faces.append(NurbsSurfaceTrimmed.create(to_laika(F), loop))
     return write_file_step_nurbssurfaces_trimmed(faces, path)
+
+
+def write_skeleton_obj(scheme, path):
+    """The skeleton as a polygon mesh on S: edge-quad cells, node faces, leg feet, wall ends and patch faces."""
+    S = scheme['S']; V, F, groups = [], [], []
+    def add(P, g):
+        P3 = S.point(P); i0 = len(V); V.extend(P3.tolist()); F.append(list(range(i0 + 1, i0 + len(P3) + 1))); groups.append(g)
+    for k, q in scheme['skeleton']['quads'].items():
+        for i in range(q['n']):
+            R0, R1 = q['rulings'][i], q['rulings'][i + 1]
+            add(np.vstack([R0[[0, -1]], R1[[-1, 0]]]), f'rib_R{k + 1:02d}')
+    for key, P in scheme['skeleton']['faces'].items():
+        add(P, '_'.join(map(str, key)))
+    for f, p in scheme['patches'].items():
+        add(np.vstack([pc[2][:-1] for pc in p['pieces']]), f'patch_P{f}')
+    with open(path, 'w') as fh:
+        fh.write('# MADA skeleton on S (metres)\n')
+        for v in V:
+            fh.write('v %.6f %.6f %.6f\n' % tuple(v))
+        cur = None
+        for face, g in zip(F, groups):
+            if g != cur:
+                fh.write(f'g {g}\n'); cur = g
+            fh.write('f ' + ' '.join(map(str, face)) + '\n')
 
 
 def write_iges(scheme, path):
@@ -392,6 +684,8 @@ def write_iges(scheme, path):
     for k, r in enumerate(scheme['M']['ribs']):
         for C in (r['P'], r['left'], r['right']):
             w.polyline(C)
+    for P in scheme.get('skeleton', {}).get('faces', {}).values():      # node faces, leg feet, wall ends: outlines on S
+        P3 = scheme['S'].point(P); w.polyline(np.vstack([P3, P3[:1]]))
     for wall in scheme['M']['walls']:
         for nm in ('L', 'R'):
             P3, _ = profile_outline(wall, nm)
