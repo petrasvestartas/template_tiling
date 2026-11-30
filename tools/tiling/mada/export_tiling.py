@@ -150,6 +150,50 @@ def csv_tiles(tiles, beds, path):
 
 
 # ---------------------------------------------------------------------------------------------- pictures
+def offset_lines(R, every=1):
+    """The course lines of the top layer: the offsets of the start line at the course pitch (the level sets of its
+    distance field at the course centres), on the top face of the layer. Returns [(points, is_start)]."""
+    if getattr(R, 'd', None) is None:
+        return []
+    d = R.d; dmax, dmin = d.max(), d.min()
+    out = []
+    k = 0
+    while R.o0 + k * tg.PITCH < dmax:
+        if k % every == 0:
+            v = R.o0 + k * tg.PITCH + tg.TILE_W / 2
+            if v > dmin:
+                for P, Nn in tg.isolines(R.V, R.T, R.N, d, v):
+                    out += [(Q, False, Nq) for Q, Nq in _off_holes(R, P + (0.5 * tg.TILE_T + 0.004) * Nn, Nn)]
+        k += 1
+    src = float(np.mean(d[R.src])) if len(getattr(R, 'src', [])) else None   # the start line itself
+    if src is not None:
+        for P, Nn in tg.isolines(R.V, R.T, R.N, d, src):
+            out += [(Q, True, Nq) for Q, Nq in _off_holes(R, P + (0.5 * tg.TILE_T + 0.004) * Nn, Nn)]
+    return out
+
+
+def _runs(P, Nn, keep):
+    """The runs of consecutive kept points of a polyline (at least two points each)."""
+    out, cur = [], []
+    for i in range(len(P)):
+        if keep[i]:
+            cur.append(i)
+        elif cur:
+            out.append(cur); cur = []
+    if cur:
+        out.append(cur)
+    return [(P[c], Nn[c]) for c in out if len(c) >= 2]
+
+
+def _off_holes(R, P, Nn):
+    """A course line without its parts over the openings and outside the outline (the field spans them)."""
+    foot = (P - (tg.OFFSET[R.layer] + 0.5 * tg.TILE_T + 0.004) * Nn)[:, :2]
+    keep = R.outer_path.contains_points(foot)
+    for hp in getattr(R, 'hole_paths', []):
+        keep &= ~hp.contains_points(foot)
+    return _runs(P, Nn, keep)
+
+
 def picture_exploded(F, path):
     M, tiles = F['M'], F['tiles']
     step = 3.4
@@ -165,13 +209,17 @@ def picture_exploded(F, path):
         for t in tiles[L]:
             V, Fc = prism(t)
             lay[name].faces(V, Fc, colour(t), edge=0.55, jitter=0.03, seed=t.id)
+    from pictures import V_
+    for P0, start, N0 in offset_lines(F['top']):             # the course lines on the faces seen from the eye
+        for P, _ in _runs(P0, N0, N0 @ V_ > 0.15):
+            lay['top'].line(P, (0.70, 0.08, 0.08), lw=1.4 if start else 0.3)
     fig, ax = plt.subplots(figsize=(13, 20))
     for name in ('falsework', 'rib', 'patch', 'top'):
         lay[name].draw(ax)
     labels = {'falsework': 'falsework: planar stud walls\nunder the ribs',
               'rib': f'layer 1, ribs: {len(tiles[1])} tiles\none tile across the rib,\na knot at every node (dark)',
               'patch': f'layer 2: {len(tiles[2])} tiles\nevery patch filled between the rib bands,\ntwo rows along every rib, knots turned 90 deg',
-              'top': f'layer 3, top: {len(tiles[3])} tiles\none running bond, courses square to the wall,\nevery tile cut on the edge line'}
+              'top': f'layer 3, top: {len(tiles[3])} tiles\none running bond on one fitted surface,\ncourses = offsets of the line through the middle (red),\nevery tile cut on the edge line'}
     P3 = np.vstack([t.C for t in tiles[3]])
     xs = proj(P3, 0)[:, 0].min() - 0.5
     for name, L in lay.items():
@@ -191,6 +239,9 @@ def picture_plans(F, beds, path):
             O = t.outline(); P = t.centre + np.outer(O[:, 0], t.t) + np.outer(O[:, 1], t.g) + 0.5 * tg.TILE_T * t.n
             polys.append(P[:, :2]); fc.append((0.55, 0.72, 0.85) if t.cut else colour(t))
         ax.add_collection(PolyCollection(polys, facecolors=fc, edgecolors='0.2', linewidths=0.2))
+        if L == 3:                                    # the offset lines the courses are laid on, the start line bold
+            for P, start, _ in offset_lines(F['top']):
+                ax.plot(P[:, 0], P[:, 1], color=(0.75, 0.1, 0.1), lw=1.6 if start else 0.45)
         if L == 2:
             for curves in F.get('network', {}).values():  # the rib network: rib band borders around each fill zone
                 for C in curves:
@@ -220,6 +271,15 @@ def export_all(F, out):
     network = tg.rib_network(F['M'], tg.Surface(F['M'], F['strips'])) if (tg.FILL_LAYER == 1 or tg.RIB_ALONG == 'all') else {}
     F['network'] = network
     nurbs = nurbs_iges(F['M'], os.path.join(out, 'mada_surface_nurbs.igs'), network)
+    top = F['top']
+    if getattr(top, 'fit_surf', None) is not None:     # the fitted top surface (S level) and its course lines
+        w = IgesWriter()
+        fs = top.fit_surf
+        w.surface(fs.C.shape[0], fs.C.shape[1], 3, 3, fs.ku, fs.kv, fs.control_points())
+        for P, _, _ in offset_lines(top):
+            w.polyline(P)
+        w.write(os.path.join(out, 'mada_top_surface.igs'))
+        nurbs['top_surface'] = top.fit_dev
     dxf_tiles(tiles, os.path.join(out, 'mada_tiles_3d.dxf'), network)
     obj_tiles(tiles, os.path.join(out, 'mada_tiles.obj'))
     csv_tiles(tiles, beds, os.path.join(out, 'mada_tiles.csv'))

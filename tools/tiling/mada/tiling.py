@@ -26,6 +26,8 @@ import time
 sys.dont_write_bytecode = True
 
 import numpy as np
+import scipy.sparse as sp
+import scipy.sparse.linalg as spla
 from scipy.spatial import cKDTree
 from matplotlib.path import Path
 import matplotlib.tri as mtri
@@ -74,8 +76,13 @@ TOP_SOURCE = 'cross'     # petras 2026-11-30: turned 90 deg against 'wall'. Was:
                          # the crown) the tiles are cut on the seam. 'wall': parallels of the wall springing only;
                          # 'outline': one field from the whole outline
 SECTION_ITERS = 3
-TOP_COURSES = 'sections'  # petras 23:33 CET: the top courses as plain offsets (sections square to the wall), borders cut;
-                         # 'geodesic': geodesic parallels of the line (wrapped around the openings, kinked behind them)
+TOP_FIT = True           # petras 2026-12-01: the top layer on one fitted smooth surface (B-spline), plain offsets on it
+TOP_FIT_KNOT = 0.10      # knot spacing of the fitted top surface (m)
+TOP_FIT_SMOOTH = 1.0     # weight of its thin plate energy against the fit to the network
+TOP_BAND = (0.004, 0.040)   # the fitted surface stays this far below / above the network (along the normal)
+TOP_COURSES = 'offsets'   # petras 2026-12-01: on the fitted top surface, true offsets (geodesic parallels) of the line through
+                         # the middle of the wall, both ways, at the course pitch; 'sections': least-squares section arc
+                         # length on the network (petras 23:33 CET, before the fitted surface)
 KNOTS = True             # petras: every node a knot, a few tiles mortared together, cut to the node polygon
 EXT_END = 0.30           # courses run on this far past their ends at the outline (then cut to it)
 REFLEX_CUT = 15.0        # an outline corner turning inward by more than this is cut around (the tile becomes an L)
@@ -242,13 +249,14 @@ class Tile:
     along n. The outline is one or more convex parts (`parts`, k x 2 each; two where a tile is cut around a reflex
     corner of the outline into an L); `poly` is their convex hull (the collision tests use it). `lift` moves the whole
     tile along n (a thicker mortar bed below it)."""
-    __slots__ = ('layer', 'region', 'course', 'index', 'C', 't', 'g', 'n', 'parts', 'lift', 'cut', 'prio', 'id', 'notes')
+    __slots__ = ('layer', 'region', 'course', 'index', 'C', 't', 'g', 'n', 'parts', 'lift', 'cut', 'prio', 'id', 'notes', 'ends')
 
     def __init__(self, layer, region, course, index, C, t, g, n, poly, prio):
         self.layer, self.region, self.course, self.index = layer, region, course, index
         self.C, self.t, self.g, self.n = np.asarray(C, float), unit(t), unit(g), unit(n)
         self.parts = [np.asarray(poly, float)]
         self.lift, self.cut, self.prio, self.id, self.notes = 0.0, False, prio, None, []
+        self.ends = None                                  # rib tiles: {face: (centre, rib direction)} for mitres
 
     @property
     def poly(self):
@@ -1738,6 +1746,116 @@ def section_field(R):
     return d
 
 
+class SplineSurf:
+    """A bicubic B-spline height field z(x, y) (the control points at the Greville abscissae, so x(u) = u and
+    y(v) = v): the same point / normal interface as the network (scheme.NetSurf)."""
+
+    def __init__(self, ku, kv, C):
+        from scipy.interpolate import NdBSpline
+        self.ku, self.kv, self.C = ku, kv, C
+        self.f = NdBSpline((ku, kv), C, 3)
+
+    def z(self, xy):
+        return self.f(np.asarray(xy, float).reshape(-1, 2))
+
+    def point(self, xy):
+        xy = np.asarray(xy, float).reshape(-1, 2)
+        return np.column_stack([xy, self.f(xy)])
+
+    def normal(self, xy):
+        xy = np.asarray(xy, float).reshape(-1, 2)
+        return unit(np.column_stack([-self.f(xy, nu=(1, 0)), -self.f(xy, nu=(0, 1)), np.ones(len(xy))]))
+
+    def control_points(self):
+        gu = np.array([self.ku[i + 1:i + 4].mean() for i in range(self.C.shape[0])])
+        gv = np.array([self.kv[j + 1:j + 4].mean() for j in range(self.C.shape[1])])
+        return [[(gu[i], gv[j], self.C[i, j]) for j in range(self.C.shape[1])] for i in range(self.C.shape[0])]
+
+
+def _bspline_gram(kn, nb, deriv):
+    """G[i, j] = integral of B_i^(deriv) B_j^(deriv) over the knot range (cubic, Gauss-Legendre on every span)."""
+    from scipy.interpolate import BSpline
+    xg, wg = np.polynomial.legendre.leggauss(5)
+    br = np.unique(kn)
+    x = (0.5 * (br[:-1] + br[1:])[:, None] + 0.5 * (br[1:] - br[:-1])[:, None] * xg).ravel()
+    w = (0.5 * (br[1:] - br[:-1])[:, None] * wg).ravel()
+    D = BSpline.design_matrix(np.clip(x, kn[3], kn[-4]), kn, 3).toarray()
+    if deriv:
+        D = np.column_stack([BSpline(kn, np.eye(nb)[i], 3).derivative(deriv)(x) for i in range(nb)])
+    return sp.csr_matrix(D.T @ (w[:, None] * D))
+
+
+def _bspline_design(X, ku, kv):
+    from scipy.interpolate import BSpline
+    Bu = BSpline.design_matrix(X[:, 0], ku, 3).tocsr(); Bv = BSpline.design_matrix(X[:, 1], kv, 3).tocsr()
+    nv = Bv.shape[1]
+    iu, wu = Bu.indices.reshape(-1, 4), Bu.data.reshape(-1, 4)
+    iv, wv = Bv.indices.reshape(-1, 4), Bv.data.reshape(-1, 4)
+    cols = (iu[:, :, None] * nv + iv[:, None, :]).reshape(-1)
+    vals = (wu[:, :, None] * wv[:, None, :]).reshape(-1)
+    return sp.csr_matrix((vals, (np.repeat(np.arange(len(X)), 16), cols)), shape=(len(X), Bu.shape[1] * nv))
+
+
+def _box_qp(P, q, B, lo, hi, iters=4000, tol=3e-4):
+    """min 1/2 x'Px + q'x subject to lo <= Bx <= hi: ADMM (the OSQP iteration), rho raised while the constraints are
+    still violated."""
+    n = P.shape[0]
+    BtB = (B.T @ B).tocsc()
+    rho, sigma = 0.1 * P.diagonal().mean() / BtB.diagonal().mean(), 1e-6
+    lu = spla.splu((P + sigma * sp.eye(n) + rho * BtB).tocsc())
+    x = np.zeros(n); z = np.clip(np.zeros(B.shape[0]), lo, hi); y = np.zeros(B.shape[0]); rp = np.inf
+    for it in range(iters):
+        if it in (300, 900, 2000) and rp > tol:
+            rho *= 5.0
+            lu = spla.splu((P + sigma * sp.eye(n) + rho * BtB).tocsc())
+        x = lu.solve(sigma * x - q + B.T @ (rho * z - y))
+        Bx = B @ x
+        z = np.clip(Bx + y / rho, lo, hi)
+        y += rho * (Bx - z)
+        if it % 50 == 0:
+            rp = np.abs(Bx - z).max()
+            if rp < tol and it > 200:
+                break
+    return x
+
+
+def fit_top_surface(R, log=print):
+    """petras: the top layer on one fitted smooth surface, tiled with plain offsets. A bicubic B-spline height field
+    over the plan (knots every TOP_FIT_KNOT): the smoothest (thin plate energy) that stays within the mortar band of
+    the network under it, TOP_BAND[0] below to TOP_BAND[1] above along the normal (the bed takes the difference); free
+    over the openings. The kinks of the network at its seams are smoothed out, the courses then run on a surface
+    without creases. The region's mesh is moved onto it (heights only; the plan mesh is kept)."""
+    X, z0 = R.S[:, :2], R.S[:, 2]
+    nz = np.clip(np.abs(vertex_normals(R.S, R.T)[:, 2]), 0.2, 1.0)
+    holes = np.zeros(len(X), bool)
+    for P in R.hole_paths:
+        holes |= P.contains_points(X, radius=-1e-4)
+    h = TOP_FIT_KNOT
+    def knots(a, b):
+        n = max(1, int(np.ceil((b - a) / h)))
+        return np.r_[[a] * 3, np.linspace(a, b, n + 1), [b] * 3]
+    ku, kv = knots(X[:, 0].min() - 0.05, X[:, 0].max() + 0.05), knots(X[:, 1].min() - 0.05, X[:, 1].max() + 0.05)
+    nu, nv = len(ku) - 4, len(kv) - 4
+    Gu = [_bspline_gram(ku, nu, d) for d in (0, 1, 2)]; Gv = [_bspline_gram(kv, nv, d) for d in (0, 1, 2)]
+    E = sp.kron(Gu[2], Gv[0]) + 2 * sp.kron(Gu[1], Gv[1]) + sp.kron(Gu[0], Gv[2])
+    B = _bspline_design(X, ku, kv)
+    w = np.where(holes, 0.0, 1.0) * nz ** 2
+    lo = np.where(holes, -1e9, z0 - TOP_BAND[0] / nz); hi = np.where(holes, 1e9, z0 + TOP_BAND[1] / nz)
+    c = _box_qp((B.T @ sp.diags(w) @ B + TOP_FIT_SMOOTH * E).tocsc(), -(B.T @ (w * z0)), B, lo, hi)
+    surf = SplineSurf(ku, kv, c.reshape(nu, nv))
+    z = surf.z(X)
+    dn = ((z - z0) * nz)[~holes]
+    R.S = np.column_stack([X, z])
+    R.V = R.S + OFFSET[R.layer] * surf.normal(X)
+    R.N = vertex_normals(R.V, R.T)
+    R.fit_surf = surf
+    R.fit_dev = dict(below_mm=float(-dn.min() * 1000), above_p50_mm=float(np.median(dn) * 1000),
+                     above_p99_mm=float(np.percentile(dn, 99) * 1000), above_max_mm=float(dn.max() * 1000), cp=[nu, nv])
+    log(f'  top surface: bicubic B-spline {nu} x {nv} control points, off the network {R.fit_dev["below_mm"]:.1f} mm below'
+        f' to {R.fit_dev["above_max_mm"]:.1f} mm above (p50 {R.fit_dev["above_p50_mm"]:.1f}, p99 {R.fit_dev["above_p99_mm"]:.1f})')
+    return surf
+
+
 def tri_grad(V, T, d):
     """Gradient (3D) per triangle of a piecewise linear field."""
     e1, e2 = V[T[:, 1]] - V[T[:, 0]], V[T[:, 2]] - V[T[:, 0]]
@@ -2507,9 +2625,45 @@ def min_lift(lo, up):
     return b
 
 
+def mitre_pair(A, B, done):
+    """Two rib tiles of different ribs ending at the same face (node or foot) that clash: both cut on the mitre plane of
+    the two ribs there, the plane through the face centre that halves the angle between the two rib directions (as
+    at a pipe junction), half a joint off it on each side. Each pair is mitred once; a pair still clashing after it
+    is cut the usual way. Returns True when the pair was mitred now."""
+    ea, eb = getattr(A, 'ends', None), getattr(B, 'ends', None)
+    if ea is None or eb is None or (id(A), id(B)) in done:
+        return False
+    if A.region == B.region:                           # two neighbours along a twisted rib: a wedge joint, both cut
+        if A.course != B.course or abs(A.index - B.index) != 1:     # on the plane halfway between them (the
+            return False                               # joint opens on one side, at least the minimum on the other)
+        a, b = (A, B) if A.index < B.index else (B, A)
+        d = b.centre - a.centre
+        ga, gb = a.g * np.sign(a.g @ d), b.g * np.sign(b.g @ d)
+        m = unit(ga + gb)
+        p0 = 0.5 * (a.centre + b.centre)
+        h = 0.5 * JOINT_MIN + 3e-4
+        b.clip(m, m @ p0 + h, 'wedge joint')
+        a.clip(-m, -m @ p0 + h, 'wedge joint')
+        done.update(((id(A), id(B)), (id(B), id(A))))
+        return True
+    common = set(ea) & set(eb)
+    if not common:
+        return False
+    key = min(common, key=lambda k_: np.linalg.norm(ea[k_][0] - A.centre) + np.linalg.norm(eb[k_][0] - B.centre))
+    (c, da), (_, db) = ea[key], eb[key]
+    m = da - db
+    if np.linalg.norm(m) < 1e-6:
+        return False
+    m = unit(m)
+    A.clip(m, m @ c + 0.5 * JOINT, 'mitre')
+    B.clip(-m, -m @ c + 0.5 * JOINT, 'mitre')
+    done.update(((id(A), id(B)), (id(B), id(A))))
+    return True
+
+
 def check_and_repair(tiles, max_rounds=8, log=print):
     """Exact pairwise check; cut (same layer) or lift (layer above) until no pair is below the minimum gap."""
-    history = []
+    history, mitred = [], set()
     for rnd in range(max_rounds):
         tiles = [t for t in tiles if t.ok_size()]
         Vpad, Vs = padded_vertices(tiles)
@@ -2534,7 +2688,9 @@ def check_and_repair(tiles, max_rounds=8, log=print):
             if i in touched or j in touched:
                 continue
             A, Bt = tiles[i], tiles[j]
-            if A.layer == Bt.layer:
+            if A.layer == Bt.layer and mitre_pair(A, Bt, mitred):
+                touched.update((i, j))
+            elif A.layer == Bt.layer:
                 keep, cut = (A, Bt) if A.prio <= Bt.prio else (Bt, A)
                 repair_in_layer(keep, cut, keep.vertices(), cut.vertices())
                 touched.add(i if cut is A else j)
@@ -2551,13 +2707,112 @@ def check_and_repair(tiles, max_rounds=8, log=print):
     return [t for t in tiles if t.ok_size()], history
 
 
+CREASE_SPLIT_DEG = 8.0   # a top tile over a network seam kinked more than this is split on the seam, each half bedded
+
+
+def split_on_creases(M, tiles, layer, log=print):
+    """Top tiles over a kinked seam of the network (a rib edge where patch and rib quad meet at an angle): each is cut
+    on the seam (half a joint off it on each side) and every piece bedded on its own side (best-fit plane of the
+    layer's level surface under it), instead of one flat tile bridging the kink."""
+    NS = net_surface(M)
+    if NS is None:
+        return tiles
+    segs = []                                          # (a, b, kink deg) of the seam pieces, in plan
+    t = np.linspace(0, 1, 41)
+    for (kind, k), CV in M['net']['CV'].items():
+        if kind != 'q':
+            continue
+        for row in (0, 1):
+            E = (bern2t_local(t) @ CV[:, row])[:, :2]
+            out = unit(np.gradient(E, axis=0) @ np.array([[0, -1], [1, 0]]))
+            out = out if row == 0 else -out
+            Ni = NS.normal(E - 0.02 * out); No = NS.normal(E + 0.02 * out)
+            ang = np.degrees(np.arccos(np.clip(np.einsum('ij,ij->i', Ni, No), -1, 1)))
+            for i in range(len(E) - 1):
+                if max(ang[i], ang[i + 1]) > CREASE_SPLIT_DEG:
+                    segs.append((E[i], E[i + 1]))
+    if not segs:
+        return tiles
+    mids = cKDTree(np.array([0.5 * (a + b) for a, b in segs]))
+    out_tiles, n_split = [], 0
+    for tl in tiles:
+        if tl.layer != layer:
+            out_tiles.append(tl); continue
+        c0 = tl.C - OFFSET[layer] * tl.n
+        near = mids.query_ball_point(c0[:2], 0.12)
+        if not near:
+            out_tiles.append(tl); continue
+        A = np.array([segs[i][0] for i in near]); B = np.array([segs[i][1] for i in near])
+        L3 = lambda P: NS.point(P) + OFFSET[layer] * NS.normal(P)
+        A3, B3 = L3(A), L3(B)
+        a2 = np.c_[(A3 - tl.centre) @ tl.t, (A3 - tl.centre) @ tl.g]; b2 = np.c_[(B3 - tl.centre) @ tl.t, (B3 - tl.centre) @ tl.g]
+        P = tl.poly
+        hit = None
+        for p, q in zip(a2, b2):
+            d = q - p; m = np.array([-d[1], d[0]]) / max(np.linalg.norm(d), 1e-12)
+            s = P @ m - p @ m
+            if s.min() < -0.01 and s.max() > 0.01:     # the seam line runs through the tile
+                hit = (m, p @ m); break
+        if hit is None:
+            out_tiles.append(tl); continue
+        m, h = hit
+        for sgn in (1.0, -1.0):
+            parts = []
+            for part in tl.parts:
+                if len(part) < 3:
+                    continue
+                Q = clip_halfplane(part, sgn * m[0], sgn * m[1], sgn * h + 0.5 * JOINT)
+                if len(Q) >= 3 and poly_area(Q) > 1e-6:
+                    parts.append(Q)
+            if not parts:
+                continue
+            nt = Tile(tl.layer, tl.region, tl.course, tl.index, tl.C, tl.t, tl.g, tl.n, parts[0], tl.prio + (sgn,))
+            nt.parts = parts; nt.notes = list(tl.notes) + ['crease']; nt.cut = True; nt.lift = tl.lift
+            bed_part(NS, nt, layer)
+            if nt.ok_size():
+                out_tiles.append(nt)
+        n_split += 1
+    log(f'layer {layer}: {n_split} tiles split on kinked seams (over {CREASE_SPLIT_DEG:.0f} deg), each half bedded')
+    return out_tiles
+
+
+def bern2t_local(t):
+    t = np.asarray(t, float)
+    return np.column_stack([(1 - t) ** 2, 2 * t * (1 - t), t ** 2])
+
+
+def bed_part(NS, tl, layer):
+    """Turn and move a (cut) tile onto the best-fit plane of its layer's level surface under its outline."""
+    G = np.vstack([p for p in tl.parts if len(p) >= 3])
+    G = np.vstack([G, G.mean(0)[None]])
+    P = tl.centre + np.outer(G[:, 0], tl.t) + np.outer(G[:, 1], tl.g)
+    xy = P[:, :2].copy()
+    for _ in range(3):
+        Q, N = NS.point(xy), NS.normal(xy)
+        d = np.einsum('ij,ij->i', P - Q, N)
+        xy = (P - d[:, None] * N)[:, :2]
+    Bp = Q + OFFSET[layer] * N
+    c = Bp.mean(0)
+    nn = np.linalg.svd(Bp - c)[2][2]
+    nn = nn if nn @ tl.n > 0 else -nn
+    if np.degrees(np.arccos(np.clip(nn @ tl.n, -1, 1))) > 30:
+        return
+    T = unit(tl.t - (tl.t @ nn) * nn); Gv = np.cross(nn, T)
+    C_new = tl.C + ((c - tl.C) @ nn) * nn               # the old centre moved onto the plane
+    new_parts = []
+    for part in tl.parts:                              # the outline carried over into the new plane
+        V3 = tl.C + np.outer(part[:, 0], tl.t) + np.outer(part[:, 1], tl.g)
+        new_parts.append(np.c_[(V3 - C_new) @ T, (V3 - C_new) @ Gv])
+    tl.C, tl.t, tl.g, tl.n, tl.parts = C_new, T, Gv, nn, new_parts
+
+
 def fill_holes(M, tiles, layer, R, gcuts, h=0.005, min_area=5e-4, log=print):
     """Close the open spots a layer still has (wider than a 15 mm joint, larger than min_area): seen from above at the
     layer's level, every spot gets the tiles of its nearest course carried on over it (running bond, the same
     frame, each bedded on the network), cut to the outline; the collision repair then trims them against their
     neighbours with a joint. Returns the new tiles."""
     from scipy import ndimage
-    NS = net_surface(M)
+    NS = (getattr(R, 'fit_surf', None) if layer == R.layer else None) or net_surface(M)
     mine = [t for t in tiles if t.layer == layer]
     if NS is None or not mine:
         return []
@@ -2591,7 +2846,7 @@ def fill_holes(M, tiles, layer, R, gcuts, h=0.005, min_area=5e-4, log=print):
         return []
     tree = cKDTree(np.array(cen))
     full = np.array([[-TILE_L / 2, -TILE_W / 2], [TILE_L / 2, -TILE_W / 2], [TILE_L / 2, TILE_W / 2], [-TILE_L / 2, TILE_W / 2]])
-    new = []
+    new, laid = [], set()
     for c in range(1, n + 1):
         yy, xx = np.where(lab == c)
         if len(yy) * h * h < min_area:
@@ -2618,7 +2873,9 @@ def fill_holes(M, tiles, layer, R, gcuts, h=0.005, min_area=5e-4, log=print):
                       full.copy(), (9999, c, i, j))
             R.clip(tl)
             apply_global(tl, gcuts)
-            if tl.ok_size() and on_network(NS, tl):
+            key = tuple(np.round(tl.C, 3))
+            if tl.ok_size() and on_network(NS, tl) and key not in laid:   # (two spots can ask for the same tile)
+                laid.add(key)
                 tl.cut = True
                 tl.notes.append('fill')
                 new.append(tl)
@@ -2647,6 +2904,8 @@ def build_fields(log=print):
     log(f'free half strips: {len(strips)}, mitred corners: {sum(1 for s in strips.values() for e in s["ends"].values() if e and e["kind"] == "mitre") // 2}')
     surf = Surface(M, strips)
     top = shell_region(M, strips, surf)
+    if TOP_FIT:
+        fit_top_surface(top, log)
     heat_field(top)
     rep = field_report(top, H_MESH_TOP)
     log(f'  top: {len(top.V)} vertices, courses {top.how}; |grad d| median {rep["median"]:.3f}, within 2 %: {rep["within_2pc"]:.0%}')
@@ -2933,7 +3192,11 @@ def skeleton_rib_layer(M, gcuts, layer=1):
             if 'band' not in tl.notes:
                 tl.notes.append('band')
 
+    axes = {}                                          # rib -> {face: (face centre, rib direction away from it)}
     for key, P in sk['faces'].items():
+        P = dedupe2(np.asarray(P, float), tol=1e-4)    # a face outline without its zero-length edges, counter-clockwise
+        if poly_area(P) < 0:
+            P = P[::-1]
         cen = P.mean(0)
         ins = []                                       # (score, k, end) of the ribs ending at this face
         for k, q in sk['quads'].items():
@@ -2945,6 +3208,11 @@ def skeleton_rib_layer(M, gcuts, layer=1):
                     through = sum(1 for k2 in sk['quads'] if k2 != k and chain_of.get(k2) == chain_of.get(k)
                                   and key[1] in (segs[k2][0], segs[k2][2]))
                 ins.append(((through, M['ribs'][k]['L']), k, end))
+        c3 = layer_pts(cen[None])[0]
+        for _, k, end in ins:                          # the mitre axes at this face (see check_and_repair)
+            q, r = sk['quads'][k], M['ribs'][k]
+            u_in = (q['lo'] + 0.3) if end == 0 else (q['hi'] - 0.3)
+            axes.setdefault(k, {})[key] = (c3, unit(layer_pts((r['A'] + u_in * r['d'])[None])[0] - c3))
         ins.sort(key=lambda x: x[0], reverse=True)
         n = len(P)
         on_end = np.array([end_tree.query(P[i])[0] < 1e-6 and end_tree.query(P[(i + 1) % n])[0] < 1e-6 for i in range(n)])
@@ -2961,16 +3229,21 @@ def skeleton_rib_layer(M, gcuts, layer=1):
             on_rul = [i_ for i_ in range(n) if on_end[i_] and abs(unit(P[(i_ + 1) % n] - P[i_]) @ er) > 0.9]
             if layer == 1:
                 b = (P - cen) @ ed
-                if len(on_rul) >= 2:                   # the two end rulings of the through chain: the ladder between
-                    s_r = sorted(((P[i_] + P[(i_ + 1) % n]) / 2 - cen) @ ed for i_ in on_rul)
-                    lo_, hi_ = s_r[0] + JOINT / 2, s_r[-1] - JOINT / 2
+                s_r = sorted(((P[i_] + P[(i_ + 1) % n]) / 2 - cen) @ ed for i_ in on_rul)
+                if len(s_r) >= 2 and s_r[-1] - s_r[0] > TILE_W / 2:    # the two end rulings of the through chain:
+                    start, sgn = s_r[0] + JOINT / 2, 1.0               # the ladder between them
+                    W = s_r[-1] - JOINT / 2 - start
+                elif s_r:                              # one end ruling (a node where the chain turns): the ladder
+                    s0 = s_r[0]                        # runs on from it across the face
+                    sgn = 1.0 if b.max() - s0 > s0 - b.min() else -1.0
+                    start = s0 + sgn * JOINT / 2
+                    W = (b.max() - start) if sgn > 0 else (start - b.min())
                 else:
-                    lo_, hi_ = b.min(), b.max()
-                W = hi_ - lo_                          # the ladder runs on at the rib's pitch from one ruling; the
-                m = max(1, int(np.ceil((W + JOINT) / pw)))   # last row is cut at the other (kept, however narrow)
-                a = (P - cen) @ er
+                    start, sgn, W = b.min(), 1.0, b.max() - b.min()
+                m = max(1, int(np.ceil((W + JOINT) / pw)))   # at the rib's pitch from one ruling; the last row is cut
+                a = (P - cen) @ er                           # at the other side (kept, however narrow)
                 for jr in range(m):
-                    y = lo_ + TILE_W / 2 + jr * pw
+                    y = start + sgn * (TILE_W / 2 + jr * pw)
                     for ii in range(int(np.floor(a.min() / pl)) - 1, int(np.ceil(a.max() / pl)) + 2):
                         tl = tile(cen + ii * pl * er + y * ed, er, region, jr, ii, (0, -2, jr, ii))
                         if cut_to_face(tl, Q3):
@@ -3013,6 +3286,9 @@ def skeleton_rib_layer(M, gcuts, layer=1):
                 if len(tl.poly) >= 3:
                     keep(tl, tiles)
             placed.append((k, mid))
+    for tl in tiles:
+        if tl.region.startswith('R'):
+            tl.ends = axes.get(int(tl.region[1:]) - 1, {})
     return tiles, None
 
 
@@ -3067,9 +3343,11 @@ def lay_tiles(F, log=print):
     NS = net_surface(M)
     if NS is not None:                                 # a last check against the network itself: a tile turned off
         keep2 = [t for t in tiles2 if on_network(NS, t)]                  # the surface (more than 30 deg) or far
-        keep3 = [t for t in tiles3 if on_network(NS, t)]                  # off its level (50 mm) is a stray: left out
+        keep3 = [t for t in tiles3 if on_network(getattr(top, 'fit_surf', None) or NS, t)]   # off its level (50 mm): a stray
         log(f'strays left out: {len(tiles2) - len(keep2)} in layer 2, {len(tiles3) - len(keep3)} in layer 3')
         tiles2, tiles3 = keep2, keep3
+    if getattr(top, 'fit_surf', None) is None:        # (the fitted top surface has no creases)
+        tiles3 = split_on_creases(M, tiles3, 3, log=log)
     log('collision check (GJK on every pair of neighbouring tiles):')
     tiles, history = check_and_repair(tiles1 + tiles2 + tiles3, log=log)
     extra = fill_holes(M, tiles, 2, top, gcuts, log=log) + fill_holes(M, tiles, 3, top, gcuts, log=log)
