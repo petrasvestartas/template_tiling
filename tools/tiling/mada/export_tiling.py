@@ -26,7 +26,12 @@ LAYER_COLOUR = {1: (0.80, 0.45, 0.33), 2: (0.88, 0.66, 0.46), 3: (0.93, 0.80, 0.
 FILL_COLOUR = (0.91, 0.63, 0.48)     # the fills in layer 1, between the ribs
 
 
+KNOT_COLOUR = {1: (0.55, 0.27, 0.20), 2: (0.66, 0.42, 0.27)}   # the knots: a few tiles mortared together at a node
+
+
 def colour(t):
+    if t.region.startswith('K'):
+        return KNOT_COLOUR.get(t.layer, LAYER_COLOUR[t.layer])
     return FILL_COLOUR if t.layer == 1 and t.region.startswith('F') else LAYER_COLOUR[t.layer]
 NURBS_KNOT_STEP = 0.10      # knot spacing (m) of the bicubic NURBS fitted to the faired surface
 
@@ -92,8 +97,10 @@ def nurbs_iges(M, path, network=None):
 
 # ---------------------------------------------------------------------------------------------- tiles
 def prism(t):
-    """Vertices and faces of a tile prism (bottom face, top face, sides)."""
-    V = t.vertices(); k = len(t.poly)
+    """Vertices and faces of a tile prism (bottom face, top face, sides); an L-cut tile by its whole outline."""
+    O = t.outline(); k = len(O)
+    P = t.centre + np.outer(O[:, 0], t.t) + np.outer(O[:, 1], t.g)
+    V = np.vstack([P - 0.5 * tg.TILE_T * t.n, P + 0.5 * tg.TILE_T * t.n])
     F = [list(range(k))[::-1], list(range(k, 2 * k))] + [[i, (i + 1) % k, k + (i + 1) % k, k + i] for i in range(k)]
     return V, F
 
@@ -139,7 +146,7 @@ def csv_tiles(tiles, beds, path):
             w.writerow([t.id, t.layer, t.region, t.course, t.index, *np.round(c, 4), *np.round(t.t, 4), *np.round(t.n, 4),
                         int(t.cut), round(t.area() / (tg.TILE_L * tg.TILE_W), 3), round(t.lift * 1000, 1),
                         round(beds.get(t.id, 0.0) * 1000, 1), ' '.join(t.notes),
-                        ' '.join(f'{x * 1000:.0f};{y * 1000:.0f}' for x, y in t.poly)])
+                        ' '.join(f'{x * 1000:.0f};{y * 1000:.0f}' for x, y in t.outline())])
 
 
 # ---------------------------------------------------------------------------------------------- pictures
@@ -162,9 +169,9 @@ def picture_exploded(F, path):
     for name in ('falsework', 'rib', 'patch', 'top'):
         lay[name].draw(ax)
     labels = {'falsework': 'falsework: planar stud walls\nunder the ribs',
-              'rib': f'layer 1, ribs: {len(tiles[1])} tiles\none tile across the rib,\ncontinuous through the nodes',
-              'patch': f'layer 2: {len(tiles[2])} tiles\nevery patch filled between the rib bands,\ntwo rows along every rib',
-              'top': f'layer 3, top: {len(tiles[3])} tiles\none running bond\nfrom the wall to the far end'}
+              'rib': f'layer 1, ribs: {len(tiles[1])} tiles\none tile across the rib,\na knot at every node (dark)',
+              'patch': f'layer 2: {len(tiles[2])} tiles\nevery patch filled between the rib bands,\ntwo rows along every rib, knots turned 90 deg',
+              'top': f'layer 3, top: {len(tiles[3])} tiles\none running bond, courses square to the wall,\nevery tile cut on the edge line'}
     P3 = np.vstack([t.C for t in tiles[3]])
     xs = proj(P3, 0)[:, 0].min() - 0.5
     for name, L in lay.items():
@@ -181,7 +188,7 @@ def picture_plans(F, beds, path):
     for ax, L in zip(axs.ravel()[:3], (1, 2, 3)):
         polys, fc = [], []
         for t in tiles[L]:
-            P = t.centre + np.outer(t.poly[:, 0], t.t) + np.outer(t.poly[:, 1], t.g) + 0.5 * tg.TILE_T * t.n
+            O = t.outline(); P = t.centre + np.outer(O[:, 0], t.t) + np.outer(O[:, 1], t.g) + 0.5 * tg.TILE_T * t.n
             polys.append(P[:, :2]); fc.append((0.55, 0.72, 0.85) if t.cut else colour(t))
         ax.add_collection(PolyCollection(polys, facecolors=fc, edgecolors='0.2', linewidths=0.2))
         if L == 2:
@@ -195,7 +202,7 @@ def picture_plans(F, beds, path):
     for L in (2, 3):
         pass
     for t in tiles[3]:
-        P = t.centre + np.outer(t.poly[:, 0], t.t) + np.outer(t.poly[:, 1], t.g)
+        O = t.outline(); P = t.centre + np.outer(O[:, 0], t.t) + np.outer(O[:, 1], t.g)
         polys.append(P[:, :2]); val.append(beds.get(t.id, 0.0) * 1000)
     pc = PolyCollection(polys, array=np.array(val), cmap='magma_r', edgecolors='0.3', linewidths=0.15)
     pc.set_clim(0, 10); ax.add_collection(pc); plt.colorbar(pc, ax=ax, shrink=0.7, label='mm')

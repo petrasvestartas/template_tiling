@@ -46,11 +46,12 @@ JOINT_MIN = 0.005        # smallest joint accepted between two tiles of one laye
 BED_MIN = 0.005          # smallest mortar bed accepted between two layers
 LIFT_MAX = 0.020         # a tile clashing with the layer below is lifted (thicker bed) up to this much, else cut
 JOINT_MAX = 0.015        # widest joint used to share out a short leftover along a rib
-PIECE_MIN_W = 0.010      # a cut tile narrower than this is left out (spot closed with mortar)
-PIECE_MIN_AREA = 0.02    # ... or smaller than this fraction of a full tile: the courses run on to the border and every
+PIECE_MIN_W = 0.002      # petras: every piece is kept, however small (only a sliver under 2 mm is dust)
+PIECE_MIN_AREA = 0.001   # ... or smaller than this fraction of a full tile: the courses run on to the border and every
                          # tile is cut there, small pieces included, so the edge is one clean line
 KINK_DEG = 8.0           # a course line that turns more than this (over KINK_WIN) is split there with a mitre
 KINK_WIN = 0.04
+KINK_EDGE = 0.12         # ... but not this close to a course line's end (the outline): there the line runs on and is cut
 MITRE_DEG = 3.0          # a rib bending more than this at a crossing gets a mitre joint
 H_RIB, H_PATCH = 0.0125, 0.02   # finer sampling than the surface delivery: 12.5 mm along ribs, 20 mm patch mesh
 dg.H_RIB, dg.H_PATCH = H_RIB, H_PATCH
@@ -61,15 +62,20 @@ T_FILL = dg.T_FILL
 OFFSET = {1: -(T_FILL / 2 + BED + TILE_T / 2),   # layer mid-surfaces along the normal of S
           2: -(T_FILL / 2 - TILE_T / 2),
           3: +(T_FILL / 2 - TILE_T / 2)}
+if dg.REF_INTRADOS:      # S is the inner face (rib underside, falsework top): layer 1 rests on it, the rest stack outward
+    OFFSET = {k: v + dg.C_REF for k, v in OFFSET.items()}
 LAYER_NAME = {1: 'rib', 2: 'patch', 3: 'top'}
 # Course direction of the patch layer. Default: courses parallel to the longer pair of opposite sides, starting from
 # the longer side; patches that spring from a support (floor or facade) get courses in rings around the support.
 # Fig. 2b differs from the default in these patches (start side as a pair of corner nodes):
 START_SIDE = {5: (0, 8), 39: (41, 50)}
-TOP_SOURCE = 'wall'      # layer 3, as built (construction video): courses run along the free edges (shell edge and openings),
+TOP_SOURCE = 'cross'     # petras 2026-11-30: turned 90 deg against 'wall'. Was: layer 3, as built (construction video): courses run along the free edges (shell edge and openings),
                          # from the legs up over the crown, one field per edge chain; where two chains' courses meet (on
                          # the crown) the tiles are cut on the seam. 'wall': parallels of the wall springing only;
                          # 'outline': one field from the whole outline
+KNOTS = True             # petras: every node a knot, a few tiles mortared together, cut to the node polygon
+EXT_END = 0.30           # courses run on this far past their ends at the outline (then cut to it)
+REFLEX_CUT = 15.0        # an outline corner turning inward by more than this is cut around (the tile becomes an L)
 REFLEX_DEG = 30.0        # layer 3: an edge chain that turns away from the shell by more than this (an opening corner, a notch
                          # of the outline) is split there; each side's courses run straight on past the corner and meet the
                          # other side's on a mitre (the polygon offset with mitre joins, the straight skeleton), not in a fan
@@ -99,6 +105,27 @@ WALL_TOL = 0.01         # the traced wall supports 0-4 lie within 4 mm of x = 0
 def unit(v):
     v = np.asarray(v, float)
     return v / np.linalg.norm(v, axis=-1, keepdims=True)
+
+
+def net_surface(M):
+    """The exact network surface of the 3-point scheme (scheme.NetSurf), built once and kept in M."""
+    if M.get('net') is None:
+        return None
+    if M.get('NS') is None:
+        import scheme as sch
+        M['NS'] = sch.NetSurf(M['net'], M['skeleton']['faces'])
+    return M['NS']
+
+
+def seam_normal(NS, xy, out, e=0.02):
+    """The joint direction on a seam between two surfaces of the network at plan points xy (out: plan direction
+    across the seam): the bisector of the two surfaces' normals, so the layers on both sides are cut on one shared
+    plane (a mitre); the surface's own normal where nothing lies beyond (a free edge)."""
+    xy = np.atleast_2d(xy); out = np.broadcast_to(out, xy.shape)
+    Ni = NS.normal(xy - e * out)
+    _, _, on = NS._surf(xy + e * out)
+    No = NS.normal(xy + e * out)
+    return unit(np.where(on[:, None], Ni + No, Ni))
 
 
 def clip_halfplane(P, a, b, c):
@@ -208,15 +235,35 @@ def at_arc(P, s, x):
 
 # ============================================================================================== tiles
 class Tile:
-    """A flat tile: convex outline `poly` (k x 2) in its own plane (centre C, long axis t, short axis g, normal n),
-    extruded +-TILE_T / 2 along n. `lift` moves the whole tile along n (a thicker mortar bed below it)."""
-    __slots__ = ('layer', 'region', 'course', 'index', 'C', 't', 'g', 'n', 'poly', 'lift', 'cut', 'prio', 'id', 'notes')
+    """A flat tile: outline in its own plane (centre C, long axis t, short axis g, normal n), extruded +-TILE_T / 2
+    along n. The outline is one or more convex parts (`parts`, k x 2 each; two where a tile is cut around a reflex
+    corner of the outline into an L); `poly` is their convex hull (the collision tests use it). `lift` moves the whole
+    tile along n (a thicker mortar bed below it)."""
+    __slots__ = ('layer', 'region', 'course', 'index', 'C', 't', 'g', 'n', 'parts', 'lift', 'cut', 'prio', 'id', 'notes')
 
     def __init__(self, layer, region, course, index, C, t, g, n, poly, prio):
         self.layer, self.region, self.course, self.index = layer, region, course, index
         self.C, self.t, self.g, self.n = np.asarray(C, float), unit(t), unit(g), unit(n)
-        self.poly = np.asarray(poly, float)
+        self.parts = [np.asarray(poly, float)]
         self.lift, self.cut, self.prio, self.id, self.notes = 0.0, False, prio, None, []
+
+    @property
+    def poly(self):
+        P = [p for p in self.parts if len(p) >= 3]
+        if not P:
+            return np.zeros((0, 2))
+        if len(P) == 1:
+            return P[0]
+        Q = np.vstack(P)
+        try:
+            from scipy.spatial import ConvexHull
+            return Q[ConvexHull(Q).vertices]
+        except Exception:
+            return P[int(np.argmax([poly_area(p) for p in P]))]
+
+    @poly.setter
+    def poly(self, P):
+        self.parts = [np.asarray(P, float).reshape(-1, 2)]
 
     @property
     def centre(self):
@@ -227,28 +274,83 @@ class Tile:
         m = np.asarray(m, float)
         a, b = m @ self.t, m @ self.g
         c = h - m @ self.centre + 0.5 * TILE_T * abs(m @ self.n)
-        P = self.poly
-        if len(P) == 0:
+        hit = False
+        out = []
+        for P in self.parts:
+            if len(P) == 0:
+                continue
+            f = P[:, 0] * a + P[:, 1] * b - c
+            if f.min() >= -1e-12:
+                out.append(P); continue
+            hit = True
+            Q = clip_halfplane(P, a, b, c)
+            if len(Q) >= 3 and poly_area(Q) > 1e-10:
+                out.append(Q)
+        if not hit:
             return False
-        f = P[:, 0] * a + P[:, 1] * b - c
-        if f.min() >= -1e-12:
-            return False
-        self.poly = clip_halfplane(P, a, b, c)
+        self.parts = out if out else [np.zeros((0, 2))]
         self.cut = True
         if why and why not in self.notes:
             self.notes.append(why)
         return True
+
+    def outline(self):
+        """The outline of the tile (the union of its parts), counter-clockwise, in tile coordinates."""
+        P = [p for p in self.parts if len(p) >= 3]
+        if len(P) <= 1:
+            return P[0] if P else np.zeros((0, 2))
+        return union_convex(P)
 
     def vertices(self):
         P = self.centre + np.outer(self.poly[:, 0], self.t) + np.outer(self.poly[:, 1], self.g)
         return np.vstack([P - 0.5 * TILE_T * self.n, P + 0.5 * TILE_T * self.n])
 
     def area(self):
-        return poly_area(self.poly)
+        return float(sum(poly_area(p) for p in self.parts if len(p) >= 3))
 
     def ok_size(self):
-        return (len(self.poly) >= 3 and self.area() >= PIECE_MIN_AREA * TILE_L * TILE_W
-                and poly_min_width(self.poly) >= PIECE_MIN_W)
+        P = [p for p in self.parts if len(p) >= 3]
+        return (len(P) > 0 and self.area() >= PIECE_MIN_AREA * TILE_L * TILE_W
+                and max(poly_min_width(p) for p in P) >= PIECE_MIN_W)
+
+
+def union_convex(parts, tol=1e-7):
+    """Outline of the union of convex polygons that touch along shared lines (a tile cut into an L): every edge is
+    split at the other polygons' vertices lying on it, opposite pieces cancel, the rest is chained."""
+    parts = [p if poly_area(p) > 0 else p[::-1] for p in parts]
+    V = np.vstack(parts)
+    segs = []
+    for P in parts:
+        for i in range(len(P)):
+            a, b = P[i], P[(i + 1) % len(P)]
+            ab = b - a; L2 = ab @ ab
+            if L2 < tol ** 2:
+                continue
+            t = ((V - a) @ ab) / L2
+            d = np.abs(ab[0] * (V[:, 1] - a[1]) - ab[1] * (V[:, 0] - a[0])) / np.sqrt(L2)
+            ts = np.unique(np.r_[0.0, t[(d < 1e-6) & (t > 1e-6) & (t < 1 - 1e-6)], 1.0])
+            for t0, t1 in zip(ts[:-1], ts[1:]):
+                segs.append((a + t0 * ab, a + t1 * ab))
+    key = lambda p: (round(float(p[0]) / 1e-6), round(float(p[1]) / 1e-6))
+    D = {}
+    for a, b in segs:
+        D[(key(a), key(b))] = (a, b)
+    keep = {k: v for k, v in D.items() if (k[1], k[0]) not in D}
+    nxt = {k[0]: (k[1], v[0]) for k, v in keep.items()}
+    if not nxt:
+        return parts[0]
+    start = next(iter(nxt)); out = []; cur = start
+    for _ in range(len(nxt) + 1):
+        if cur not in nxt:
+            break
+        cur, p = nxt[cur][0], nxt[cur][1]
+        out.append(p)
+        if cur == start:
+            break
+    P = np.array(out)
+    if len(P) < 3 or abs(poly_area(P)) < 0.5 * sum(poly_area(p) for p in parts):     # chaining failed: largest part
+        return parts[int(np.argmax([poly_area(p) for p in parts]))]
+    return P
 
 
 def global_cuts(M):
@@ -563,6 +665,96 @@ def union_outline(outlines):
     return loops
 
 
+def scheme_outline(M, n=41):
+    """The shell outline from the 3-point scheme: the union of its faces (edge quads between their parabola edges,
+    patches, node faces and leg feet, all through the same corner points), shared segments cancelled. The free quad
+    edges are parabolas ('edge', cut vertically), node chamfers 'edge', quad ends and feet on the ground 'support'.
+    Returns loops [(points, kinds, owners)], the outer one first, counter-clockwise (openings clockwise)."""
+    import scheme as scm
+    net, sk, segs = M['net'], M['skeleton'], M['segs']
+    X = net['X'][:, :2]
+    t = np.linspace(0, 1, n)
+    B = scm.bern2t(t)
+    edge_pts = {key: B @ X[e] for key, e in net['edges'].items()}
+    polys = []                                       # (points, kinds, owners) counter-clockwise
+    def add(P, kinds, owners):
+        P = np.asarray(P, float)
+        keep = np.r_[True, np.linalg.norm(np.diff(P, axis=0), axis=1) > 1e-9]
+        P, kinds, owners = P[keep], [kd for kd, k_ in zip(kinds, keep) if k_], [o for o, k_ in zip(owners, keep) if k_]
+        if np.linalg.norm(P[-1] - P[0]) < 1e-9:
+            P, kinds, owners = P[:-1], kinds[:-1], owners[:-1]
+        if len(P) < 3:
+            return
+        if dg.area(P) < 0:                          # reverse, keeping each kind on its segment
+            P = P[::-1]; kinds = kinds[::-1][1:] + kinds[::-1][:1]; owners = owners[::-1][1:] + owners[::-1][:1]
+        polys.append((P, kinds, owners))
+    for k in sk['quads']:
+        R, Lf = edge_pts[(k, 0)], edge_pts[(k, 1)]
+        P = np.vstack([R[:-1], [R[-1]], Lf[::-1][:-1], [Lf[0]]])
+        kinds = ['edge'] * (n - 1) + ['support'] + ['edge'] * (n - 1) + ['support']
+        add(P, kinds, [k] * len(P))
+    for f, sides in net['pinfo'].items():
+        P, kinds, owners = [], [], []
+        for sd in sides:
+            Q = B @ X[sd[3]]
+            P += list(Q[:-1]); kinds += (['edge'] if sd[0] == 'rib' else ['support']) * (n - 1)
+            owners += [sd[1][0] if sd[0] == 'rib' else None] * (n - 1)
+        add(P, kinds, owners)
+    inc = {}
+    for k, (a, e, b) in enumerate(segs):
+        inc.setdefault(a, []).append((k, 0)); inc.setdefault(b, []).append((k, 1))
+    away = lambda k, end: M['ribs'][k]['d'] * (1 if end == 0 else -1)
+    corner = lambda k, row, end: X[net['edges'][(k, row)][0 if end == 0 else 2]]
+    for v, ks in inc.items():                       # node faces: the quad-end chords around the node, in order
+        if len(ks) < 2:
+            continue
+        ks = sorted(ks, key=lambda ke: np.arctan2(*away(*ke)[::-1]))
+        P = []
+        for k, e in ks:
+            P += [corner(k, 0, 0), corner(k, 1, 0)] if e == 0 else [corner(k, 1, 1), corner(k, 0, 1)]
+        add(P, ['edge'] * len(P), [None] * len(P))
+    for ft_key, Pf in sk['faces'].items():           # leg feet: their polygon (on the corner points)
+        if ft_key[0] != 'foot':
+            continue
+        Q = np.array(Pf)
+        tree = cKDTree(X)
+        dd, ii = tree.query(Q)
+        Q[dd < 2e-3] = X[ii[dd < 2e-3]]
+        add(Q, ['support'] * len(Q), [None] * len(Q))
+    key = lambda p: (round(float(p[0]) * 1e6), round(float(p[1]) * 1e6))
+    seg = {}
+    for P, kinds, owners in polys:
+        for i in range(len(P)):
+            a, b = key(P[i]), key(P[(i + 1) % len(P)])
+            if a == b:
+                continue
+            if (b, a) in seg:
+                del seg[(b, a)]
+            else:
+                seg[(a, b)] = (P[i], kinds[i], owners[i])
+    nxt = {}
+    for (a, b) in seg:
+        nxt.setdefault(a, []).append(b)
+    loops, used = [], set()
+    for a0 in list(nxt):
+        for b0 in nxt[a0]:
+            if (a0, b0) in used:
+                continue
+            pts, kinds, owners = [], [], []
+            a, b = a0, b0
+            while (a, b) not in used:
+                used.add((a, b)); p, kd, ow = seg[(a, b)]
+                pts.append(p); kinds.append(kd); owners.append(ow)
+                cand = [c for c in nxt.get(b, []) if (b, c) not in used]
+                if not cand:
+                    break
+                a, b = b, cand[0]
+            if len(pts) >= 3:
+                loops.append((np.array(pts), kinds, owners))
+    loops.sort(key=lambda L: -abs(dg.area(L[0])))
+    return loops
+
+
 def mesh_region(outer, holes, curves, h):
     """CGAL 2D Delaunay refinement of the plan region (Mesh_2: boundary and curves kept as constraints, edges <= h)."""
     outer = np.asarray(outer, float); holes = [np.asarray(x, float) for x in holes]
@@ -642,9 +834,22 @@ class Region:
         """Cut planes along the outline loops [(points, kinds, owners)]: rib seams and strip edges are cut square to the
         surface (normal +-b of the rib), closing lines, corner seams and strip ends vertically."""
         ribs = M['ribs']
-        BP, BM, BH, BW = [], [], [], []
-        for P, kinds, owner in loops:
+        BP, BM, BH, BW, BL, BS = [], [], [], [], [], []
+        self.reflex = []                                   # (loop, arc position, point 2D) of the reflex corners
+        for li, (P, kinds, owner) in enumerate(loops):
             n = len(P)
+            d = np.roll(P, -1, 0) - P; Ls = np.linalg.norm(d, axis=1)
+            s0 = np.r_[0.0, np.cumsum(Ls)[:-1]]
+            ok = Ls > 1e-9
+            ang = np.arctan2(d[:, 1], d[:, 0])
+            prev = np.array([np.where(ok[:i + 1])[0][-1] if ok[:i + 1].any() else np.where(ok)[0][-1] for i in range(n)])
+            for i in range(n):                             # a right turn of the counter-clockwise outline (> 15 deg)
+                j = prev[i - 1] if i > 0 else prev[-1]
+                if not ok[i]:
+                    continue
+                turn = np.degrees((ang[i] - ang[j] + np.pi) % (2 * np.pi) - np.pi)
+                if turn < -REFLEX_CUT:
+                    self.reflex.append((li, s0[i], P[i].copy(), float(np.sum(Ls))))
             for i in range(n):
                 p, q = P[i], P[(i + 1) % n]
                 L = np.linalg.norm(q - p)
@@ -654,12 +859,23 @@ class Region:
                 Q2 = p + np.outer(np.linspace(0, 1, m), q - p)
                 left = np.array([-(q - p)[1], (q - p)[0]]) / L          # inward for a counter-clockwise loop
                 kind, k = kinds[i], owner[i]
-                if kind in ('seam', 'zone') and k is not None:
+                if kind in ('seam', 'zone') and k is not None and M.get('net') is not None:
+                    NSx = net_surface(M)                       # the 3-point scheme: the fill and the rib band meet on
+                    t3 = np.tile(unit(NSx.point(q[None])[0] - NSx.point(p[None])[0]), (m, 1))   # one plane through
+                    nm = unit(np.cross(seam_normal(NSx, Q2, -left), t3))   # the side and the bisector of the two
+                    nm *= np.sign(nm[:, :2] @ left)[:, None]   # normals (a mitre at a kinked seam)
+                elif kind in ('seam', 'zone') and k is not None:
                     r = ribs[k]
                     u = np.clip((Q2 - r['A']) @ r['d'], r['u'][0], r['u'][-1])
                     b = unit(np.column_stack([np.interp(u, r['u'], r['b'][:, c]) for c in range(3)]))
                     sgn = 1.0 if b[:, :2].mean(0) @ left > 0 else -1.0
                     nm = sgn * b
+                elif kind == 'edge' and M.get('net') is not None:   # a free edge of the 3-point scheme: cut square
+                    Sx = M['S']                                     # to the shell (the plane through the edge and the
+                    g = Sx.grad(Q2); dxy = (q - p) / L              # normal of S), so every layer ends on the edge line
+                    t3 = np.column_stack([np.tile(dxy, (m, 1)), g @ dxy])
+                    nm = unit(np.cross(Sx.normal(Q2), t3))
+                    nm *= np.sign(nm[:, :2] @ left)[:, None]
                 else:
                     nm = np.tile([left[0], left[1], 0.0], (m, 1))
                 Z = surf.z(Q2)
@@ -674,36 +890,90 @@ class Region:
                 else:
                     hset = 0.0
                 BP.append(np.column_stack([Q2, Z])); BM.append(nm); BH.append(np.broadcast_to(hset, (m,)).astype(float))
-                BW += [kind] * m
+                BW += [kind] * m; BL += [li] * m; BS.append(s0[i] + np.linspace(0, 1, m) * L)
         self.BP, self.BM, self.BH, self.bwhy = np.vstack(BP), np.vstack(BM), np.concatenate(BH), BW
+        self.BL, self.BS = np.array(BL), np.concatenate(BS)
         self.btree = cKDTree(self.BP)
+        self.rtree = cKDTree(np.array([r[2] for r in self.reflex])) if self.reflex else None
+        P0 = loops[0][0]
+        self.outer_path = Path(np.vstack([P0, P0[:1]]), closed=True)
+        self.loop_len = [float(np.sum(np.linalg.norm(np.roll(P, -1, 0) - P, axis=1))) for P, _, _ in loops]
 
     def clip(self, tile):
-        """Clip a tile by the cut planes of the outline samples under its footprint (the plane through a sample: a
-        tile is kept on the inner side, with its whole thickness, and the setback)."""
+        """Cut a tile to the outline: the cut planes of the outline samples under its footprint (the plane through a
+        sample: a tile is kept on the inner side, with its whole thickness, and the setback). Near a reflex corner of the
+        outline the region is the union of the two sides' half-spaces, not their intersection: the tile is cut into two
+        convex parts (an L), one on each side of the corner, so no corner is lost. Returns the tile (or None)."""
         if self.cell is not None:
             self.clip_seam(tile)
         r = 0.5 * np.hypot(TILE_L, TILE_W) + 0.04
         idx = self.btree.query_ball_point(tile.centre, r)
         if not idx:
             self.drop_over_opening(tile)
-            return
+            return tile
         idx = np.array(idx)
         D = self.BP[idx] - tile.centre
         x, y, z = D @ tile.t, D @ tile.g, D @ tile.n
         near = (np.abs(x) <= TILE_L / 2 + 0.02) & (np.abs(y) <= TILE_W / 2 + 0.02) & (np.abs(z) <= 0.12)
-        for i in idx[near]:
-            m = self.BM[i]
-            tile.clip(m, m @ self.BP[i] + self.BH[i], self.bwhy[i])
+        idx = idx[near]
+        corner = None
+        if self.rtree is not None and len(idx):
+            jj = self.rtree.query_ball_point(tile.centre[:2], 0.5 * np.hypot(TILE_L, TILE_W) + 0.01)
+            if jj:
+                jj = min(jj, key=lambda j: np.linalg.norm(self.reflex[j][2] - tile.centre[:2]))
+                corner = self.reflex[jj]
+        if corner is None:
+            for i in idx:
+                m = self.BM[i]
+                tile.clip(m, m @ self.BP[i] + self.BH[i], self.bwhy[i])
+            self.drop_over_opening(tile)
+            return tile
+        li, sc, pc, Lloop = corner
+        ds = self.BS[idx] - sc
+        ds = (ds + 0.5 * Lloop) % Lloop - 0.5 * Lloop
+        mine = self.BL[idx] == li
+        before = mine & (ds < -1e-9) & (ds > -0.4)
+        after = mine & (ds > 1e-9) & (ds < 0.4)
+        other = ~(before | after) & ~(mine & (np.abs(ds) <= 1e-9))
+        b_last = idx[before][np.argmax(ds[before])] if before.any() else None
+        A = Tile(tile.layer, tile.region, tile.course, tile.index, tile.C, tile.t, tile.g, tile.n, tile.poly, tile.prio)
+        A.parts = [p.copy() for p in tile.parts]; A.notes = list(tile.notes); A.cut = tile.cut; A.lift = tile.lift
+        for i in idx[before | other]:
+            m = self.BM[i]; A.clip(m, m @ self.BP[i] + self.BH[i], self.bwhy[i])
+        for i in idx[after | other]:
+            m = self.BM[i]; tile.clip(m, m @ self.BP[i] + self.BH[i], self.bwhy[i])
+        if b_last is not None:                    # the after-part keeps clear of the before-part (the line A was cut on)
+            m = self.BM[b_last]; h = m @ self.BP[b_last] + self.BH[b_last]
+            a_, b_ = m @ tile.t, m @ tile.g
+            c_ = h - m @ tile.centre + 0.5 * TILE_T * abs(m @ tile.n)
+            tile.parts = [q for q in (clip_halfplane(p, -a_, -b_, -c_) for p in tile.parts if len(p)) if len(q) >= 3 and poly_area(q) > 1e-10] or [np.zeros((0, 2))]
+        parts = [p for p in A.parts + tile.parts if len(p) >= 3 and poly_area(p) > 1e-10]
+        tile.parts = parts or [np.zeros((0, 2))]
+        tile.cut = True
+        for w in A.notes:
+            if w not in tile.notes:
+                tile.notes.append(w)
+        if 'corner' not in tile.notes:
+            tile.notes.append('corner')
         self.drop_over_opening(tile)
+        return tile
 
     def drop_over_opening(self, tile):
-        """A tile whose (cut) outline lies over an opening is left out."""
-        if not getattr(self, 'hole_paths', None) or len(tile.poly) < 3:
-            return
-        c = tile.centre + tile.poly.mean(0) @ np.array([tile.t, tile.g])
-        if any(p.contains_point(c[:2]) for p in self.hole_paths):
-            tile.poly = np.zeros((0, 2))
+        """Parts of a tile lying over an opening or outside the outline (a course run on past the border into the
+        next zone) are left out."""
+        paths = list(getattr(self, 'hole_paths', []) or [])
+        outer = getattr(self, 'outer_path', None)
+        keep = []
+        for p in tile.parts:
+            if len(p) < 3:
+                continue
+            c = (tile.C - OFFSET[tile.layer] * tile.n + p.mean(0) @ np.array([tile.t, tile.g]))[:2]   # on S
+            if any(h.contains_point(c) for h in paths):
+                continue
+            if outer is not None and not outer.contains_point(c, radius=-1e-9) and not outer.contains_point(c, radius=1e-9):
+                continue
+            keep.append(p)
+        tile.parts = keep or [np.zeros((0, 2))]
 
     def clip_seam(self, tile):
         """Cut a tile of edge chain `cell` on the seam to every other chain whose courses reach under its footprint: the
@@ -935,8 +1205,11 @@ def geodesic_network(M, strips, surf, h=NET_H, log=print):
     as holes), its vertices next to the rib centrelines moved onto them, and the geodesic distance from all rib
     centrelines (heat method on the intrinsic Delaunay triangulation, as CGAL Heat_method_3). The band borders are the
     level set d = RIB_BAND: the true offset of the rib curves on the surface, trimmed at the nodes by construction."""
-    outl = [patch_outline(M, f, strips)[:3] for f in sorted(M['patches'])]
-    loops = union_outline(outl)
+    if M.get('net') is not None:                          # the 3-point scheme: its own outline (parabola edges)
+        loops = scheme_outline(M)
+    else:
+        outl = [patch_outline(M, f, strips)[:3] for f in sorted(M['patches'])]
+        loops = union_outline(outl)
     dense = [resample_loop(*L, surf, h) for L in loops]
     curves = [r['P'][:, :2] for r in M['ribs']]
     V2, T = mesh_region(dense[0][0], [L[0] for L in dense[1:]], curves, h)
@@ -1079,24 +1352,25 @@ def scheme_zone(M, f, surf, h=None):
     return dict(V=VS, T=T, P=P, P3=S.point(P), kinds=kinds, owner=owner, sides=sides)
 
 
-def zone_source(sides):
-    """The fill courses start at the lowest long side of the zone (a short side, a leg's tip, would fan them)."""
+def zone_source(sides, force=None):
+    """The fill courses start at the lowest long side of the zone (a short side, a leg's tip, would fan them), or at
+    side `force` (an index into sides)."""
     lmax = max(sd['length'] for sd in sides)
     cand = [sd for sd in sides if sd['length'] >= max(0.15, 0.5 * lmax)]
-    sd = min(cand, key=lambda sd: sd['z'])
+    sd = min(cand, key=lambda sd: sd['z']) if force is None else sides[force]
     o0 = 0.5 * JOINT if sd['kind'] == 'rib' else 0.0
     how = f"from the lowest side up ({'rib band of rib ' + str(sd['seg']) if sd['kind'] == 'rib' else 'support'}, mean height {sd['z']:.2f} m)"
     return [sd['source'][:, :2]], o0, how
 
 
-def patch_region(M, f, strips, surf, h=None, layer=None, top=None, net=None):
+def patch_region(M, f, strips, surf, h=None, layer=None, top=None, net=None, force=None):
     """Layer-2 region of patch f: the patch with its free half strips, meshed with CGAL in plan and lifted onto S."""
     h = h or H_MESH
     layer = layer or FILL_LAYER
     use = {} if BORDER_ALONG else strips
     if net is not None or M.get('scheme_pieces') is not None:   # the fill zone: the scheme's patch, or cut along the band borders
         z = scheme_zone(M, f, surf, h) if net is None else network_zone(M, f, surf, net, h)
-        srcs, o0, how = zone_source(z['sides'])
+        srcs, o0, how = zone_source(z['sides'], force)
         src = np.unique(np.concatenate([on_polyline(z['V'][:, :2], q) for q in srcs]))
         R = Region(f'F{f}', layer, z['V'], z['T'], src, o0, how)
         R.sides, R.loops, R.zone3d = z['sides'], [(z['P'], z['kinds'], z['owner'])], z['P3']
@@ -1170,8 +1444,11 @@ def shell_region(M, strips, surf, h=None, layer=3):
     """Layer-3 region: the whole shell (all patches and free half strips) as one CGAL mesh with the two openings as
     holes and all rib centrelines as constraints; source: the springing line at the wall."""
     h = h or H_MESH_TOP
-    outl = [patch_outline(M, f, strips)[:3] for f in sorted(M['patches'])]
-    loops = union_outline(outl)
+    if M.get('net') is not None:                          # the 3-point scheme: its own outline (parabola edges)
+        loops = scheme_outline(M)
+    else:
+        outl = [patch_outline(M, f, strips)[:3] for f in sorted(M['patches'])]
+        loops = union_outline(outl)
     dense = [resample_loop(*L, surf, h) for L in loops]
     curves = [r['P'][:, :2] for r in M['ribs']]
     holes = [L[0] for L in dense[1:]]
@@ -1202,7 +1479,7 @@ def shell_region(M, strips, surf, h=None, layer=3):
         for i, kd in enumerate(kinds):
             p, q = P[i], P[(i + 1) % n]
             on_wall = kd == 'support' and abs(p[0] - dg.WALL_X) < WALL_TOL and abs(q[0] - dg.WALL_X) < WALL_TOL
-            if (TOP_SOURCE == 'wall' and on_wall) or (TOP_SOURCE == 'outline' and kd in ('edge', 'end', 'support')):
+            if (TOP_SOURCE in ('wall', 'cross') and on_wall) or (TOP_SOURCE == 'outline' and kd in ('edge', 'end', 'support')):
                 lines.append(np.array([p, q]))
     meta = None
     if TOP_SOURCE == 'edges':
@@ -1220,12 +1497,21 @@ def shell_region(M, strips, surf, h=None, layer=3):
             ext_groups.append(np.unique(np.concatenate(g)) if len(g) > 1 else None)
         src = np.unique(np.concatenate(groups))
         meta = dict(edges=edges, ext_groups=ext_groups, ends=[(e, C, u, L) for (e, C, u), (_, _, L) in zip(ends, rays)], corners=corners)
+    elif TOP_SOURCE == 'cross':                           # petras: turned 90 deg, the courses run away from the wall
+        groups = None
+        wall = np.vstack([L_ for L_ in lines]) if lines else np.array([[dg.WALL_X, -3.3]])
+        yc = float(0.5 * (wall[:, 1].min() + wall[:, 1].max()))
+        VS, T, src = split_on_line(VS, T, yc, surf)
+        V2 = VS[:, :2]
+        meta = dict(cross_y=yc)
     else:
         groups = None
         src = np.unique(np.concatenate([on_polyline(V2, s) for s in lines]))
-    how = {'wall': 'parallel to the wall springing', 'outline': 'parallel to the shell edges, the openings and the springings',
+    how = {'cross': 'square to the wall: courses run from the wall to the far end, both sides of the line through the middle of the wall',
+           'wall': 'parallel to the wall springing', 'outline': 'parallel to the shell edges, the openings and the springings',
            'edges': f'along the free edges ({len(groups) if groups else 0} edges, mitred at the opening corners, seams where they meet)'}[TOP_SOURCE]
     R = Region('top', layer, VS, T, src, JOINT if TOP_SOURCE == 'wall' else 0.0, how)
+    R.cross_y = meta['cross_y'] if TOP_SOURCE == 'cross' else None
     R.groups, R.edge_meta = groups, meta
     R.hole_paths = [Path(np.vstack([P, P[:1]]), closed=True) for P in holes] if fill else []
     if FILL_LAYER == 1 and BORDER_ALONG:
@@ -1313,6 +1599,46 @@ def ray_length(C, u, loops):
     return max(best - 0.5 * JOINT, 0.0)
 
 
+def split_on_line(VS, T, yc, surf, tol=1e-9):
+    """Insert the plan line y = yc into the triangle mesh exactly: every edge it crosses is split there (height on S),
+    every crossed triangle re-triangulated. Returns the mesh and the vertices on the line (the course source)."""
+    V = [p for p in VS]
+    side = np.sign(VS[:, 1] - yc); side[np.abs(VS[:, 1] - yc) < tol] = 0
+    newv = {}
+
+    def cut(i, j):
+        key = (min(i, j), max(i, j))
+        if key not in newv:
+            a, b = VS[key[0]], VS[key[1]]
+            t = (yc - a[1]) / (b[1] - a[1])
+            p = a + t * (b - a)
+            p[2] = surf.z(p[None, :2])[0]
+            newv[key] = len(V); V.append(p)
+        return newv[key]
+    out = []
+    for tri in T:
+        sd = side[tri]
+        cross = [(k, (k + 1) % 3) for k in range(3) if sd[k] * sd[(k + 1) % 3] < 0]
+        if not cross:
+            out.append(tri); continue
+        if len(cross) == 2:                       # vertex `a` alone on its side
+            k = ({0, 1, 2} - {cross[0][0], cross[0][1]} ^ {cross[1][0], cross[1][1]}).pop() if False else None
+            shared = set(cross[0]) & set(cross[1])
+            ka = shared.pop()
+            a, b, c = tri[ka], tri[(ka + 1) % 3], tri[(ka + 2) % 3]
+            pab, pac = cut(a, b), cut(a, c)
+            out += [[a, pab, pac], [pab, b, c], [pab, c, pac]]
+        else:                                     # one vertex on the line, the opposite edge crossed
+            k0, k1 = cross[0]
+            ka = ({0, 1, 2} - {k0, k1}).pop()
+            a, b, c = tri[ka], tri[(ka + 1) % 3], tri[(ka + 2) % 3]
+            p = cut(b, c)
+            out += [[a, b, p], [a, p, c]]
+    V = np.array(V); T2 = np.array(out, np.int64)
+    src = np.r_[np.where(side == 0)[0], np.array(sorted(newv.values()), int)]
+    return V, T2, np.unique(src).astype(int)
+
+
 def snap_to_rays(VS, T, rays, h, surf):
     """Move the mesh vertices next to each corner ray onto it (plan), so the ray is a clean source line; boundary vertices
     stay, and a move that would fold a triangle is undone."""
@@ -1392,6 +1718,11 @@ def heat_field(R):
         d = D[R.owner, np.arange(D.shape[1])]
     else:
         d, R.heat_stages = geodesic.heat_idt_far(R.V, R.T, R.src, log=print)
+        if getattr(R, 'cross_y', None) is not None:     # signed by the side of the source line, shifted to start at 0
+            d = np.where(R.S[:, 1] >= R.cross_y, d, -d)
+            d0 = -d.min()
+            d = d + d0
+            R.o0 = (d0 - 0.5 * JOINT) % PITCH - PITCH  # a joint centred on the source line
     R.d = d
     return d
 
@@ -1482,8 +1813,8 @@ def split_kinks(P, Nn):
     s = arclen(P)
     if s[-1] < 3 * KINK_WIN:
         return [(P, Nn, None, None)]
-    xs = np.arange(KINK_WIN, s[-1] - KINK_WIN, 0.005)
-    if len(xs) < 3:
+    xs = np.arange(max(KINK_WIN, KINK_EDGE), s[-1] - max(KINK_WIN, KINK_EDGE), 0.005)   # not at the ends: a line
+    if len(xs) < 3:                                       # bends there where the offset mesh meets the outline
         return [(P, Nn, None, None)]
     a, c, b = at_arc(P, s, xs - KINK_WIN), at_arc(P, s, xs), at_arc(P, s, xs + KINK_WIN)
     t1, t2 = unit(c - a), unit(b - c)
@@ -1596,6 +1927,25 @@ def make_tile(R, P, s, Nn, a, course, i, shift, prio):
     return tl
 
 
+def on_surface(R, tl, max_deg=30.0):
+    """Whether a laid tile lies along the region's surface: its normal within max_deg of the mesh normal under it."""
+    if getattr(R, 'vtree', None) is None:
+        R.vtree = cKDTree(R.V)
+    dist, j = R.vtree.query(tl.C)
+    return dist < 0.15 and float(R.N[j] @ tl.n) > np.cos(np.radians(max_deg))
+
+
+def on_network(NS, tl, max_deg=30.0, max_off=0.05):
+    """Whether a tile lies on its layer of the network: the foot of its centre on the network, its normal within
+    max_deg of the network's there and its centre within max_off of the layer level."""
+    P = tl.centre[None]; xy = P[:, :2].copy()
+    for _ in range(4):
+        Q, N = NS.point(xy), NS.normal(xy)
+        d = np.einsum('ij,ij->i', P - Q, N)
+        xy = (P - d[:, None] * N)[:, :2]
+    return abs(d[0] - OFFSET[tl.layer]) < max_off and abs(float(N[0] @ tl.n)) > np.cos(np.radians(max_deg))
+
+
 def lay_piece(R, P, Nn, kink0, kink1, course, piece_no, prev_joints, shift, gcuts, prio0):
     """Running bond along one course piece. The first head joint follows the stagger phase; every next tile is pushed
     along the course until its exact distance (GJK) to the previous full tile is JOINT at the tightest point, so the
@@ -1604,11 +1954,15 @@ def lay_piece(R, P, Nn, kink0, kink1, course, piece_no, prev_joints, shift, gcut
     pitch = TILE_L + JOINT
     q = project_joints(P, s, prev_joints)
     phi = choose_phase(S, q)
-    a = phi + pitch * int(np.floor((-TILE_L - phi) / pitch))
-    while a + TILE_L <= 0:
+    ext0 = EXT_END if kink0 is None else 0.0          # petras: the courses run on past the border, every tile is cut
+    ext1 = EXT_END if kink1 is None else 0.0          # there (a line end is on the outline, a kink is a mitre)
+    if S < 0.1:                                        # a scrap of a line: its end tangent says nothing, no run-on
+        ext0 = ext1 = 0.0
+    a = phi + pitch * int(np.floor((-TILE_L - ext0 - phi) / pitch))
+    while a + TILE_L <= -ext0:
         a += pitch
     tiles, joints, prev, i = [], [], None, 0
-    while a < S:
+    while a < S + ext1:
         tl = make_tile(R, P, s, Nn, a, course, i, shift, prio0 + (piece_no, i))
         if prev is not None:
             Vp = prev.vertices()
@@ -1618,9 +1972,12 @@ def lay_piece(R, P, Nn, kink0, kink1, course, piece_no, prev_joints, shift, gcut
                     break
                 a += (JOINT - gap) + (2e-4 if gap < JOINT else 0.0)
                 tl = make_tile(R, P, s, Nn, a, course, i, shift, prio0 + (piece_no, i))
-            if a >= S:
+            if a >= S + ext1:
                 break
         full = tl
+        if not on_surface(R, tl):                      # a tile turned off the surface (a degenerate line end): skip
+            prev = None; a += pitch; i += 1
+            continue
         R.clip(tl)
         for kink, sgn in ((kink0, 1.0), (kink1, -1.0)):
             if kink is not None and np.linalg.norm(kink[0] - tl.C) < 0.3:
@@ -1652,14 +2009,20 @@ def tile_courses(R, gcuts, prio_base=()):
 
 
 def tile_courses_one(R, gcuts, prio_base=()):
-    d = R.d; dmax = d[np.unique(R.T)].max()
+    d = R.d; dmax = d[np.unique(R.T)].max(); dmin = d[np.unique(R.T)].min()
     tiles, k, prev = [], 0, None
     n_kinks = 0
     while R.o0 + k * PITCH < dmax - 0.005:
         v = R.o0 + k * PITCH + TILE_W / 2
         v_eff = min(v, 0.5 * (R.o0 + k * PITCH + dmax))
+        v_eff = max(v_eff, 0.5 * (dmin + R.o0 + k * PITCH + TILE_W))   # a course reaching in from below the field
         shift = v - v_eff
         lines = isolines(R.V, R.T, R.N, d, v_eff)
+        lo_v = R.o0 + k * PITCH + 0.003                # a course that only partly fits (the field ends inside it):
+        if lo_v < v_eff:                               # laid from a line just inside its lower edge wherever that
+            lines_lo = isolines(R.V, R.T, R.N, d, lo_v)    # line is longer, so the strip is filled up to the outline
+            if sum(arclen(P)[-1] for P, _ in lines_lo) > 1.05 * sum(arclen(P)[-1] for P, _ in lines) + 0.5 * TILE_L:
+                lines, shift = lines_lo, v - lo_v
         joints = []
         pno = 0
         for P, Nn in lines:
@@ -2164,11 +2527,43 @@ def build_fields(log=print):
     for f in sorted(M['patches']):
         R = patch_region(M, f, strips, surf, top=top, net=net)
         heat_field(R)
+        if PATCH_COURSES == 'best' and M.get('scheme_pieces') is not None:
+            R = best_source(M, f, strips, surf, top, net, gcuts, R, log)
         rep = field_report(R)
         log(f'  F{f}: {len(R.V)} vertices, courses {R.how}; |grad d| median {rep["median"]:.3f}, within 2 %: {rep["within_2pc"]:.0%}')
         regions[f] = R
     log(f'fields done ({time.time() - t0:.1f} s)')
     return dict(M=M, strips=strips, surf=surf, regions=regions, top=top, gcuts=gcuts, net=net)
+
+
+def fill_score(R, gcuts):
+    """How clean a fill is: the tile area lost to cuts (in tiles) plus one tile for every small piece (under 40 %)."""
+    tl = tile_courses(R, gcuts)
+    full = TILE_L * TILE_W
+    a = np.array([t.area() / full for t in tl])
+    return float(np.sum(1 - a) + np.sum(a < 0.4)), len(tl), int(np.sum(a < 0.999)), int(np.sum(a < 0.4))
+
+
+def best_source(M, f, strips, surf, top, net, gcuts, R0, log=print):
+    """Layer-2 fill of patch f with the courses started at each side in turn (sides at least 0.3 m long); keeps the
+    cleanest (least tile area cut away, fewest small pieces)."""
+    sides = R0.sides
+    best = (fill_score(R0, gcuts), R0)
+    for i, sd in enumerate(sides):
+        if sd['length'] < 0.3:
+            continue
+        R = patch_region(M, f, strips, surf, top=top, net=net, force=i)
+        if R.how == R0.how:
+            continue
+        heat_field(R)
+        sc = fill_score(R, gcuts)
+        if sc[0] < best[0][0]:
+            best = (sc, R)
+    (s, n, ncut, nsmall), R = best
+    s0 = fill_score(R0, gcuts)
+    if log and R is not R0:
+        log(f'  F{f}: courses {R.how} instead of {R0.how}: cut area {s0[0]:.1f} -> {s:.1f} tiles, small pieces {s0[3]} -> {nsmall}')
+    return R
 
 
 def bed_spread(R, tl):
@@ -2261,7 +2656,43 @@ def skeleton_rib_layer(M, gcuts, layer=1):
     them, one rib after the other (at a node the rib whose chain runs on through it first, then by length); each
     later rib butts against the bands of the earlier ones, a joint off their edge."""
     S, sk, strips, segs = M['S'], M['skeleton'], M['scheme_strips'], M['segs']
+    if M.get('net') is not None:                       # petras: the tiles on the network surfaces themselves (the ribs'
+        S = net_surface(M)                             # ruled quads, the patches), not on a height field refitted to them
     c1 = OFFSET[layer]
+    lo = c1 - TILE_T / 2                               # the underside level: on the falsework for layer 1
+
+    def seat(tl):
+        """Bed the tile on its level: turned to the plane that best fits the offset surface under its outline (least
+        squares), then moved along that normal. Layer 1 rests on the falsework: its underside touches the surface at
+        the lowest point (no point below it, the rest a thin gap the mortar fills). Layer 2 is centred on its level
+        (the bed to layer 1 is then checked and lifted where too thin)."""
+        G = np.array([[a, b] for a in np.linspace(-0.5, 0.5, 7) for b in np.linspace(-0.5, 0.5, 3)]) * [TILE_L, TILE_W]
+        G = np.vstack([tl.poly, G[Path(tl.poly).contains_points(G)]])
+        level = lo if layer == 1 else c1 - TILE_T / 2
+        for _ in range(2):
+            P = tl.centre + np.outer(G[:, 0], tl.t) + np.outer(G[:, 1], tl.g) - 0.5 * TILE_T * tl.n
+            xy = P[:, :2].copy()
+            for _ in range(3):
+                Q, N = S.point(xy), S.normal(xy)
+                d = np.einsum('ij,ij->i', P - Q, N)
+                xy = (P - d[:, None] * N)[:, :2]
+            B = Q + level * N                          # the level surface under the outline
+            c = B.mean(0)
+            nn = np.linalg.svd(B - c)[2][2]
+            nn = nn if nn @ tl.n > 0 else -nn
+            if np.degrees(np.arccos(np.clip(nn @ tl.n, -1, 1))) > 20:
+                break                                  # a footprint over a fold: keep the tile as laid
+            T = unit(tl.t - (tl.t @ nn) * nn)
+            tl.C = tl.C + ((c - tl.centre) @ nn + 0.5 * TILE_T) * nn       # underside on the plane through c
+            tl.t, tl.n = T, nn
+            tl.g = np.cross(nn, T)
+        P = tl.centre + np.outer(G[:, 0], tl.t) + np.outer(G[:, 1], tl.g) - 0.5 * TILE_T * tl.n
+        xy = P[:, :2].copy()
+        for _ in range(3):
+            Q, N = S.point(xy), S.normal(xy)
+            d = np.einsum('ij,ij->i', P - Q, N)
+            xy = (P - d[:, None] * N)[:, :2]
+        tl.C = tl.C + ((level - d.min()) if layer == 1 else (level - d.mean())) * tl.n
     rect = lambda wd: np.array([[-TILE_L / 2, -wd / 2], [TILE_L / 2, -wd / 2], [TILE_L / 2, wd / 2], [-TILE_L / 2, wd / 2]])
 
     def tile(xy, dplan, region, course, index, prio):
@@ -2279,6 +2710,9 @@ def skeleton_rib_layer(M, gcuts, layer=1):
         return layer_pts(inset(P2, mask, setback))
 
     def keep(tl, out):
+        if not tl.ok_size():
+            return
+        seat(tl)                                       # bedded first, then cut by the floor and facade planes
         apply_global(tl, gcuts)
         if tl.ok_size():
             out.append(tl)
@@ -2324,12 +2758,19 @@ def skeleton_rib_layer(M, gcuts, layer=1):
             else:                                      # left row: the mid-line, the end, the left edge back, the end
                 band = np.vstack([Mx, Lx[::-1]]); mask = [True] * (m_ + 1) + [False] * m_ + [True]
             Q3 = outline(band, mask, 0.5 * JOINT)
+            if M.get('net') is not None:               # the band's side on the bisector plane with the fill beyond
+                side = np.arange(m_ + 1) if row == 0 else np.arange(m_ + 1, 2 * m_ + 2)
+                P2 = inset(band, mask, 0.5 * JOINT)[side]
+                out = -r['n'] if row == 0 else r['n']
+                Q3[side] = S.point(P2) + c1 * seam_normal(S, P2, out) / np.maximum(
+                    np.einsum('ij,ij->i', seam_normal(S, P2, out), S.normal(P2 - 0.02 * out)), 0.5)[:, None]
             start = -0.5 * (TILE_L + JOINT) * row      # stagger the rows by half a tile
-            j = 0
-            while start + j * (TILE_L + JOINT) < s[-1]:
+            j = -1                                     # from one tile before the end ruling to one past the other:
+            while start + j * (TILE_L + JOINT) < s[-1] + TILE_L:     # a skewed end is filled by the cut pieces
                 sc = start + JOINT / 2 + TILE_L / 2 + j * (TILE_L + JOINT)
-                xy = np.array([np.interp(sc, s, A[:, c]) for c in range(2)])
-                d = np.array([np.interp(min(sc + 0.01, s[-1]), s, A[:, c]) - np.interp(max(sc - 0.01, 0), s, A[:, c]) for c in range(2)])
+                scc = min(max(sc, 0.0), s[-1])
+                d = np.array([np.interp(min(scc + 0.01, s[-1]), s, A[:, c]) - np.interp(max(scc - 0.01, 0), s, A[:, c]) for c in range(2)])
+                xy = np.array([np.interp(scc, s, A[:, c]) for c in range(2)]) + (sc - scc) * unit(d)   # straight on past the ends
                 tl = tile(xy, d, f'R{k + 1:02d}', row, j, (0, k, row, j))
                 if cut_to_face(tl, Q3):
                     keep(tl, tiles)
@@ -2380,6 +2821,42 @@ def skeleton_rib_layer(M, gcuts, layer=1):
         n = len(P)
         on_end = np.array([end_tree.query(P[i])[0] < 1e-6 and end_tree.query(P[(i + 1) % n])[0] < 1e-6 for i in range(n)])
         Q3 = outline(P, on_end, 0.5 * JOINT)
+        if KNOTS and key[0] == 'node' and ins:         # petras: a knot, a few tiles mortared together as one block,
+            _, k0, end0 = ins[0]                       # cut to the node polygon. The block carries the through rib
+            r = M['ribs'][k0]                          # on: layer 1 as its ladder (tiles along the end ruling, rows
+            R_ = sk['quads'][k0]['rulings'][0 if end0 == 0 else -1]     # between the rib's two end rulings, the
+            er = unit(R_[-1] - R_[0])                  # joints shared out), layer 2 as its two rows along (turned
+            ed = np.array([er[1], -er[0]])             # 90 deg: cross-bonded), centred on the rib line
+            ed = ed if ed @ r['d'] > 0 else -ed
+            pw, pl = TILE_W + JOINT, TILE_L + JOINT
+            region = f'K{key[1]}'
+            on_rul = [i_ for i_ in range(n) if on_end[i_] and abs(unit(P[(i_ + 1) % n] - P[i_]) @ er) > 0.9]
+            if layer == 1:
+                b = (P - cen) @ ed
+                if len(on_rul) >= 2:                   # the two end rulings of the through chain: the ladder between
+                    s_r = sorted(((P[i_] + P[(i_ + 1) % n]) / 2 - cen) @ ed for i_ in on_rul)
+                    lo_, hi_ = s_r[0] + JOINT / 2, s_r[-1] - JOINT / 2
+                else:
+                    lo_, hi_ = b.min(), b.max()
+                W = hi_ - lo_                          # the ladder runs on at the rib's pitch from one ruling; the
+                m = max(1, int(np.ceil((W + JOINT) / pw)))   # last row is cut at the other (kept, however narrow)
+                a = (P - cen) @ er
+                for jr in range(m):
+                    y = lo_ + TILE_W / 2 + jr * pw
+                    for ii in range(int(np.floor(a.min() / pl)) - 1, int(np.ceil(a.max() / pl)) + 2):
+                        tl = tile(cen + ii * pl * er + y * ed, er, region, jr, ii, (0, -2, jr, ii))
+                        if cut_to_face(tl, Q3):
+                            tl.notes.append('knot'); keep(tl, tiles)
+            else:
+                c0 = r['A'] + ((cen - r['A']) @ r['d']) * r['d']          # on the through rib's centre line
+                a = (P - c0) @ er; b = (P - c0) @ ed
+                for jr in range(int(np.floor(a.min() / pw)) - 1, int(np.ceil(a.max() / pw)) + 2):
+                    y = (jr + 0.5) * pw                # the joint between the two rows on the rib line
+                    for ii in range(int(np.floor(b.min() / pl)) - 1, int(np.ceil(b.max() / pl)) + 2):
+                        tl = tile(c0 + y * er + ii * pl * ed, ed, region, jr, ii, (0, -2, jr, ii))
+                        if cut_to_face(tl, Q3):
+                            tl.notes.append('knot'); keep(tl, tiles)
+            continue
         reach = np.linalg.norm(P - cen, axis=1).max() * 2
         placed = []
         region = f'{key[0][0].upper()}{key[1]}'
@@ -2459,6 +2936,12 @@ def lay_tiles(F, log=print):
     log(f'fills: {sum(t.layer == 1 for t in tiles2)} tiles in layer 1, {sum(t.layer == 2 for t in tiles2)} in layer 2')
     tiles3 = tile_courses(top, gcuts)
     log(f'layer 3: {len(tiles3)} tiles ({time.time() - t0:.1f} s)')
+    NS = net_surface(M)
+    if NS is not None:                                 # a last check against the network itself: a tile turned off
+        keep2 = [t for t in tiles2 if on_network(NS, t)]                  # the surface (more than 30 deg) or far
+        keep3 = [t for t in tiles3 if on_network(NS, t)]                  # off its level (50 mm) is a stray: left out
+        log(f'strays left out: {len(tiles2) - len(keep2)} in layer 2, {len(tiles3) - len(keep3)} in layer 3')
+        tiles2, tiles3 = keep2, keep3
     log('collision check (GJK on every pair of neighbouring tiles):')
     tiles, history = check_and_repair(tiles1 + tiles2 + tiles3, log=log)
     gin, gbed, npairs = final_gaps(tiles)

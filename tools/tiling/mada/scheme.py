@@ -314,7 +314,7 @@ def edge_between(st, side, u0, u1):
     return np.vstack([[np.interp(u0, uu, P[:, c]) for c in range(2)], P[inner], [np.interp(u1, uu, P[:, c]) for c in range(2)]])
 
 
-def skeleton(M, strips, pieces):
+def skeleton(M, strips, pieces, prev=None):
     """compas_skeleton-style decomposition of the shell on S: node faces at the rib crossings, one edge quad per rib
     segment (one tile wide, from node face to node face, split into cells of exactly one tile and one joint), and the
     patch faces inside. All boundaries are rib edges (geodesic offsets on S) or geodesic rulings across the ribs."""
@@ -328,6 +328,9 @@ def skeleton(M, strips, pieces):
     for v, ks in inc.items():
         ks = sorted(ks, key=lambda ke: np.arctan2(*away(*ke)[::-1]))
         cs = []
+        if prev is not None:                     # corners kept from the first pass (the network goes through them)
+            node_corners[v] = (ks, cs)
+            continue
         if len(ks) > 1:
             for i, (kA, eA) in enumerate(ks):
                 kB, eB = ks[(i + 1) % len(ks)]
@@ -352,7 +355,9 @@ def skeleton(M, strips, pieces):
         node_corners[v] = (ks, cs)
     # feet: ribs to different supports whose facing edges cross before the support line (the patch lost that piece)
     feet = []
-    for f, pcs in pieces.items():
+    if prev is not None:
+        corner, feet = dict(prev['corner']), list(prev['feet'])
+    for f, pcs in (pieces.items() if prev is None else []):
         n = len(pcs)
         for i in range(n):
             (ka, A, PA), (kb, B, PB) = pcs[i], pcs[(i + 1) % n]
@@ -498,7 +503,7 @@ def is_convex(P, tol=1e-9):
     return all(dg.cross2(P[i] - P[i - 1], P[(i + 1) % n] - P[i]) >= -tol for i in range(n))
 
 
-CELL_LEVEL = -(dg.T_FILL / 2 + dg.BED + dg.TILE_T / 2)   # the layer-1 mid-surface below S (tiling.OFFSET[1]): the cells hold its tiles
+CELL_LEVEL = -(dg.T_FILL / 2 + dg.BED + dg.TILE_T / 2) + (dg.C_REF if dg.REF_INTRADOS else 0.0)   # the layer-1 mid-surface below S (tiling.OFFSET[1]): the cells hold its tiles
 QUAD_TOL = 0.005              # an edge quad: degree-2 fit of S within this
 
 
@@ -935,6 +940,420 @@ def spline_kinks(F, meta, strips, P3):
     return np.concatenate(out) if out else np.zeros(1)
 
 
+# ---------------------------------------------------------------------------------------------- strict: 3 control points
+STRICT = True                 # petras: every edge one parabola (3 control points), every patch 3 x 3, every edge quad
+                              # 3 x 2 (parabola x line), nothing more anywhere; the form moves where it must
+NET_G1 = 0.1                  # weight of the tangent ties across the rib edges (against the fit to S)
+NET_ITERS = 12
+NET_PLAN = 10.0               # weight holding the plan of each edge's middle control point
+NET_RISE = {12: 0.22,          # petras 2026-11-30 22:00 CET, on the control points: the rise (m) of a rib's middle
+            25: 0.06}          # control point over its chord, both edges. R12 lower (was 0.43-0.45: less curved), R25
+                               # higher (was -0.01 / -0.08: sagging) so it curves up (positive curvature)
+NET_RISE_W = 100.0
+NET_COONS = True               # petras 22:12 CET: no free inner point; each patch = Coons patch of its 4 parabolas (no bumps)
+
+
+def bern2t(t):
+    t = np.atleast_1d(np.asarray(t, float))
+    return np.column_stack([(1 - t) ** 2, 2 * t * (1 - t), t ** 2])
+
+
+def dbern2t(t):
+    t = np.atleast_1d(np.asarray(t, float))
+    return np.column_stack([-2 * (1 - t), 2 - 4 * t, 2 * t])
+
+
+def bern1t(t):
+    t = np.atleast_1d(np.asarray(t, float))
+    return np.column_stack([1 - t, t])
+
+
+def bez_eval(CV, u, v, du=0, dv=0):
+    """Point (or partial derivative) of the Bezier patch CV (3 x m x 3, m = 2 or 3) at the parameter pairs (u, v)."""
+    Bu = (dbern2t if du else bern2t)(u)
+    if CV.shape[1] == 3:
+        Bv = (dbern2t if dv else bern2t)(v)
+    else:
+        Bv = np.column_stack([-np.ones_like(np.atleast_1d(v)), np.ones_like(np.atleast_1d(v))]) if dv else bern1t(v)
+    return np.einsum('ai,ijk,aj->ak', Bu, CV, Bv)
+
+
+class LSQ:
+    """Sparse least squares over 3D unknowns: rows on whole points (eq) or on single coordinates (eqs)."""
+
+    def __init__(self):
+        self.n, self.rows, self.rhs, self.w = 0, [], [], []
+
+    def new(self):
+        self.n += 1
+        return self.n - 1
+
+    def eq(self, coef, rhs, w):
+        rhs = np.broadcast_to(np.asarray(rhs, float), (3,))
+        for c in range(3):
+            self.rows.append({(j, c): a for j, a in coef.items()}); self.rhs.append(float(rhs[c])); self.w.append(w)
+
+    def eqs(self, coef, rhs, w):
+        self.rows.append(coef); self.rhs.append(float(rhs)); self.w.append(w)
+
+    def mark(self):
+        return len(self.rows)
+
+    def reset(self, m):
+        del self.rows[m:], self.rhs[m:], self.w[m:]
+
+    def solve(self):
+        r, c, v = [], [], []
+        for i, (coef, w) in enumerate(zip(self.rows, self.w)):
+            for (j, cc), a in coef.items():
+                r.append(i); c.append(3 * j + cc); v.append(a * w)
+        A = sp.csr_matrix((v, (r, c)), shape=(len(self.rows), 3 * self.n))
+        b = np.array(self.rhs) * np.array(self.w)
+        return spla.spsolve((A.T @ A).tocsc(), A.T @ b).reshape(-1, 3)
+
+
+def bezier_network(M, S, strips, sk, wg=NET_G1, iters=NET_ITERS, nd=9, log=print):
+    """The scheme with nothing but 3-point edges: every edge quad a parabola x line Bezier strip (3 x 2 control
+    points) between two parabola edges through its four corners (the skeleton's edge crossings), every patch a
+    biquadratic Bezier (3 x 3) whose sides are the quad edges themselves (shared control points: no gaps), and a
+    support side a straight line. One least-squares solve for all control points: the surfaces as close to S as
+    they can be (closest-point parameter correction), the corners held in plan, and the patch and quad tangent
+    planes tied along every shared edge (G1, the normals of the previous round)."""
+    quads = sk['quads']
+    corners = []
+
+    def cid(p, tol=0.003):
+        for i, c in enumerate(corners):
+            if np.linalg.norm(c - p) < tol:
+                return i
+        corners.append(np.asarray(p, float))
+        return len(corners) - 1
+    edges = {}
+    for k, q in quads.items():                   # (k, 0): right edge, (k, 1): left edge, from end 0 to end 1
+        edges[(k, 0)] = [cid(q['rulings'][0][0]), None, cid(q['rulings'][-1][0])]
+        edges[(k, 1)] = [cid(q['rulings'][0][-1]), None, cid(q['rulings'][-1][-1])]
+    L = LSQ()
+    cX = [L.new() for _ in corners]
+    for key, e in edges.items():
+        e[0], e[2] = cX[e[0]], cX[e[2]]
+        e[1] = L.new()
+    surf = {}
+    for k, q in quads.items():
+        st = strips[k]
+        t = np.linspace(0, 1, nd)
+        ur = q['uR'][0] + t * (q['uR'][-1] - q['uR'][0]); ul = q['uL'][0] + t * (q['uL'][-1] - q['uL'][0])
+        G = np.stack([ruling2_dense(st, a, b, 5) for a, b in zip(ur, ul)])
+        surf[('q', k)] = dict(ids=np.array([edges[(k, 0)], edges[(k, 1)]]).T, T=S.point(G.reshape(-1, 2)).reshape(nd, 5, 3))
+    pinfo = {}
+    for f, pcs in sorted(M['scheme_pieces'].items()):
+        sides = []
+        for kind, k, E in pcs:
+            if kind == 'rib':
+                g = strips[k]['grid']; mid = E[len(E) // 2]
+                sd = 0 if np.linalg.norm(g[0] - mid, axis=1).min() < np.linalg.norm(g[-1] - mid, axis=1).min() else 1
+                ids = list(edges[(k, sd)])
+                if np.linalg.norm(E[0] - corners[cX.index(ids[0])]) > np.linalg.norm(E[-1] - corners[cX.index(ids[0])]):
+                    ids = ids[::-1]
+                sides.append(['rib', (k, sd), E, ids])
+            elif arclen(E)[-1] >= 0.05:            # a support line (a short one closes over the corner)
+                sides.append(['support', None, E, None])
+        if len(sides) != 4:
+            raise RuntimeError(f'patch {f}: {len(sides)} sides, a 3 x 3 patch needs four')
+        for i, sd in enumerate(sides):
+            if sd[0] == 'support':
+                a, b = sides[i - 1][3][-1], sides[(i + 1) % 4][3][0]
+                m = L.new(); sd[3] = [a, m, b]
+                L.eq({m: 1.0, a: -0.5, b: -0.5}, 0.0, 1e3)     # straight
+        s0, s1, s2, s3 = [sd[3] for sd in sides]
+        for a, b in ((s0[-1], s1[0]), (s1[-1], s2[0]), (s2[-1], s3[0]), (s3[-1], s0[0])):
+            if a != b:                                       # a corner the skeleton did not share (a leg foot)
+                L.eq({a: 1.0, b: -1.0}, 0.0, 30.0)
+        ids = -np.ones((3, 3), int)
+        ids[:, 0] = s0; ids[2, :] = s1; ids[::-1, 2] = s2; ids[0, ::-1] = s3
+        ids[1, 1] = L.new()
+        if NET_COONS:                                # petras: a patch is the network surface of its four boundary
+            cc = {ids[1, 1]: 1.0}                    # parabolas: the bilinearly blended Coons patch, biquadratic, its
+            for a in (ids[1, 0], ids[0, 1], ids[2, 1], ids[1, 2]):      # centre control point fixed by the boundary
+                cc[a] = cc.get(a, 0.0) - 0.5
+            for a in (ids[0, 0], ids[0, 2], ids[2, 0], ids[2, 2]):
+                cc[a] = cc.get(a, 0.0) + 0.25
+            L.eq(cc, 0.0, 1e4)
+        Gp = coons_grid(S, [sd[2] for sd in sides])
+        iu = np.linspace(0, Gp.shape[0] - 1, nd).round().astype(int); iv = np.linspace(0, Gp.shape[1] - 1, nd).round().astype(int)
+        surf[('p', f)] = dict(ids=ids, T=S.point(Gp[iu][:, iv].reshape(-1, 2)).reshape(nd, nd, 3))
+        pinfo[f] = sides
+    for s in surf.values():                          # chord-length parameters of the target grid
+        T = s['T']
+        cu = np.cumsum(np.r_[np.zeros((1, T.shape[1])), np.linalg.norm(np.diff(T, axis=0), axis=2)], axis=0)
+        cv = np.cumsum(np.c_[np.zeros((T.shape[0], 1)), np.linalg.norm(np.diff(T, axis=1), axis=2)], axis=1)
+        s['U'], s['V'] = cu / cu[-1], cv / cv[:, -1:]
+    for i, c in enumerate(corners):                  # corners held in plan; their height comes from the fit
+        L.eqs({(cX[i], 0): 1.0}, c[0], 100.0); L.eqs({(cX[i], 1): 1.0}, c[1], 100.0)
+        L.eqs({(cX[i], 2): 1.0}, S.f(c[None])[0], 1.0)
+    for (k, row), e in edges.items():                # the edges keep their plan (no strip folds over in plan): the
+        st, q = strips[k], quads[k]                  # middle control point over the plan parabola through the edge
+        us = q['uR'] if row == 0 else q['uL']
+        g = st['grid'][0 if row == 0 else -1]
+        pm = np.array([np.interp(0.5 * (us[0] + us[-1]), st['u'], g[:, c]) for c in range(2)])
+        p0 = np.array([np.interp(us[0], st['u'], g[:, c]) for c in range(2)]); p1 = np.array([np.interp(us[-1], st['u'], g[:, c]) for c in range(2)])
+        mxy = 2 * pm - 0.5 * (p0 + p1)
+        L.eqs({(e[1], 0): 1.0}, mxy[0], NET_PLAN); L.eqs({(e[1], 1): 1.0}, mxy[1], NET_PLAN)
+        if k + 1 in NET_RISE:                        # a rise set by hand: z_mid - (z_0 + z_1) / 2 = rise
+            L.eqs({(e[1], 2): 1.0, (e[0], 2): -0.5, (e[2], 2): -0.5}, NET_RISE[k + 1], NET_RISE_W)
+    base = L.mark()
+    X = None
+    for it in range(iters + 1):
+        L.reset(base)
+        for s in surf.values():
+            ids, T, U, V = s['ids'], s['T'], s['U'], s['V']
+            if X is not None:                        # closest points on the current surface (Newton steps)
+                CV = X[ids]
+                for _ in range(3):
+                    u, v = U.ravel(), V.ravel()
+                    P, Su, Sv = bez_eval(CV, u, v), bez_eval(CV, u, v, 1, 0), bez_eval(CV, u, v, 0, 1)
+                    r = T.reshape(-1, 3) - P
+                    a11, a12, a22 = (Su * Su).sum(1), (Su * Sv).sum(1), (Sv * Sv).sum(1)
+                    b1, b2 = (Su * r).sum(1), (Sv * r).sum(1); det = a11 * a22 - a12 ** 2 + 1e-12
+                    U = np.clip(u + (a22 * b1 - a12 * b2) / det, 0, 1).reshape(U.shape)
+                    V = np.clip(v + (a11 * b2 - a12 * b1) / det, 0, 1).reshape(V.shape)
+                    U[0], U[-1], V[:, 0], V[:, -1] = 0, 1, 0, 1
+                s['U'], s['V'] = U, V
+            w = 1.0 / np.sqrt(T.size / 3)
+            Bu = bern2t(U.ravel()); Bv = bern2t(V.ravel()) if ids.shape[1] == 3 else bern1t(V.ravel())
+            for a, p in enumerate(T.reshape(-1, 3)):
+                coef = {}
+                for i in range(ids.shape[0]):
+                    for j in range(ids.shape[1]):
+                        coef[ids[i, j]] = coef.get(ids[i, j], 0.0) + Bu[a, i] * Bv[a, j]
+                L.eq(coef, p, w)
+        if X is not None and wg > 0:                 # G1 along the shared edges, linearised on the last normals
+            for f, sides in pinfo.items():
+                ids = surf[('p', f)]['ids']
+                for side, sd in enumerate(sides):
+                    if sd[0] != 'rib':
+                        continue
+                    E, A = [(ids[:, 0], ids[:, 1]), (ids[2, :], ids[1, :]), (ids[::-1, 2], ids[::-1, 1]), (ids[0, ::-1], ids[1, ::-1])][side]
+                    k, row = sd[1]
+                    O = list(edges[(k, 1 - row)])
+                    if list(edges[(k, row)]) != list(E):
+                        O = O[::-1]
+                    for tt in np.linspace(0.1, 0.9, 5):
+                        b = bern2t(tt)[0]; db = dbern2t(tt)[0]
+                        te = sum(db[i] * X[E[i]] for i in range(3))
+                        dp = sum(b[i] * (X[E[i]] - X[A[i]]) for i in range(3)); dq = sum(b[i] * (X[O[i]] - X[E[i]]) for i in range(3))
+                        nq = np.cross(te, dq); nq /= np.linalg.norm(nq) + 1e-12
+                        npp = np.cross(te, dp); npp /= np.linalg.norm(npp) + 1e-12
+                        lp, lq = np.linalg.norm(dp) + 1e-6, np.linalg.norm(dq) + 1e-6
+                        for (P1, P0, nn, ll) in ((E, A, nq, lp), (O, E, npp, lq)):
+                            coef = {}
+                            for i in range(3):
+                                for c in range(3):
+                                    coef[(P1[i], c)] = coef.get((P1[i], c), 0.0) + b[i] * nn[c] / ll
+                                    coef[(P0[i], c)] = coef.get((P0[i], c), 0.0) - b[i] * nn[c] / ll
+                            L.eqs(coef, 0.0, wg)
+        X = L.solve()
+    net = dict(X=X, surf=surf, edges=edges, pinfo=pinfo, corners=corners)
+    net['CV'] = {key: X[s['ids']] for key, s in surf.items()}
+    net['dev'] = {key: net_deviation(CV, S) for key, CV in net['CV'].items()}
+    net['seam'] = net_seams(net)
+    if log:
+        dq = max(v for k_, v in net['dev'].items() if k_[0] == 'q'); dpch = max(v for k_, v in net['dev'].items() if k_[0] == 'p')
+        a = net['seam']
+        log(f'strict 3-point scheme: {len(quads)} edge quads (3 x 2 control points), {len(pinfo)} patches (3 x 3);'
+            f' off the TNA surface: quads up to {dq * 1000:.0f} mm, patches up to {dpch * 1000:.0f} mm (median'
+            f' {np.median(list(net["dev"].values())) * 1000:.0f} mm); patch to quad along the edges median {np.median(a):.1f},'
+            f' p90 {np.percentile(a, 90):.1f}, max {a.max():.1f} deg')
+    return net
+
+
+def net_deviation(CV, S, n=21):
+    """Largest distance (along the normal of S, approximately) of the Bezier surface CV from S."""
+    u, v = [x.ravel() for x in np.meshgrid(np.linspace(0, 1, n), np.linspace(0, 1, n if CV.shape[1] == 3 else 5), indexing='ij')]
+    P = bez_eval(CV, u, v)
+    g = S.grad(P[:, :2])
+    return float(np.abs((P[:, 2] - S.f(P[:, :2])) / np.sqrt(1 + (g ** 2).sum(1))).max())
+
+
+def bez_normal(CV, u, v):
+    n = np.cross(bez_eval(CV, u, v, 1, 0), bez_eval(CV, u, v, 0, 1))
+    return n / (np.linalg.norm(n, axis=1)[:, None] + 1e-15)
+
+
+def net_seams(net, n=11):
+    """Angle (deg) between each patch and its edge quad along their shared edges (inner samples)."""
+    out = []
+    t = np.linspace(0, 1, n)[1:-1]
+    for f, sides in net['pinfo'].items():
+        CVp = net['CV'][('p', f)]; ids = net['surf'][('p', f)]['ids']
+        for side, sd in enumerate(sides):
+            if sd[0] != 'rib':
+                continue
+            k, row = sd[1]
+            E = [ids[:, 0], ids[2, :], ids[::-1, 2], ids[0, ::-1]][side]
+            uv = [(t, 0 * t), (1 + 0 * t, t), (1 - t, 1 + 0 * t), (0 * t, 1 - t)][side]
+            rev = list(net['edges'][(k, row)]) != list(E)
+            Np = bez_normal(CVp, *uv)
+            Nq = bez_normal(net['CV'][('q', k)], 1 - t if rev else t, float(row) + 0 * t)
+            out.append(np.degrees(np.arccos(np.clip(np.abs((Np * Nq).sum(1)), 0, 1))))
+    return np.concatenate(out)
+
+
+def net_edge(net, k, row, u0, u1):
+    """The parabola of edge (k, row) as a quad_edge dict over the rib parameter u0..u1 (eval_edge evaluates it)."""
+    c0, m, c1 = net['X'][net['edges'][(k, row)]]
+    return dict(u0=float(u0), u1=float(u1), P0=c0, P1=c1, Q=-2.0 * (m - 0.5 * (c0 + c1)) / (u1 - u0) ** 2, cv=np.array([c0, m, c1]))
+
+
+def net_strips(M, net, sk, strips, rows=ROWS):
+    """Rib strips (as rib_strip returns) on the network: the two parabola edges, rows between them."""
+    out = []
+    for k, r in enumerate(M['ribs']):
+        st, q = strips[k], sk['quads'][k]
+        ER = net_edge(net, k, 0, q['uR'][0], q['uR'][-1]); EL = net_edge(net, k, 1, q['uL'][0], q['uL'][-1])
+        u = st['u']
+        R, Lf = eval_edge(ER, u), eval_edge(EL, u)
+        C = 0.5 * (R + Lf)
+        T = np.gradient(C, axis=0); T /= np.linalg.norm(T, axis=1)[:, None] + 1e-15
+        B = Lf - R; B /= np.linalg.norm(B, axis=1)[:, None]
+        N = np.cross(T, B); N /= np.linalg.norm(N, axis=1)[:, None]
+        P3 = np.stack([R + wi * (Lf - R) for wi in np.linspace(0, 1, rows)])
+        out.append(dict(u=u, s=np.linspace(-HALF, HALF, rows), grid=P3[:, :, :2].copy(), T=T, N=N, B=B, P3=P3,
+                        edges=[ER, EL], width=np.linalg.norm(Lf - R, axis=1)))
+    return out
+
+
+def net_pieces(net, n=41):
+    """Patch outlines from the network: each side the plan of its parabola (or support line), in order."""
+    out = {}
+    t = np.linspace(0, 1, n)
+    for f, sides in net['pinfo'].items():
+        pcs = []
+        for sd in sides:
+            P = bern2t(t) @ net['X'][sd[3]]
+            pcs.append(('rib' if sd[0] == 'rib' else 'support', sd[1][0] if sd[0] == 'rib' else None, P[:, :2]))
+        out[f] = pcs
+    return out
+
+
+class NetSurf:
+    """The strict network itself as the surface for the tiles (point, normal, lift over plan points, as Shell): a plan
+    point on a quad or a patch is mapped back to its Bezier parameters (Newton on the plan map) and evaluated there
+    exactly; a point in a node face or a leg foot, which no surface covers, gets the mean value interpolation of the
+    face's 3D outline (whose sides are quad end rulings, straight lines); a point outside everything (a tile laid past
+    the edge, before it is cut) extrapolates the nearest surface."""
+
+    def __init__(self, net, faces=None, nd=21):
+        from scipy.spatial import cKDTree
+        from matplotlib.path import Path
+        self.keys, CVs, xy, own, uv = [], [], [], [], []
+        for key, CV in net['CV'].items():
+            if CV.shape[1] == 2:                       # degree elevation in v: the line as a 3-point parabola
+                CV = np.stack([CV[:, 0], 0.5 * (CV[:, 0] + CV[:, 1]), CV[:, 1]], axis=1)
+            u, v = [x.ravel() for x in np.meshgrid(np.linspace(0, 1, nd), np.linspace(0, 1, nd), indexing='ij')]
+            xy.append(bez_eval(CV, u, v)[:, :2]); own.append(np.full(len(u), len(self.keys))); uv.append(np.c_[u, v])
+            self.keys.append(key); CVs.append(CV)
+        self.CV = np.array(CVs)
+        self.xy, self.own, self.uv = np.vstack(xy), np.concatenate(own), np.vstack(uv)
+        self.tree = cKDTree(self.xy)
+        self.faces = []
+        for P in (faces or {}).values():
+            P = np.asarray(P, float)[:, :2]
+            z = self._surf(P)[0]
+            self.faces.append((Path(P), P, z))
+
+    def _newton(self, xy, idx, uv):
+        CV = self.CV[idx]
+        for _ in range(12):
+            Bu, Bv, dBu, dBv = bern2t(uv[:, 0]), bern2t(uv[:, 1]), dbern2t(uv[:, 0]), dbern2t(uv[:, 1])
+            P = np.einsum('ai,aijk,aj->ak', Bu, CV, Bv)
+            Pu = np.einsum('ai,aijk,aj->ak', dBu, CV, Bv); Pv = np.einsum('ai,aijk,aj->ak', Bu, CV, dBv)
+            J = np.stack([Pu[:, :2], Pv[:, :2]], axis=2)
+            r = xy - P[:, :2]
+            det = J[:, 0, 0] * J[:, 1, 1] - J[:, 0, 1] * J[:, 1, 0]
+            det = np.where(np.abs(det) < 1e-12, 1e-12, det)
+            du = (J[:, 1, 1] * r[:, 0] - J[:, 0, 1] * r[:, 1]) / det
+            dv = (-J[:, 1, 0] * r[:, 0] + J[:, 0, 0] * r[:, 1]) / det
+            uv = np.clip(uv + np.c_[du, dv], -0.6, 1.6)
+        return uv, P, Pu, Pv, np.abs(r).max(1)
+
+    def _surf(self, xy, kn=6):
+        """z and plan gradient of z on the network surfaces, and whether the point lies on one (inside its domain)."""
+        xy = np.atleast_2d(xy)[:, :2]; n = len(xy)
+        _, nb = self.tree.query(xy, k=kn)
+        z, g = np.zeros(n), np.zeros((n, 2)); inside = np.zeros(n, bool); best = np.full(n, np.inf)
+        tried = [set() for _ in range(n)]
+        for c in range(kn):
+            idx = self.own[nb[:, c]]
+            todo = np.array([not inside[i] and idx[i] not in tried[i] for i in range(n)])
+            if not todo.any():
+                continue
+            for i in np.flatnonzero(todo):
+                tried[i].add(idx[i])
+            uv, P, Pu, Pv, res = self._newton(xy[todo], idx[todo], self.uv[nb[todo, c]].copy())
+            out = np.maximum(np.maximum(-uv, uv - 1), 0).max(1) + (res > 1e-7)
+            J = np.stack([Pu[:, :2], Pv[:, :2]], axis=1)          # rows: d(xy)/du, d(xy)/dv
+            gz = np.linalg.solve(J, np.c_[Pu[:, 2], Pv[:, 2]][..., None])[..., 0]   # dz/dxy
+            ii = np.flatnonzero(todo)
+            better = out < best[ii]
+            sel = ii[better]
+            z[sel], g[sel], best[sel] = P[better, 2], gz[better], out[better]
+            inside[sel] = out[better] < 1e-6
+        return z, g, inside
+
+    def _mvc(self, P, z, q):
+        d = P - q; r = np.linalg.norm(d, axis=1)
+        if r.min() < 1e-12:
+            return z[np.argmin(r)]
+        n = len(P); w = np.zeros(n)
+        a = np.array([np.arctan2(d[i, 0] * d[(i + 1) % n, 1] - d[i, 1] * d[(i + 1) % n, 0], d[i] @ d[(i + 1) % n]) for i in range(n)])
+        t = np.tan(a / 2)
+        for i in range(n):
+            w[i] = (t[i - 1] + t[i]) / r[i]
+        return float(w @ z / w.sum())
+
+    def _eval(self, xy):
+        xy = np.atleast_2d(xy)[:, :2]
+        z, g, inside = self._surf(xy)
+        for i in np.flatnonzero(~inside):
+            for path, P, zf in self.faces:
+                if path.contains_point(xy[i], radius=1e-9) or path.contains_point(xy[i], radius=-1e-9):
+                    e = 1e-4
+                    f = lambda p: self._mvc(P, zf, p)
+                    z[i] = f(xy[i])
+                    g[i] = [(f(xy[i] + [e, 0]) - f(xy[i] - [e, 0])) / (2 * e), (f(xy[i] + [0, e]) - f(xy[i] - [0, e])) / (2 * e)]
+                    break
+        return z, g
+
+    def f(self, xy, d=(0, 0)):
+        z, g = self._eval(xy)
+        return z if d == (0, 0) else (g[:, 0] if d == (1, 0) else g[:, 1])
+
+    def point(self, xy):
+        xy = np.atleast_2d(xy)[:, :2]
+        return np.column_stack([xy, self._eval(xy)[0]])
+
+    def grad(self, xy):
+        return self._eval(xy)[1]
+
+    def normal(self, xy):
+        g = self.grad(xy)
+        N = np.column_stack([-g, np.ones(len(g))])
+        return N / np.linalg.norm(N, axis=1)[:, None]
+
+    def lift(self, xy, w):
+        return np.column_stack([w, (self.grad(xy) * w).sum(1)])
+
+
+def net_shell(net, S0):
+    """S refitted to the network (a height field for the tiling): dense samples of every quad and patch."""
+    P = []
+    for CV in net['CV'].values():
+        u, v = [x.ravel() for x in np.meshgrid(np.linspace(0, 1, 41), np.linspace(0, 1, 41 if CV.shape[1] == 3 else 9), indexing='ij')]
+        P.append(bez_eval(CV, u, v))
+    P = np.vstack(P)
+    return Shell(P, h=0.05, smooth=1e-7), P
+
+
 # ---------------------------------------------------------------------------------------------- the scheme
 def apply(M, log=print):
     """Put the scheme into the develop_geometry model M: S (M['S']), the rib frames and edges from S, the falsework
@@ -963,7 +1382,31 @@ def apply(M, log=print):
     M['walls'] = dg.falsework(M['D'], M['segs'], M['ribs'], M['cls'], M['X'])
     M['S'], M['scheme_strips'], M['scheme_pieces'] = S, strips, pieces
     M['skeleton'] = skeleton(M, strips, pieces)
-    if SIMPLE and not ON_S:                              # second pass: the ribs as parabola strips through the corners
+    if STRICT:                                           # second pass: the 3-point network becomes the form
+        net = bezier_network(M, S, strips, M['skeleton'], log=log)
+        S2, _ = net_shell(net, S)
+        if log:
+            e = np.abs(S2.err)
+            log(f'S refitted to the network (height field, knots every 50 mm): rms {np.sqrt(np.mean(e ** 2)) * 1000:.2f} mm,'
+                f' p99 {np.percentile(e, 99) * 1000:.1f} mm, max {e.max() * 1000:.1f} mm')
+        M['S_tna'], M['S'], M['net'] = S, S2, net
+        S = S2
+        strips = net_strips(M, net, M['skeleton'], strips)
+        pieces = net_pieces(net)
+        M['scheme_strips'], M['scheme_pieces'] = strips, pieces
+        M['skeleton'] = skeleton(M, strips, pieces, prev=M['skeleton'])
+        for k, r in enumerate(M['ribs']):
+            st = strips[k]; idx = [int(np.argmin(np.abs(st['u'] - x))) for x in r['u']]
+            r['P'] = S.point(r['A'] + np.outer(r['u'], r['d']))
+            r['t'], r['b'], r['N'] = st['T'][idx], st['B'][idx], st['N'][idx]
+            r['sigma'] = r['b'][:, 2] / np.linalg.norm(r['b'][:, :2], axis=1)
+            r['left'], r['right'] = st['P3'][-1][idx], st['P3'][0][idx]
+            r['left_in'], r['right_in'] = r['left'] - dg.C_INTRADOS * st['N'][idx], r['right'] - dg.C_INTRADOS * st['N'][idx]
+        for p in M['patches'].values():
+            p['V'][:, 2] = S.f(p['V'])
+        M['fair']['V'][:, 2] = S.f(M['fair']['V'])
+        M['walls'] = dg.falsework(M['D'], M['segs'], M['ribs'], M['cls'], M['X'])
+    if SIMPLE and not ON_S and not STRICT:                              # second pass: the ribs as parabola strips through the corners
         strips = parabola_strips(M, S, strips, M['skeleton'])
         pieces = {f: patch_sides(M, f, strips) for f in sorted(M['patches'])}
         M['scheme_strips'], M['scheme_pieces'] = strips, pieces
@@ -994,6 +1437,13 @@ def build(log=print):
         nr = len(q['rulings']) - 1
         x = np.linspace(0, nr, 4 * nr + 1); i = np.arange(nr + 1)
         uR, uL = np.interp(x, i, q['uR']), np.interp(x, i, q['uL'])   # the cell chords and three between each two
+        if STRICT:                                     # the network's quad: parabola x line, 3 x 2 control points
+            CV = M['net']['CV'][('q', k)]
+            F = bezier_fit(CV)
+            P3 = bez_eval(CV, *[x.ravel() for x in np.meshgrid(np.linspace(0, 1, 4 * nr + 1), np.linspace(0, 1, 4), indexing='ij')]).reshape(4 * nr + 1, 4, 3)
+            wid = np.linalg.norm(CV[:, 1] - CV[:, 0], axis=1)
+            ribs[k] = dict(G=P3, P3=P3, nurbs=F, fit=M['net']['dev'][('q', k)], n=q['n'], joint=q['joint'], width=(wid.min(), wid.max()))
+            continue
         if SIMPLE and ON_S:                            # the strip of S between the quad ends: degree 2, few spans
             xx = np.linspace(0, nr, 16 * nr + 1)
             G = np.stack([ruling2_dense(strips[k], a, b, 9) for a, b in zip(np.interp(xx, i, q['uR']), np.interp(xx, i, q['uL']))])
@@ -1027,7 +1477,7 @@ def build(log=print):
     log(f'skeleton: {len(ribs)} edge quads of one tile (140 mm) across, {sum(q["n"] for q in sk["quads"].values())} cells of one tile'
         f' and one joint ({J.min() * 1000:.1f}-{max(q["joint_max"] for q in sk["quads"].values()) * 1000:.1f} mm); {sum(1 for k in sk["faces"] if k[0] == "node")} node faces,'
         f' {sum(1 for k in sk["faces"] if k[0] == "foot")} leg feet')
-    if SIMPLE:
+    if SIMPLE and not STRICT:
         W = np.array([r['width'] for r in ribs.values()])
         C = np.array([r['nurbs']['CV'].shape[0] for r in ribs.values()])
         log(f'  edge quads: degree 2 along and across, {C.min()}-{C.max()} x 3 control points (median {int(np.median(C))}),'
@@ -1036,6 +1486,15 @@ def build(log=print):
     allk = []
     for f in sorted(M['patches']):
         pieces = M['scheme_pieces'][f]
+        if STRICT:
+            CV = M['net']['CV'][('p', f)]
+            F = bezier_fit(CV)
+            u, v = [x.ravel() for x in np.meshgrid(np.linspace(0, 1, 31), np.linspace(0, 1, 31), indexing='ij')]
+            P3 = bez_eval(CV, u, v).reshape(31, 31, 3)
+            patches[f] = dict(pieces=pieces, sides=None, kinds=[sd[0] for sd in M['net']['pinfo'][f]], grid=P3[..., :2], P3=P3,
+                              nurbs=F, fit=M['net']['dev'][('p', f)], dev=M['net']['dev'][('p', f)], kink=0.0)
+            log(f'  P{f}: 3 x 3 control points, off the TNA surface at most {patches[f]["dev"] * 1000:.0f} mm')
+            continue
         if SIMPLE:
             F, err, kinds, meta, P3 = spline_patch(M, S, strips, pieces, tol=PATCH_TOL if ON_S else EDGE_TOL)
             kk = spline_kinks(F, meta, strips, P3) if not ON_S else seam_kinks(F, P3, S); allk.append(kk)

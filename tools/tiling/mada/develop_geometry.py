@@ -73,7 +73,10 @@ SLOPE_STEP = 0.06      # cross slope of a patch at a rib: finite difference over
 SLOPE_SMOOTH = 0.05    # and smoothed along the rib with a Gaussian of this width
 
 T_FILL = FILL_LAYERS * TILE_T + (FILL_LAYERS - 1) * BED      # fills: reference surface +- T_FILL / 2 (50 mm)
-C_INTRADOS = T_FILL / 2 + (RIB_LAYERS - FILL_LAYERS) * (TILE_T + BED)   # rib underside (falsework top) below the reference surface (55 mm)
+C_REF = T_FILL / 2 + (RIB_LAYERS - FILL_LAYERS) * (TILE_T + BED)   # rib underside (falsework top) below the mid-surface (55 mm)
+REF_INTRADOS = True    # the reference surface S (the strict 3-point network of scheme.py) is the inner face: the rib
+                       # underside and falsework top; the layers stack outward on it with their real thickness
+C_INTRADOS = 0.0 if REF_INTRADOS else C_REF                          # rib underside below the reference surface
 E_PROFILE = STUD_D / 2 + MASONITE / 2        # profile mid-planes on either side of the rib's vertical plane
 
 
