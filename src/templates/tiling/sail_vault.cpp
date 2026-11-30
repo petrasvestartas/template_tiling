@@ -308,18 +308,15 @@ void SailVault::add_tile(const Point& at, const Vector& along, const Vector& up,
     const Vector half_length = along * (0.5 * length);
     const Vector half_width = across * (0.5 * width);
     const Vector thickness = up * guide.tile_thickness;
-    const std::vector<Point> points = {
+    // a solid between its bottom and top loops, a BRep as every block is, so the viewer outlines it as a solid
+    const Polyline bottom = Polyline({
         middle - half_length - half_width,
         middle + half_length - half_width,
         middle + half_length + half_width,
         middle - half_length + half_width,
-        middle - half_length - half_width + thickness,
-        middle + half_length - half_width + thickness,
-        middle + half_length + half_width + thickness,
-        middle - half_length + half_width + thickness,
-    };
-    const Mesh tile = Mesh::from_vertices_and_faces(points, {{3, 2, 1, 0}, {4, 5, 6, 7}, {0, 1, 5, 4}, {1, 2, 6, 5}, {2, 3, 7, 6}, {3, 0, 4, 7}});
-    add(std::make_shared<NodeBlockElement>(tile, name), group);
+    }).closed();
+    const Polyline top = bottom.translated(thickness);
+    add(std::make_shared<NodeBlockElement>(std::vector<Polyline>{bottom, top}, name), group);
 }
 
 } // namespace wood_tiling
