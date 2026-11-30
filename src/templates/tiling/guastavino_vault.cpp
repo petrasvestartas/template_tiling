@@ -51,7 +51,8 @@ void GuastavinoVault::add_intrados() {
     }
     for (size_t k = 0; k < static_cast<size_t>(segments); k++)
         faces.push_back({2 * k, 2 * k + 2, 2 * k + 3, 2 * k + 1});
-    add_mesh(Mesh::from_vertices_and_faces(points, faces), add_group("intrados"));
+    const std::shared_ptr<TreeNode> intrados = add_mesh(Mesh::from_vertices_and_faces(points, faces), add_group("intrados"));
+    intrados->color = Color::lightgrey();
 }
 
 std::vector<std::vector<Course>> GuastavinoVault::compute_courses() {
@@ -112,6 +113,9 @@ std::vector<std::vector<Course>> GuastavinoVault::compute_courses() {
         std::vector<Course> courses = left;
         courses.insert(courses.end(), middle.begin(), middle.end());
         courses.insert(courses.end(), right.rbegin(), right.rend());
+        // every course in running bond against both its neighbours, so no joint along the barrel lines up with the next course's
+        for (size_t k = 0; k < courses.size(); k++)
+            courses[k].shifted = (k + static_cast<size_t>(layer)) % 2 == 1;
         _metrics.courses += courses.size();
         layers.push_back(courses);
     }

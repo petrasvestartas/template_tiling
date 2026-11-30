@@ -34,18 +34,18 @@ static void check_clear(const WoodSession& session, const std::vector<std::strin
 /// The tiled vaults: their tiles counted, no two solids clash.
 int main() {
 
-    // The tile vault after IW Lab: lips and a two-layer web of whole tiles interlocking at the diagonals, no two tiles clash
+    // The tile vault after IW Lab: lips on the edge arches' extrusions, a two-layer web of whole tiles, no two tiles clash
     const wood_tiling::SailVault sail;
     const wood_tiling::SailMetrics& vault = sail.metrics();
     check(
-        vault.rings > 8 && vault.lip_tiles > 50 && vault.web_tiles > 200 && vault.widest_joint < 5.0 * sail.guide.joint,
+        vault.rings > 8 && vault.lip_tiles > 100 && vault.web_tiles > 300 && vault.widest_joint <= 2.0 * sail.guide.joint + 1e-6,
         fmt::format(
-            "tile vault: {} rings, {} lip and {} web tiles, {} halves, widest joint {:.1f} mm",
+            "tile vault: {} rings, {} lip and {} web tiles, widest joint {:.1f} mm, widest open end {:.1f} mm",
             vault.rings,
             vault.lip_tiles,
             vault.web_tiles,
-            vault.half_tiles,
-            vault.widest_joint
+            vault.widest_joint,
+            vault.widest_gap
         )
     );
     check_clear(sail, {"lips", "web_0", "web_1"});
