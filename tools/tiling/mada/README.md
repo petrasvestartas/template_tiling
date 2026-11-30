@@ -1,0 +1,47 @@
+# MADA ribbed tile vault
+
+The ribbed tile vault of Block et al., *Ribbed tile vaulting: innovation through two design-build workshops*
+(FABRICATE 2014), rebuilt from the thrust network to the tiles: form finding with compas_tna, the fabrication geometry
+(ribs straight in plan, the shell, the stud-wall falsework under the ribs), and the three tile layers.
+
+Python, run from this folder. Inputs are read from `data/templates/mada/`, results are written to `build/mada/`
+(ignored by git). Set `MADA_DATA` / `MADA_OUT` / `MADA_TILING_OUT` to read or write elsewhere.
+
+```bash
+pip install compas compas_tna compas_cgal numpy scipy matplotlib ezdxf
+python formfind_mada.py        # 1. thrust network            -> data/templates/mada/mada_thrust_network.json
+python develop_geometry.py     # 2. ribs, shell, falsework     -> build/mada/fabrication/ (DXF, OBJ, CSV, JSON, PNG)
+python tiling.py               # 3. the three tile layers      -> build/mada/tiling/
+```
+
+| File | What it does |
+|---|---|
+| `formfind_mada.py` | TNA form finding (compas_tna): pattern, 19 supports, openings, force diagram, `horizontal_nodal`, `vertical_from_zmax` |
+| `develop_geometry.py` | From the thrust network to the built geometry: ribs straightened in plan, rib curves, the shell surface, rib strips twisted to the surface, one planar stud wall per rib segment with two masonite profiles |
+| `export_fabrication.py`, `pictures.py` | The fabrication exports and pictures of step 2 |
+| `tiling.py` | The three tile layers of the paper and Fig. 2b: rib layer (one tile across each rib, on the falsework), patch layer (one running bond per patch, courses along geodesic parallel offsets), top layer (one running bond over the whole shell). Tiles 140 x 65 x 20 mm, 10 mm joints and beds, every tile pair checked for collisions |
+| `geodesic.py` | Geodesic distance for the courses: the heat method on the intrinsic Delaunay triangulation (CGAL's robust mode), and a Steiner-graph shortest-path solver that checks it |
+| `fig2b/` | Measurements of the tile layers on Fig. 2b of the paper (tile size, rib pitch, course directions). They read the page-25 vector drawing, extracted from the paper with pdfplumber; the paper is not part of this repository |
+| `trace/` | The scripts used while tracing the form and force diagrams from the published figures, kept as run (they read pictures and intermediate files that are not part of this repository) |
+
+## Data (`data/templates/mada/`)
+
+| File | What it is |
+|---|---|
+| `mada_form_diagram.json` | The form diagram in metres: 101 nodes, 155 edges, 11 closing lines between supports, 2 openings, 19 supports with z, force densities, `lmin`, `hmin`, `zmax` |
+| `mada_thrust_network.json`, `mada_force_diagram.json` | The compas_tna FormDiagram and ForceDiagram after form finding |
+
+## Methods
+
+**Cuts and joints.** Every cut is a straight saw cut square to the tile face, placed with the tile's thickness so the
+whole prism stays on the kept side. Joints between tiles of one layer and beds between layers are 10 mm; after
+placement no pair may be closer than 6 mm in a layer or 5 mm between layers.
+
+**Courses.** The courses of the patch and top layers are level sets of the geodesic distance from a source curve
+(a rib, the shell edge or the wall), spaced one tile width plus a joint apart, so neighbouring courses are parallel
+offsets on the curved surface. The distance comes from the heat method (Crane et al.) on the intrinsic Delaunay
+triangulation of a CGAL mesh of each region (Mesh_2 refinement in plan, then isotropic remeshing in 3D).
+
+**Collisions.** Every tile pair that could touch is measured exactly with GJK on the two prisms (checked against a
+small quadratic programme); a pair too close in one layer is cut, a pair too close between layers is lifted, until no
+pair fails.
