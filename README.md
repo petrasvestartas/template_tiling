@@ -38,3 +38,8 @@ The paths are wood's, so a header is included the same way in both builds (`#inc
 
 The house style, the class constructor pattern and the floor pattern every template follows are wood's
 [CLAUDE.md](https://github.com/petrasvestartas/wood/blob/main/CLAUDE.md).
+
+## compas_tna form finding
+
+Python examples of Thrust Network Analysis with compas_tna, the form finding of the vaults before they are tiled, are in
+[`tools/compas_tna`](tools/compas_tna): `pip install compas compas_tna matplotlib`, then `python tools/compas_tna/tna_1_vault_with_oculus.py`.
