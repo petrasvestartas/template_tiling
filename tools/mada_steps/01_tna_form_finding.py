@@ -92,8 +92,19 @@ if __name__ == "__main__":
     from compas.geometry import Scale
     from compas.geometry import Translation
     from compas_viewer import Viewer
+    from compas_viewer.scene import Tag
 
     form, force = form_finding()
+
+    # colours: one ramp from the lowest to the highest horizontal force, the same on a form edge and its force edge
+    edges = list(form.edges_where(_is_edge=True))
+    force_edges = list(force.ordered_edges(form))
+    scale = force.attributes["scale"]
+    forces = [scale * force.edge_length(edge) for edge in force_edges]
+    low, high = min(forces), max(forces)
+    colors = [Color.from_i((h - low) / (high - low)) for h in forces]
+    print(f"horizontal forces from {low:.3f} (blue) to {high:.3f} (red), self-weight density 1")
+
     box = form.aabb()
     force_box = force.aabb()
     size = max(box.xsize, box.ysize) / max(force_box.xsize, force_box.ysize)
@@ -105,11 +116,19 @@ if __name__ == "__main__":
     viewer.renderer.camera.position = [box.xmax + 0.5, box.ymin - 1.6 * box.xsize, 1.4 * box.xsize]
     network = viewer.scene.add_group(name="thrust network")
     plan = viewer.scene.add_group(name="form diagram")
-    for u, v in form.edges_where(_is_edge=True):
-        a, b = form.edge_coordinates((u, v))
-        network.add(Line(a, b), linecolor=Color.black(), linewidth=2)
-        plan.add(Line([a[0], a[1], 0.0], [b[0], b[1], 0.0]), linecolor=Color.grey())
     dual = viewer.scene.add_group(name="force diagram")
-    for u, v in force.edges():
-        dual.add(Line(*force.edge_coordinates((u, v))), linecolor=Color.blue())
+    for (u, v), (a_, b_), color in zip(edges, force_edges, colors):
+        a, b = form.edge_coordinates((u, v))
+        network.add(Line(a, b), linecolor=color, linewidth=3)
+        plan.add(Line([a[0], a[1], 0.0], [b[0], b[1], 0.0]), linecolor=color)
+        dual.add(Line(*force.edge_coordinates((a_, b_))), linecolor=color, linewidth=2)
+
+    # legend: the ramp under the force diagram, with its two ends
+    legend = viewer.scene.add_group(name=f"legend {low:.3f} - {high:.3f}")
+    x0, y0, width = box.xmax + 1.0, box.ymin - 0.8, 0.6 * box.xsize
+    for i in range(20):
+        start, end = x0 + width * i / 20, x0 + width * (i + 1) / 20
+        legend.add(Line([start, y0, 0.0], [end, y0, 0.0]), linecolor=Color.from_i(i / 19), linewidth=8)
+    legend.add(Tag(f"{low:.3f}", [x0 - 1.0, y0, 0.0]))
+    legend.add(Tag(f"{high:.3f}", [x0 + width + 0.1, y0, 0.0]))
     viewer.show()
