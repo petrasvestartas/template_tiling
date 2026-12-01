@@ -4903,16 +4903,15 @@ def top_guides(R, gcuts, guides, log=print):
         while TILE_W / 2 + k * PITCH < d[own].max():
             for P, Nn in join_lines(isolines(R.V, Town, R.N, d, TILE_W / 2 + k * PITCH)):
                 if len(P) > 2 and arclen(P)[-1] > 0.05:
-                    lines.append((gi, k, P[:, :2]))
+                    lines.append((gi, k, P, Nn))
             k += 1
     log(f'layer 3: {len(lines)} courses from {len(guides)} guide edges')
-    S = R.fit_surf
-    lift = lambda xy: S.point(xy) + OFFSET[3] * S.normal(xy)      # the layer's level: the tiles' mid-surface
     bt = cKDTree(np.vstack([np.asarray(L[0]) for L in R.loops]))
     pitch = TILE_L + JOINT
     tiles, cent = [], np.zeros((0, 3))
-    for li, (gi, k, L) in enumerate(lines):
-        P, Nn = lift(L), S.normal(L)
+    for li, (gi, k, P, Nn) in enumerate(lines):      # R.V is the layer's level (the tiles' mid-surface): the courses
+        L = P[:, :2]                                   # stay where they were traced (lifting their plan points again
+        Nn = Nn / np.linalg.norm(Nn, axis=1)[:, None]  # moved them up to 13 cm along a slope, the beds opened by 2 mm)
         s = arclen(P)
         end_in = [bt.query(L[0])[0] > 0.06, bt.query(L[-1])[0] > 0.06]     # a course ending at a seam
         a0 = 0.0
@@ -4990,6 +4989,14 @@ def top_guides(R, gcuts, guides, log=print):
         nn = R.N[R.T[j][0]]
         c = unit(np.cross(nn, gv))
         return c if prev is None or c @ prev >= 0 else -c
+    S = R.fit_surf
+
+    def level(xy):                                     # the point of the layer's level over plan point xy (and its
+        x0 = np.array(xy, float)                       # normal): the foot on S, OFFSET[3] below along the normal
+        for _ in range(8):
+            x0 = xy - OFFSET[3] * S.normal(x0)[:, :2]
+        n_ = S.normal(x0)
+        return S.point(x0) + OFFSET[3] * n_, n_
     otree = cKDTree(np.array([t.C for t in out]))
     seam = []
     for it in range(600):
@@ -5011,7 +5018,7 @@ def top_guides(R, gcuts, guides, log=print):
                 run.append(nxt); xy, prev = nxt, c
             halves.append(run)
         Lp = np.array(halves[1][::-1] + [seed] + halves[0])
-        P, Nn = lift(Lp), S.normal(Lp)
+        P, Nn = level(Lp)
         s = arclen(P)
         if s[-1] >= 0.03:
             Pe, Ne = extend_line(P, Nn, TILE_L)
@@ -5038,11 +5045,18 @@ def top_guides(R, gcuts, guides, log=print):
     return out + seam
 
 
+FW_SMOOTH = 0.08     # falsework: the profile edge's change smoothed over this (about half a rib tile row, 2 tiles)
+FW_TOUCH = 0.0005    # and lowered until no tile underside lies more than this below it
+
+
 def falsework_under_tiles(M, tiles1, step=0.005, log=print):
     """petras 2026-12-01: the falsework stands exactly below the bricks. The top edge of every masonite profile
     (M['walls'], from develop_geometry.falsework on S) is moved to the underside of the layer 1 tiles above it: at each
-    sample along the profile (across its MASONITE thickness) the lowest tile underside over that point; under a joint
-    the height is interpolated between the tiles on either side. The studs are cut again to the new tops."""
+    sample along the profile (across its MASONITE thickness) the lowest tile underside over that point. The flat tiles
+    make that a saw-tooth (every tile a chord, a step at each joint), so the edge is the smooth curve below it: the
+    change against the S profile smoothed over FW_SMOOTH, then lowered where it still runs into a tile (to FW_TOUCH),
+    so each tile bears on the edge without the edge cutting into it. The studs are cut again to the new tops."""
+    from scipy.ndimage import gaussian_filter1d, maximum_filter1d
     from matplotlib.path import Path
     U = []
     for t in tiles1:
@@ -5063,27 +5077,33 @@ def falsework_under_tiles(M, tiles1, step=0.005, log=print):
                 zi = c[2] - (n[0] * (xy[0] - c[0]) + n[1] * (xy[1] - c[1])) / n[2]
                 z = zi if z is None else min(z, zi)
         return z
-    moved, cover = [], []
+    moved, cover, touch = [], [], []
     for w in M['walls']:
         for nm, p in w['profiles'].items():
             if p is None:
                 continue
             sg = 1 if nm == 'L' else -1
-            u = np.unique(np.concatenate([p['u'], np.arange(p['u'][0], p['u'][-1], step)]))
+            u = np.linspace(p['u'][0], p['u'][-1], max(3, int(np.ceil((p['u'][-1] - p['u'][0]) / step)) + 1))
             z0 = np.interp(u, p['u'], p['z'])
             dz, at = [], []
             for x in u:
                 zs = [under(w['A'] + x * w['d'] + (sg * dg.E_PROFILE + o) * w['n'])
                       for o in (-0.5 * dg.MASONITE, 0.0, 0.5 * dg.MASONITE)]
                 zs = [v for v in zs if v is not None]
-                if zs:
-                    at.append(x); dz.append(min(zs) - np.interp(x, p['u'], p['z']))
-            cover.append(len(at) / len(u))
-            if len(at) < 2:
+                at.append(bool(zs)); dz.append(min(zs) - np.interp(x, p['u'], p['z']) if zs else 0.0)
+            at, dz = np.array(at), np.array(dz)
+            cover.append(at.mean())
+            if at.sum() < 2:
                 continue
-            d = np.interp(u, at, dz)
+            d = gaussian_filter1d(np.interp(u, u[at], dz[at]), FW_SMOOTH / step, mode='nearest')
+            for _ in range(12):                        # lowered where the smooth edge still runs into a tile
+                pen = np.where(at, d - dz, 0.0)
+                if pen.max() <= FW_TOUCH:
+                    break
+                wnd = int(2 * FW_SMOOTH / step) | 1
+                d -= 1.1 * gaussian_filter1d(maximum_filter1d(np.maximum(pen, 0.0), wnd), FW_SMOOTH / (2 * step), mode='nearest')
             z = np.maximum(0.0, z0 + d)
-            moved.append(np.abs(d))
+            moved.append(np.abs(d)); touch.append(np.where(at, dz - d, np.nan))
             p['u'], p['z'], p['zb'] = u, z, np.maximum(0.0, z - dg.PROFILE_DEPTH)
         P_ok = [p for p in w['profiles'].values() if p is not None]
         for st in w['studs']:
@@ -5096,6 +5116,9 @@ def falsework_under_tiles(M, tiles1, step=0.005, log=print):
         log(f'falsework: profile tops moved to the layer 1 tile undersides by p50 {np.median(m):.1f}, p95'
             f' {np.percentile(m, 95):.1f}, max {m.max():.1f} mm; {100 * np.mean(cover):.0f} % of the profile length'
             f' under a tile, {sum(len(w["studs"]) for w in M["walls"])} studs')
+        g = np.concatenate(touch); g = g[np.isfinite(g)] * 1000
+        log(f'falsework: tile underside above the smooth edge p50 {np.median(g):.1f}, p95 {np.percentile(g, 95):.1f} mm,'
+            f' deepest into a tile {max(0.0, -g.min()):.1f} mm')
 
 
 def lay_tiles(F, log=print):
