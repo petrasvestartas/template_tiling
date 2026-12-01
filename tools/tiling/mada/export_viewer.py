@@ -30,6 +30,7 @@ import develop_geometry as dg
 MM = 1000.0                                   # the pipeline is in metres, the viewer in millimetres
 FORCE_GAP = 3.0                               # metres between the plan and the force diagram beside it
 SCENE = 'mada_vault'
+WELD = 0.003                                  # metres: tile corners closer than this are one corner in the viewer
 
 TNA_COLOUR = {'form_diagram': Color(0.20, 0.20, 0.20), 'thrust_network': Color(0.10, 0.35, 0.75),
               'force_diagram': Color(0.75, 0.15, 0.15)}
@@ -86,6 +87,29 @@ def diagram_edges(path):
 
 
 # ---------------------------------------------------------------------------------------------- scene
+def welded(vertices, faces, tolerance=WELD):
+    """The mesh with vertices closer than tolerance merged: a cut outline with a sliver edge (two corners a millimetre
+    apart) otherwise draws as a short sharp edge in the viewer. Faces left with fewer than three corners are dropped."""
+    kept, index = [], []
+    for v in vertices:
+        match = next((i for i, k in enumerate(kept) if sum((a - b) ** 2 for a, b in zip(v, k)) < tolerance ** 2), None)
+        if match is None:
+            kept.append(v)
+            match = len(kept) - 1
+        index.append(match)
+    out = []
+    for face in faces:
+        loop = []
+        for v in face:
+            if not loop or index[v] != loop[-1]:
+                loop.append(index[v])
+        if len(loop) > 1 and loop[0] == loop[-1]:
+            loop.pop()
+        if len(set(loop)) >= 3:
+            out.append(loop)
+    return kept, out
+
+
 def add_mesh(session, group, name, vertices, faces, colour):
     mesh = Mesh.from_vertices_and_faces([Point(*(MM * c for c in v)) for v in vertices], faces)
     mesh.name = name
@@ -141,6 +165,7 @@ def add_tiling(session, tiles_obj):
         layer = name[:2]
         if layer in groups:
             kind = name[:4]
+            vertices, faces = welded(vertices, faces)
             add_mesh(session, groups[layer], name, vertices, faces, TILE_COLOUR.get(kind, TILE_COLOUR[layer]))
             counts[layer] += 1
     return counts
