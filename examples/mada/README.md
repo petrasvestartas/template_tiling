@@ -8,13 +8,14 @@ variables, so each file starts where the previous one ends. The library code the
 repository.
 
 ```bash
-pip install compas compas_tna compas_viewer numpy scipy matplotlib compas_cgal
+pip install compas compas_tna compas_viewer numpy scipy matplotlib compas_cgal shapely
 cd examples/mada
 python 00_tna_basics.py          # TNA on a square vault with an oculus, the steps on a simple case
 python 01_tna_form_finding.py    # the MADA thrust network and its force diagram
 python 02_formwork.py            # the formwork under the ribs: stud walls with masonite profiles
 python 03_rib_surface.py         # the shell surface and the rib strips on it, over the formwork
 python 04_tiling.py              # the three tile layers on the formwork (about 13 minutes)
+python 05_sdf_vs_bff.py          # the patches tiled two ways, course field (SDF) and Boundary First Flattening (BFF), measured
 ```
 
 | example | takes | leaves | what it shows |
@@ -24,3 +25,4 @@ python 04_tiling.py              # the three tile layers on the formwork (about 
 | `02_formwork.py` | step 1 | `M`, `profiles`, `studs`, `camera` | ribs straight in plan, one smooth shell surface S, the 14 cm rib strips on S, one planar stud wall per rib segment under them: 46 walls, 202 studs, 92 masonite profiles. Shown: profiles and studs |
 | `03_rib_surface.py` | step 2 | `patches`, `strips` (and `M`) | the 16 shell patches between the ribs and the 46 rib strips, on S. Shown over the formwork |
 | `04_tiling.py` | step 3 | `fields`, `layers` | the tiling of `tools/tiling/mada/tiling.py` (in progress): layer 1 across the ribs, layer 2 the fills, layer 3 the running bond, mortar joints, every neighbouring pair checked; then the profile tops move to the underside of the layer 1 tiles. Shown: the layers over the formwork |
+| `05_sdf_vs_bff.py` | step 3 | `results`, `tiles` | every shell patch filled with 140 x 65 mm tiles in running bond, 6 mm joints, courses parallel to its lowest side, two ways: SDF (level sets of the geodesic distance from the lowest side, run on past its ends, bond from one transversal) and BFF (`tools/tiling/mada/bff.py`, a numpy port of Boundary First Flattening, boundary lengths kept, a regular grid mapped back). Plain offsets and tiles between two course lines measured too, all by `compare_tiling.measure`: joints, collisions, straight joints, cut tiles, corner lift. Shown: SDF tiling, BFF tiling beside it |
