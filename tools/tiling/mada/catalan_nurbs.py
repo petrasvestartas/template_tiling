@@ -285,11 +285,60 @@ def build_sail_vault_iwlab():
         tile_L=0.280, tile_W=0.140, tile_T=0.015, joint_nom=0.007, bed=0.011,
         n_layers=2, l2_cross=False, clip_planes=planes, h_uv=0.045, h_edge_uv=0.028, name="sail_iwlab",
     )
+
+    # Extruded 2-layer catenary edge-arch lips on all 4 sides (Al Asali / IW Lab 2021 & wood SailVault)
+    surfs_all = [surf]
+    meshes_all = [out["mesh"]]
+    layers_all = [list(out["layers_cpp"][0]), list(out["layers_cpp"][1])]
+    lip_w = 0.148
+    ku_lip = clamped_uniform_knots(20, 3, -1.0, 1.0)
+    kv_lip = np.array([0.0, 0.0, 1.0, 1.0], dtype=np.float64)
+    u_lip = np.linspace(-1.0, 1.0, 41)
+    c_lip = (np.cosh(a_cat) - np.cosh(a_cat * u_lip)) / (np.cosh(a_cat) - 1.0)
+    z_lip = edge_r * c_lip
+
+    for s_name, sx0, sy0, dx, dy, ox, oy, span_s in [
+        ("south", 0.0, -0.5 * Ly, 0.5 * Lx, 0.0, 0.0, -1.0, Lx),
+        ("north", 0.0,  0.5 * Ly, -0.5 * Lx, 0.0, 0.0,  1.0, Lx),
+        ("east",  0.5 * Lx, 0.0, 0.0,  0.5 * Ly, 1.0, 0.0, Ly),
+        ("west", -0.5 * Lx, 0.0, 0.0, -0.5 * Ly, -1.0, 0.0, Ly),
+    ]:
+        # Extrude outward by 2 lip courses (0.31 m), keeping Su x Sv pointing +Z!
+        v_lip = np.array([0.008, 0.315])
+        U_l, V_l = np.meshgrid(u_lip, v_lip, indexing="ij")
+        Xl = sx0 + dx * U_l + ox * V_l
+        Yl = sy0 + dy * U_l + oy * V_l
+        Zl = np.column_stack([z_lip, z_lip])
+        # Check orientation: dX/du x dX/dv = (dx, dy) x (ox, oy) = dx*oy - dy*ox
+        if dx * oy - dy * ox < 0:
+            Xl = Xl[:, ::-1]; Yl = Yl[:, ::-1]
+        lip_surf = fit_bicubic_nurbs_3d(u_lip, np.linspace(0.0, 1.0, 8),
+                                        np.repeat(Xl[:, :1], 8, axis=1) + (Xl[:, 1:2] - Xl[:, :1]) * np.linspace(0, 1, 8)[None, :],
+                                        np.repeat(Yl[:, :1], 8, axis=1) + (Yl[:, 1:2] - Yl[:, :1]) * np.linspace(0, 1, 8)[None, :],
+                                        np.repeat(z_lip[:, None], 8, axis=1), nu=16, nv=6)
+        uv_l_dom = [(np.array([[-1.0, 0.0], [1.0, 0.0], [1.0, 1.0], [-1.0, 1.0]]), [])]
+        md_l = _mada_cpp.mesh_nurbs_uv_cgal(lip_surf, uv_l_dom[0][0], [], 0.0, 0.08, 0.05)
+        surfs_all.append(lip_surf)
+        meshes_all.append(md_l)
+        pl_lip = np.array([[0.0, 0.0, 1.0, 0.0]])
+        for lid in (1, 2):
+            h_l = (lid - 0.5) * 0.015 + (lid - 1) * 0.011
+            low_l = layers_all[0] if lid == 2 else []
+            for row_i, v_pos in enumerate((0.26, 0.74)):
+                sp_uv = np.column_stack([np.linspace(-0.98, 0.98, 60), np.full(60, v_pos)])
+                ph = 0.140 if ((lid + row_i) % 2 == 1) else 0.0
+                cts = _mada_cpp.tile_nurbs_spine_rib_cpp(
+                    lip_surf, float(h_l), sp_uv, uv_l_dom, pl_lip,
+                    0.280, 0.140, 0.015, 0.007, 0.005, float(ph), 0.0,
+                    layers_all[lid - 1], low_l, 0.005, lid, f"lip_{s_name}_L{lid}",
+                )
+                layers_all[lid - 1].extend(cts)
+
     return _pack_vault_result(
         "03_sail_vault_iwlab",
-        "Catenary Sail Vault on 4 Corner Piers (IW Lab / Al Asali 2021)",
-        "Bay 4.20 x 3.30 m, arch rise 0.42 m, crown 0.63 m | Rasilla 280x140x15 mm (orthogonal L2)",
-        [surf], [out["mesh"]], [out["field"]], out["layers_cpp"],
+        "Catenary Sail Vault with Arch Lips (IW Lab / Al Asali 2021)",
+        "Bay 4.20 x 3.30 m + 4 extruded 2-layer arch lips | Rasilla 280x140x15 mm",
+        surfs_all, meshes_all, [out["field"]], layers_all,
     )
 
 
@@ -607,8 +656,399 @@ def build_funicular_pavilion():
     )
     return _pack_vault_result(
         "09_funicular_pavilion",
-        "Free-Form 3-Leg Funicular Pavilion (ETH 2012 / Brick-topia 2013)",
+        "Free-Form 3-Leg Funicular Pavilion (Map13 Brick-topia 2013)",
         "Span 5.60 m, crown 2.05 m, 3 floor feet + oculus | Rasilla 280x140x15 mm climbing from feet",
+        [surf], [out["mesh"]], [out["field"]], out["layers_cpp"],
+    )
+
+
+def build_gothic_ribbed_catalan():
+    """10. Gothic Quadripartite Ribbed Catalan Vault (1382 Jofre Chapel Valencia, Ochsendorf 2010 Ch. 1 & wood GothicRibbed):
+    4.40 x 4.40 m bay, Rise 1.30 m | Protruding Layer 1 diagonal + perimeter brick ribs + 2-layer Catalan barrel webs."""
+    span, rise = 4.40, 1.30
+    half = 0.5 * span
+    R = (0.25 * span ** 2 + rise ** 2) / (2.0 * rise)
+    theta = float(np.arcsin(half / R))
+    xc, zc, wc = rational_arc_ctrl_1d(R, theta)
+    z_shift = rise - R
+    ku = np.array([0.0, 0.0, 0.0, 1.0, 1.0, 1.0], dtype=np.float64)
+    kv = np.array([0.0, 0.0, 1.0, 1.0], dtype=np.float64)
+
+    # Smooth global reference canopy for the protruding intrados diagonal & wall ribs
+    ug = np.linspace(-1.04, 1.04, 41)
+    U, Vg = np.meshgrid(ug, ug, indexing="ij")
+    X_m, Y_m = half * U, half * Vg
+    rho = np.maximum(np.abs(X_m), np.abs(Y_m))
+    Z_m = np.sqrt(np.clip(R ** 2 - rho ** 2, 0.05, R ** 2)) - (R - rise)
+    rib_surf = fit_bicubic_nurbs_3d(ug, ug, X_m, Y_m, Z_m, nu=20, nv=20)
+
+    rib_dom = [(np.array([[-1.0, -1.0], [1.0, -1.0], [1.0, 1.0], [-1.0, 1.0]]), [])]
+    rib_planes = np.array([
+        [0.0, 0.0, 1.0, 0.0],
+        [1.0, 0.0, 0.0, -half], [-1.0, 0.0, 0.0, -half],
+        [0.0, 1.0, 0.0, -half], [0.0, -1.0, 0.0, -half],
+    ])
+    t_s = np.linspace(-0.98, 0.98, 80)
+    rib_spines = [
+        np.column_stack([t_s, t_s]),                      # diagonal groin rib 1 (through boss)
+        np.column_stack([t_s, -t_s]),                     # diagonal groin rib 2
+        np.column_stack([t_s, np.full_like(t_s, -0.96)]), # 4 wall arches
+        np.column_stack([t_s, np.full_like(t_s,  0.96)]),
+        np.column_stack([np.full_like(t_s, -0.96), t_s]),
+        np.column_stack([np.full_like(t_s,  0.96), t_s]),
+    ]
+    ribs_l1 = []
+    for r_i, sp in enumerate(rib_spines):
+        cts = _mada_cpp.tile_nurbs_spine_rib_cpp(
+            rib_surf, -0.018, sp, rib_dom, rib_planes,
+            0.140, 0.280, 0.020, 0.007, 0.005, 0.0, 0.0,
+            ribs_l1, [], 0.005, 1, f"gothic_rib_{r_i}",
+        )
+        ribs_l1.extend(cts)
+
+    # 4 Catalan barrel webs seated cleanly above the Gothic ribs (Layer 1 web + Layer 2 extrados web)
+    surfs, meshes, fields = [], [], []
+    web_l1, web_l2 = list(ribs_l1), []
+
+    for rot_k in range(4):
+        ang = rot_k * 0.5 * np.pi
+        ca, sa = float(np.cos(ang)), float(np.sin(ang))
+        X0 = np.column_stack([xc, xc])
+        Y0 = np.array([[0.0, half]] * 3, dtype=np.float64)
+        Px = np.ascontiguousarray(ca * X0 - sa * Y0, dtype=np.float64)
+        Py = np.ascontiguousarray(sa * X0 + ca * Y0, dtype=np.float64)
+        Pz = np.ascontiguousarray(np.column_stack([zc + z_shift, zc + z_shift]), dtype=np.float64)
+        W = np.ascontiguousarray(np.column_stack([wc, wc]), dtype=np.float64)
+        surf = _mada_cpp.NurbsSurface3DCpp(2, 1, ku, kv, Px, Py, Pz, W)
+
+        us = np.linspace(0.02, 0.98, 65)
+        pts_u = surf.eval_points(np.column_stack([us, np.full_like(us, 0.5)]))
+        x_loc = ca * pts_u[:, 0] + sa * pts_u[:, 1]
+        v_diag = np.clip(np.abs(x_loc) / half, 0.02, 1.0)
+        outer_uv = np.vstack([np.column_stack([us, v_diag]), np.column_stack([us[::-1], np.ones_like(us)])])
+
+        g_off = 0.004
+        n_g1 = np.array([-ca - sa, -sa + ca, 0.0]) / np.sqrt(2.0)
+        n_g2 = np.array([ca - sa, sa + ca, 0.0]) / np.sqrt(2.0)
+        n_wall = np.array([sa, -ca, 0.0])
+        planes = np.array([
+            [0.0, 0.0, 1.0, 0.0],
+            [n_g1[0], n_g1[1], 0.0, g_off],
+            [n_g2[0], n_g2[1], 0.0, g_off],
+            [n_wall[0], n_wall[1], 0.0, -half],
+        ])
+        md0 = _mada_cpp.mesh_nurbs_uv_cgal(surf, outer_uv, [], 0.0, 0.028, 0.020)
+        V0, UV0, F0 = np.asarray(md0.V), np.asarray(md0.UV), np.asarray(md0.F, dtype=np.int32)
+        u_rim = np.linspace(0.02, 0.98, 60)
+        field = solve_boundary_chain_field(V0, F0, [(surf.eval_points(np.column_stack([u_rim, np.ones_like(u_rim)])), 1.0)])
+        uv_dom = [(outer_uv, [])]
+
+        # Web Layer 1 sits at +0.012 m above reference (clearing intrados ribs at -0.018 m by >= 10 mm!)
+        c_w1 = _mada_cpp.tile_nurbs_courses_cpp(
+            surf, 0.012, surf.eval_offset_points(UV0, 0.012), UV0, F0, field, uv_dom, planes,
+            0.280, 0.140, 0.015, 0.007, 0.005, 0.0, False,
+            [t for t in web_l1 if t.group.startswith("gothic_web")], ribs_l1, 0.006, 1, f"gothic_web_w{rot_k}_L1",
+        )
+        web_l1.extend(c_w1)
+
+        c_w2 = _mada_cpp.tile_nurbs_courses_cpp(
+            surf, 0.039, surf.eval_offset_points(UV0, 0.039), UV0, F0, field, uv_dom, planes,
+            0.280, 0.140, 0.015, 0.007, 0.005, 0.5, False,
+            web_l2, web_l1, 0.006, 2, f"gothic_web_w{rot_k}_L2",
+        )
+        web_l2.extend(c_w2)
+        surfs.append(surf)
+        meshes.append(md0)
+        fields.append(field)
+
+    return _pack_vault_result(
+        "10_gothic_ribbed_catalan",
+        "Gothic Ribbed Catalan Vault (1382 Jofre Chapel Valencia)",
+        "Bay 4.40 x 4.40 m, rise 1.30 m | Intrados diagonal/wall brick ribs + 2-layer Rasilla webs",
+        surfs, meshes, fields, [web_l1, web_l2],
+    )
+
+
+def build_herringbone_dome():
+    """11. Guastavino Banded Chevron / Herringbone Dome (Bronx Zoo Elephant House 1908 / Chapel of Our Lady,
+    Ochsendorf 2010 pp. 118-119 & Du, Van Mele & Block IASS 2023 Fig. 1):
+    Span 4.80 m, Rise 1.38 m, Oculus 1.00 m | 8 meridional rib bands + chevron herringbone gores (L1) + hoop rings (L2)."""
+    span, rise, r_oc = 4.80, 1.38, 0.50
+    r_max = 0.5 * span
+    R = (r_max ** 2 + rise ** 2) / (2.0 * rise)
+    ug = np.linspace(-1.05, 1.05, 45)
+    U, Vg = np.meshgrid(ug, ug, indexing="ij")
+    X, Y = r_max * U, r_max * Vg
+    Z = np.sqrt(np.clip(R ** 2 - X ** 2 - Y ** 2, (R - 1.4 * rise) ** 2, R ** 2)) - (R - rise)
+    surf = fit_bicubic_nurbs_3d(ug, ug, X, Y, Z, nu=22, nv=22)
+
+    th = np.linspace(0.0, 2.0 * np.pi, 128, endpoint=False)
+    outer_uv = np.column_stack([np.cos(th), np.sin(th)])
+    hole_uv = np.column_stack([(r_oc / r_max) * np.cos(th[::-1]), (r_oc / r_max) * np.sin(th[::-1])])
+    full_dom = [(outer_uv, [hole_uv])]
+    md_full = _mada_cpp.mesh_nurbs_uv_cgal(surf, outer_uv, [hole_uv], 0.0, 0.045, 0.030)
+
+    # Layer 1a: 8 meridional radial brick bands from springing to oculus
+    l1_tiles = []
+    n_sec = 8
+    base_planes = np.array([[0.0, 0.0, 1.0, 0.0]])
+    for m in range(n_sec):
+        ang = m * (2.0 * np.pi / n_sec)
+        rs = np.linspace(r_oc / r_max + 0.02, 0.99, 45)
+        sp_uv = np.column_stack([rs * np.cos(ang), rs * np.sin(ang)])
+        cts = _mada_cpp.tile_nurbs_spine_rib_cpp(
+            surf, 0.008, sp_uv, full_dom, base_planes,
+            0.260, 0.130, 0.016, 0.007, 0.005, 0.0, 0.0,
+            l1_tiles, [], 0.005, 1, f"meridian_band_{m}",
+        )
+        l1_tiles.extend(cts)
+
+    # Layer 1b: 8 spherical gores, each split into +-36 deg herringbone chevron half-gores!
+    for m in range(n_sec):
+        a0 = m * (2.0 * np.pi / n_sec)
+        a1 = (m + 1) * (2.0 * np.pi / n_sec)
+        amid = 0.5 * (a0 + a1)
+        for half_id, (aa, ab, tilt_sgn) in enumerate(((a0 + 0.035, amid - 0.004, 1.0), (amid + 0.004, a1 - 0.035, -1.0))):
+            angs = np.linspace(aa, ab, 20)
+            r_lo = r_oc / r_max + 0.01
+            gore_uv = np.vstack([
+                np.column_stack([np.cos(angs), np.sin(angs)]),
+                np.column_stack([r_lo * np.cos(angs[::-1]), r_lo * np.sin(angs[::-1])]),
+            ])
+            md_g = _mada_cpp.mesh_nurbs_uv_cgal(surf, gore_uv, [], 0.008, 0.035, 0.024)
+            Vg, UVg, Fg = np.asarray(md_g.V), np.asarray(md_g.UV), np.asarray(md_g.F, dtype=np.int32)
+            # Intrinsic chevron scalar field: radial climb + signed azimuthal twist -> +-36 deg herringbone!
+            rad_g = np.linalg.norm(Vg[:, :2], axis=1)
+            d_az = np.angle(np.exp(1j * (np.arctan2(Vg[:, 1], Vg[:, 0]) - amid)))
+            phi_chev = (r_max - rad_g) * 0.82 + tilt_sgn * 0.58 * (rad_g * d_az)
+            phi_chev -= phi_chev.min()
+            fld_g = _mada_cpp.evaluate_scalar_field_gradients(
+                np.ascontiguousarray(Vg, dtype=np.float64),
+                np.ascontiguousarray(Fg, dtype=np.int32),
+                np.ascontiguousarray(phi_chev, dtype=np.float64),
+            )
+            # Clean 3D radial mitre planes at sector edges & chevron spine
+            n_lo = np.array([-np.sin(aa), np.cos(aa), 0.0])
+            n_hi = np.array([np.sin(ab), -np.cos(ab), 0.0])
+            g_planes = np.array([
+                [0.0, 0.0, 1.0, 0.0],
+                [n_lo[0], n_lo[1], 0.0, 0.003],
+                [n_hi[0], n_hi[1], 0.0, 0.003],
+            ])
+            cts_g = _mada_cpp.tile_nurbs_courses_cpp(
+                surf, 0.008, Vg, UVg, Fg, fld_g, [(gore_uv, [])], g_planes,
+                0.260, 0.130, 0.016, 0.007, 0.005, 0.25 * half_id, False,
+                l1_tiles, [], 0.005, 1, f"chevron_gore_{m}_{half_id}",
+            )
+            l1_tiles.extend(cts_g)
+
+    # Layer 2: Continuous concentric compression rings locking the dome structurally from springing to oculus!
+    Vf, UVf, Ff = np.asarray(md_full.V), np.asarray(md_full.UV), np.asarray(md_full.F, dtype=np.int32)
+    rim_vs = [int(i) for i in np.where(np.linalg.norm(UVf, axis=1) > 0.985)[0]]
+    phi_f = np.asarray(_mada_cpp.exact_geodesic_distance_gc(
+        np.ascontiguousarray(Vf, dtype=np.float64), np.ascontiguousarray(Ff, dtype=np.int32), rim_vs,
+    ))
+    fld_f = _mada_cpp.evaluate_scalar_field_gradients(
+        np.ascontiguousarray(Vf, dtype=np.float64), np.ascontiguousarray(Ff, dtype=np.int32),
+        np.ascontiguousarray(phi_f, dtype=np.float64),
+    )
+    l2_tiles = _mada_cpp.tile_nurbs_courses_cpp(
+        surf, 0.036, surf.eval_offset_points(UVf, 0.036), UVf, Ff, fld_f, full_dom, base_planes,
+        0.260, 0.130, 0.016, 0.007, 0.005, 0.5, False,
+        [], l1_tiles, 0.0055, 2, "herringbone_dome_hoops_L2",
+    )
+
+    return _pack_vault_result(
+        "11_herringbone_dome",
+        "Guastavino Banded Herringbone Dome (Bronx Zoo / Chapel of Our Lady)",
+        "Span 4.80 m, oculus 1.00 m | 8 meridional bands + chevron gores (L1) + compression hoops (L2)",
+        [surf], [md_full], [fld_f], [l1_tiles, l2_tiles],
+    )
+
+
+def build_eth_2011_prototype():
+    """12. ETH Zurich 2011 Free-Form Funicular Tile Vault Prototype (vimeo.com/60064510; Davis, Rippmann & Block 2012):
+    Asymmetric 5.60 x 4.20 x 1.75 m shell with structural fold, narrow point support, and 3 open-edge arches."""
+    Lx, Ly = 5.60, 4.20
+    ug = np.linspace(-1.05, 1.05, 49)
+    vg = np.linspace(-1.05, 1.05, 45)
+    U, Vg = np.meshgrid(ug, vg, indexing="ij")
+    X = 0.5 * Lx * U
+    Y = 0.5 * Ly * Vg
+
+    # Asymmetric 3-support funicular height field + diagonal structural thrust fold (Davis et al. 2012 Fig. 3)
+    sup_pts = np.array([[-2.45, -1.70], [-2.20, 1.65], [2.55, -0.15]])
+    d_min2 = np.minimum.reduce([(X - sx) ** 2 + (Y - sy) ** 2 for sx, sy in sup_pts])
+    fold = 0.22 * np.exp(-((0.55 * X - 0.83 * Y - 0.15) / 0.65) ** 2) * (1.0 - 0.12 * (U ** 2 + Vg ** 2))
+    Z = 1.75 * (1.0 - np.exp(-d_min2 / 3.2)) - 0.16 * (U ** 2 + Vg ** 2) + fold
+    # Pull the 3 support zones smoothly through z = 0 for crisp floor cuts
+    for sx, sy, w_r in [(-2.45, -1.70, 0.85), (-2.20, 1.65, 0.70), (2.55, -0.15, 0.48)]:
+        Z -= 0.28 * np.exp(-((X - sx) ** 2 + (Y - sy) ** 2) / (w_r ** 2))
+    surf = fit_bicubic_nurbs_3d(ug, vg, X, Y, Z, nu=22, nv=20)
+
+    # Concave 3-arch scalloped plan outline with wide west footing, NW footing, and slender East point support!
+    th = np.linspace(0.0, 2.0 * np.pi, 180, endpoint=False)
+    ang_sups = [np.arctan2(-1.70, -2.45), np.arctan2(1.65, -2.20), np.arctan2(-0.15, 2.55)]
+    lobe = np.zeros_like(th)
+    for a_s, wid in zip(ang_sups, (0.65, 0.55, 0.36)):
+        da = np.angle(np.exp(1j * (th - a_s)))
+        lobe += np.exp(-0.5 * (da / wid) ** 2)
+    r_sc = 0.60 + 0.38 * (lobe / lobe.max())
+    outer_uv = np.column_stack([r_sc * np.cos(th), r_sc * np.sin(th)])
+
+    def src_fn(s, V, UV, F):
+        # Smooth Signed Heat course field sweeping from the main West/NW abutments across the diagonal thrust fold
+        # toward the slender East point support (avoiding C0 Voronoi shocks of exact multi-source MMP geodesics!)
+        a_sw = np.linspace(ang_sups[0] - 0.30, ang_sups[0] + 0.30, 32)
+        uv_sw = np.column_stack([0.96 * np.interp(a_sw % (2 * np.pi), th, r_sc) * np.cos(a_sw),
+                                 0.96 * np.interp(a_sw % (2 * np.pi), th, r_sc) * np.sin(a_sw)])
+        return solve_boundary_chain_field(V, F, [(s.eval_points(uv_sw), 1.0)], t_coef=6.0, eikonal_iters=2)
+
+    planes = np.array([[0.0, 0.0, 1.0, 0.0]])
+    out = _tile_patch_layers(
+        surf, outer_uv, [], src_fn,
+        tile_L=0.280, tile_W=0.140, tile_T=0.016, joint_nom=0.007, bed=0.012,
+        n_layers=2, l2_cross=False, clip_planes=planes, h_uv=0.042, h_edge_uv=0.026, name="eth_2011",
+    )
+    return _pack_vault_result(
+        "12_eth_2011_prototype",
+        "ETH 2011 Free-Form Funicular Prototype (Davis, Rippmann & Block 2012)",
+        "5.60 x 4.20 x 1.75 m | Structural thrust fold + East point support + 3 open arches (vimeo/60064510)",
+        [surf], [out["mesh"]], [out["field"]], out["layers_cpp"],
+    )
+
+
+def build_medellin_wuf7_funnel():
+    """13. Medellin WUF7 Thin-Tile Vault with Central Funnel Column (vimeo.com/111505778; Lopez Lopez et al. 2014):
+    5.60 x 4.60 m semi-buried green-roof shell | Wide open front arch + smooth central funnel column touching z = 0."""
+    Rx, Ry = 2.80, 2.30
+    ug = np.linspace(-1.05, 1.05, 51)
+    U, Vg = np.meshgrid(ug, ug, indexing="ij")
+    X, Y = Rx * U, Ry * Vg
+    r_c = np.sqrt((X - 0.15) ** 2 + (Y + 0.10) ** 2)
+    # Vault rises to 1.85 m arch ring around a smooth funnel support dipping to z = 0 at (0.15, -0.10),
+    # and drops to z = 0 at North/West earth-berm abutments while opening into wide South/East arches!
+    funnel = 1.95 * (1.0 - np.exp(-((r_c - 0.26) / 0.85) ** 2))
+    berm_drop = 1.55 * np.maximum(0.0, 0.55 * (-U + 0.35 * Vg) - 0.10) ** 2
+    rim_drop = 0.55 * (U ** 2 + Vg ** 2)
+    Z = np.where(r_c < 0.26, -0.04, funnel - rim_drop - berm_drop + 0.12)
+    surf = fit_bicubic_nurbs_3d(ug, ug, X, Y, Z, nu=24, nv=24)
+
+    th = np.linspace(0.0, 2.0 * np.pi, 160, endpoint=False)
+    r_p = 0.92 + 0.06 * np.cos(2.0 * th)
+    outer_uv = np.column_stack([r_p * np.cos(th), r_p * np.sin(th)])
+    th_h = np.linspace(0.0, 2.0 * np.pi, 64, endpoint=False)[::-1]
+    hole_uv = np.column_stack([(0.15 + 0.28 * np.cos(th_h)) / Rx, (-0.10 + 0.28 * np.sin(th_h)) / Ry])
+
+    def src_fn(s, V, UV, F):
+        sup_vs = [int(i) for i in np.where(V[:, 2] < 0.08)[0]]
+        phi = np.asarray(_mada_cpp.exact_geodesic_distance_gc(
+            np.ascontiguousarray(V, dtype=np.float64), np.ascontiguousarray(F, dtype=np.int32), sup_vs,
+        ))
+        return _mada_cpp.evaluate_scalar_field_gradients(
+            np.ascontiguousarray(V, dtype=np.float64), np.ascontiguousarray(F, dtype=np.int32),
+            np.ascontiguousarray(phi, dtype=np.float64),
+        )
+
+    planes = np.array([[0.0, 0.0, 1.0, 0.0]])
+    out = _tile_patch_layers(
+        surf, outer_uv, [hole_uv], src_fn,
+        tile_L=0.280, tile_W=0.140, tile_T=0.018, joint_nom=0.007, bed=0.012,
+        n_layers=2, l2_cross=False, clip_planes=planes, h_uv=0.042, h_edge_uv=0.026, name="medellin_wuf7",
+    )
+    return _pack_vault_result(
+        "13_medellin_wuf7_funnel",
+        "Medellin WUF7 Funnel-Column Catalan Shell (Lopez Lopez et al. 2014)",
+        "5.60 x 4.60 m | Open park arches + central compression funnel column at z=0 (vimeo/111505778)",
+        [surf], [out["mesh"]], [out["field"]], out["layers_cpp"],
+    )
+
+
+def build_dieste_muncunill_shed():
+    """14. Muncunill / Dieste Doubly-Curved Catenary-Gaussian Shed Vault (Terrassa 1907 & Lopez Lopez SAHC 2016):
+    5.20 x 3.20 m | Catenary arch rising asymmetrically from 0.48 m low springing to 1.48 m clerestory arch."""
+    Lx, Ly, a_c = 5.20, 3.20, 1.75
+    ug = np.linspace(-1.04, 1.04, 49)
+    vg = np.linspace(-0.04, 1.04, 37)
+    U, Vg = np.meshgrid(ug, vg, indexing="ij")
+    X = 0.5 * Lx * U
+    Y = Ly * (Vg - 0.5)
+    cat_u = (np.cosh(a_c) - np.cosh(a_c * np.clip(U, -1.06, 1.06))) / (np.cosh(a_c) - 1.0)
+    # S-curve Gaussian rise modulation from low south arch (0.48 m) to high north clerestory arch (1.48 m)
+    s_v = 3.0 * np.clip(Vg, 0.0, 1.0) ** 2 - 2.0 * np.clip(Vg, 0.0, 1.0) ** 3
+    Z = (0.48 + 1.00 * s_v) * cat_u
+    surf = fit_bicubic_nurbs_3d(ug, vg, X, Y, Z, nu=22, nv=16)
+
+    outer_uv = np.array([[-1.0, 0.0], [1.0, 0.0], [1.0, 1.0], [-1.0, 1.0]])
+
+    def src_fn(s, V, UV, F):
+        vs = np.linspace(0.0, 1.0, 50)
+        p_w = s.eval_points(np.column_stack([-np.ones_like(vs), vs]))
+        return solve_boundary_chain_field(V, F, [(p_w, 1.0)], t_coef=3.0)
+
+    planes = np.array([
+        [0.0, 0.0, 1.0, 0.0],
+        [0.0, 1.0, 0.0, -0.5 * Ly],
+        [0.0, -1.0, 0.0, -0.5 * Ly],
+    ])
+    out = _tile_patch_layers(
+        surf, outer_uv, [], src_fn,
+        tile_L=0.280, tile_W=0.140, tile_T=0.015, joint_nom=0.007, bed=0.011,
+        n_layers=2, l2_cross=False, clip_planes=planes, h_uv=0.042, h_edge_uv=0.026, name="dieste_gaussian",
+    )
+    return _pack_vault_result(
+        "14_dieste_muncunill_shed",
+        "Muncunill / Dieste Gaussian Catenary Vault (Lopez Lopez SAHC 2016)",
+        "Span 5.20 m, depth 3.20 m, rise 0.48->1.48 m clerestory | Rasilla 280x140x15 mm (2 layers)",
+        [surf], [out["mesh"]], [out["field"]], out["layers_cpp"],
+    )
+
+
+def build_vaulted_floor_lunettes():
+    """15. Ultra-Thin Corner-Supported Vaulted Floor with Edge Lunettes (Lopez Lopez, Veenendaal, Akbarzadeh & Block 2014;
+    SUDU 2010 & vimeo.com/193874177): 3.80 x 3.80 m square bay, 0.52 m crown rise, 4 stiffening edge lunettes."""
+    bay = 3.80
+    half = 0.5 * bay
+    ug = np.linspace(-1.05, 1.05, 45)
+    U, Vg = np.meshgrid(ug, ug, indexing="ij")
+    X, Y = half * U, half * Vg
+    # Funicular dome on 4 corners (z=0 at (+-1, +-1)) + 4 upward stiffening lunette arches at edge midpoints!
+    dome_z = 0.52 * (1.0 - 0.5 * (U ** 2 + Vg ** 2))
+    lunette = 0.14 * (
+        np.exp(-((U - 1.0) / 0.35) ** 2) * np.maximum(0.0, 1.0 - Vg ** 2) ** 2
+        + np.exp(-((U + 1.0) / 0.35) ** 2) * np.maximum(0.0, 1.0 - Vg ** 2) ** 2
+        + np.exp(-((Vg - 1.0) / 0.35) ** 2) * np.maximum(0.0, 1.0 - U ** 2) ** 2
+        + np.exp(-((Vg + 1.0) / 0.35) ** 2) * np.maximum(0.0, 1.0 - U ** 2) ** 2
+    )
+    Z = dome_z + lunette
+    surf = fit_bicubic_nurbs_3d(ug, ug, X, Y, Z, nu=20, nv=20)
+
+    outer_uv = np.array([[-1.0, -1.0], [1.0, -1.0], [1.0, 1.0], [-1.0, 1.0]])
+
+    def src_fn(s, V, UV, F):
+        corners = [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)]
+        chains = []
+        for cu, cv in corners:
+            ang = np.linspace(0.0, 2.0 * np.pi, 28)
+            uv_c = np.column_stack([np.clip(cu + 0.10 * np.cos(ang), -1.0, 1.0),
+                                    np.clip(cv + 0.10 * np.sin(ang), -1.0, 1.0)])
+            chains.append((s.eval_points(uv_c), 1.0))
+        return solve_boundary_chain_field(V, F, chains, t_coef=10.0, eikonal_iters=2)
+
+    planes = np.array([
+        [0.0, 0.0, 1.0, 0.0],
+        [1.0, 0.0, 0.0, -half], [-1.0, 0.0, 0.0, -half],
+        [0.0, 1.0, 0.0, -half], [0.0, -1.0, 0.0, -half],
+    ])
+    out = _tile_patch_layers(
+        surf, outer_uv, [], src_fn,
+        tile_L=0.260, tile_W=0.130, tile_T=0.014, joint_nom=0.007, bed=0.010,
+        n_layers=2, l2_cross=False, clip_planes=planes, h_uv=0.045, h_edge_uv=0.028, name="floor_lunettes",
+    )
+    return _pack_vault_result(
+        "15_vaulted_floor_lunettes",
+        "Funicular Vaulted Floor with Edge Lunettes (Lopez Lopez et al. 2014)",
+        "Bay 3.80 x 3.80 m, crown 0.52 m + 4 stiffening lunettes | 260x130x14 mm (vimeo/193874177)",
         [surf], [out["mesh"]], [out["field"]], out["layers_cpp"],
     )
 
@@ -649,7 +1089,7 @@ def _pack_vault_result(key, title, subtitle, surfs, meshes, fields, layers_cpp):
 
 
 def build_all_catalan_vaults(log=print):
-    """Build and 3D-GJK audit all 9 historical and contemporary Catalan/Guastavino NURBS vaults."""
+    """Build and 3D-GJK audit all 15 historical and contemporary Catalan/Guastavino NURBS vaults."""
     builders = [
         build_barrel_lopez,
         build_dome_ochsendorf,
@@ -660,6 +1100,12 @@ def build_all_catalan_vaults(log=print):
         build_gaudi_conoid,
         build_helicoidal_stair,
         build_funicular_pavilion,
+        build_gothic_ribbed_catalan,
+        build_herringbone_dome,
+        build_eth_2011_prototype,
+        build_medellin_wuf7_funnel,
+        build_dieste_muncunill_shed,
+        build_vaulted_floor_lunettes,
     ]
     vaults = []
     for fn in builders:

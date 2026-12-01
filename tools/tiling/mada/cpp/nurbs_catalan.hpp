@@ -85,6 +85,27 @@ std::vector<TileCpp> tile_nurbs_courses_cpp(
     const std::string& group_name = "catalan_nurbs"
 );
 
+// Lay crosswise or lengthwise tiles along a 2D UV spine curve on a 3D NURBS surface (ribs, arch lips, collars)
+std::vector<TileCpp> tile_nurbs_spine_rib_cpp(
+    const NurbsSurface3DCpp& surf,
+    double h_off,
+    const Eigen::MatrixXd& uv_spine,
+    const std::vector<PolyWithHoles2D>& uv_domain_polys,
+    const Eigen::MatrixXd& clip_planes_3d,
+    double tile_along,
+    double tile_across,
+    double tile_T,
+    double joint_nom = 0.007,
+    double joint_min = 0.005,
+    double phase_shift = 0.0,
+    double lateral_offset = 0.0,
+    const std::vector<TileCpp>& prior_tiles = {},
+    const std::vector<TileCpp>& lower_tiles = {},
+    double min_bed = 0.005,
+    int layer_id = 1,
+    const std::string& group_name = "nurbs_rib"
+);
+
 // Audit arbitrary multi-layer tile lists via exact 3D GJK
 std::vector<std::pair<double, int>> audit_multi_layers_cpp(
     const std::vector<std::vector<TileCpp>>& layers

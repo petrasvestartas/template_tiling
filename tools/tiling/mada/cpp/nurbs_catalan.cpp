@@ -1719,6 +1719,232 @@ std::vector<TileCpp> tile_nurbs_courses_cpp(
     return all_tiles;
 }
 
+std::vector<TileCpp> tile_nurbs_spine_rib_cpp(
+    const NurbsSurface3DCpp& surf,
+    double h_off,
+    const Eigen::MatrixXd& uv_spine,
+    const std::vector<PolyWithHoles2D>& uv_domain_polys,
+    const Eigen::MatrixXd& clip_planes_3d,
+    double tile_along,
+    double tile_across,
+    double tile_T,
+    double joint_nom,
+    double joint_min,
+    double phase_shift,
+    double lateral_offset,
+    const std::vector<TileCpp>& prior_tiles,
+    const std::vector<TileCpp>& lower_tiles,
+    double min_bed,
+    int layer_id,
+    const std::string& group_name
+) {
+    if (uv_spine.rows() < 2) return {};
+    DomainUV2D dom_uv(uv_domain_polys);
+    const double full_vol = tile_along * tile_across * tile_T;
+
+    Eigen::MatrixXd p3_raw = surf.eval_offset_points(uv_spine, h_off);
+    const int m0 = p3_raw.rows();
+    Eigen::VectorXd s_cum(m0);
+    s_cum[0] = 0.0;
+    for (int i = 1; i < m0; ++i) s_cum[i] = s_cum[i - 1] + (p3_raw.row(i) - p3_raw.row(i - 1)).norm();
+    const double S_tot = s_cum[m0 - 1];
+    if (S_tot < 0.35 * tile_along) return {};
+
+    const int nS = std::max(8, static_cast<int>(std::ceil(S_tot / 0.005)));
+    Eigen::MatrixXd uv_s(nS, 2);
+    for (int i = 0; i < nS; ++i) {
+        double target = S_tot * i / (nS - 1);
+        int k = 0;
+        while (k + 1 < m0 - 1 && s_cum[k + 1] < target) ++k;
+        double sp = std::max(s_cum[k + 1] - s_cum[k], 1e-12);
+        double w = std::clamp((target - s_cum[k]) / sp, 0.0, 1.0);
+        uv_s.row(i) = (1.0 - w) * uv_spine.row(k) + w * uv_spine.row(k + 1);
+    }
+
+    Eigen::MatrixXd p3_s = surf.eval_offset_points(uv_s, h_off);
+    Eigen::MatrixXd tg_s(nS, 3);
+    Eigen::VectorXd s_arc(nS);
+    s_arc[0] = 0.0;
+    for (int i = 1; i < nS; ++i) s_arc[i] = s_arc[i - 1] + (p3_s.row(i) - p3_s.row(i - 1)).norm();
+    for (int i = 0; i < nS; ++i) {
+        int ia = std::max(0, i - 1), ib = std::min(nS - 1, i + 1);
+        Eigen::Vector3d d = (p3_s.row(ib) - p3_s.row(ia)).transpose();
+        tg_s.row(i) = (d / std::max(d.norm(), 1e-12)).transpose();
+    }
+    const double S_end = s_arc[nS - 1];
+
+    auto eval_s = [&](double sv, Eigen::Vector2d& uvo, Eigen::Vector3d& tgo) {
+        double sc = std::clamp(sv, 0.0, S_end);
+        int k = 0;
+        while (k + 1 < nS - 1 && s_arc[k + 1] < sc) ++k;
+        double sp = std::max(s_arc[k + 1] - s_arc[k], 1e-12);
+        double w = std::clamp((sc - s_arc[k]) / sp, 0.0, 1.0);
+        Eigen::Vector2d uv_base = ((1.0 - w) * uv_s.row(k) + w * uv_s.row(k + 1)).transpose();
+        tgo = ((1.0 - w) * tg_s.row(k) + w * tg_s.row(k + 1)).transpose().normalized();
+        if (std::abs(lateral_offset) > 1e-7) {
+            Eigen::Vector3d S0, Su, Sv, ez;
+            surf.eval_jet_single(uv_base.x(), uv_base.y(), S0, Su, Sv, ez);
+            Eigen::Vector3d tal = (tgo - tgo.dot(ez) * ez).normalized();
+            Eigen::Vector3d tup = ez.cross(tal).normalized();
+            Eigen::Matrix<double, 3, 2> J; J.col(0) = Su; J.col(1) = Sv;
+            Eigen::Matrix2d G2 = J.transpose() * J; G2(0, 0) += 1e-10; G2(1, 1) += 1e-10;
+            uv_base += G2.inverse() * (J.transpose() * (lateral_offset * tup));
+        }
+        uvo = uv_base;
+    };
+
+    auto box_at = [&](const Eigen::Vector2d& uvo, const Eigen::Vector3d& tgo, double extra_z, TileCpp& t_out) -> bool {
+        Eigen::Vector3d S0, Su, Sv, ez;
+        surf.eval_jet_single(uvo.x(), uvo.y(), S0, Su, Sv, ez);
+        Eigen::Vector3d c3 = S0 + (h_off + extra_z) * ez;
+        Eigen::Vector3d ex = (tgo - tgo.dot(ez) * ez);
+        if (ex.norm() < 1e-9) return false;
+        ex.normalize();
+        Eigen::Vector3d ey = ez.cross(ex).normalized();
+
+        const double hx = 0.5 * tile_along, hy = 0.5 * tile_across;
+        std::vector<Eigen::Vector2d> ring_loc = {{-hx, -hy}, {hx, -hy}, {hx, hy}, {-hx, hy}};
+        bool uv_cut = false;
+        if (!dom_uv.tris.empty()) {
+            Eigen::Matrix<double, 3, 2> J; J.col(0) = Su; J.col(1) = Sv;
+            Eigen::Matrix2d G2 = J.transpose() * J; G2(0, 0) += 1e-10; G2(1, 1) += 1e-10;
+            Eigen::Matrix<double, 3, 2> Exy; Exy.col(0) = ex; Exy.col(1) = ey;
+            Eigen::Matrix2d M_l2u = G2.inverse() * (J.transpose() * Exy);
+            if (std::abs(M_l2u.determinant()) < 1e-14) return false;
+            Eigen::Matrix2d M_u2l = M_l2u.inverse();
+            std::array<Eigen::Vector2d, 4> uvq;
+            for (int i = 0; i < 4; ++i) uvq[i] = uvo + M_l2u * ring_loc[i];
+            if (signed_area_ring_2d(std::vector<Eigen::Vector2d>(uvq.begin(), uvq.end())) < 0.0) std::swap(uvq[1], uvq[3]);
+            if (!dom_uv.quad_strictly_inside(uvq)) {
+                auto cl = dom_uv.clip_quad(uvq);
+                if (cl.empty()) return false;
+                ring_loc.clear();
+                for (const auto& puv : cl[0].outer_uv) ring_loc.push_back(M_u2l * (puv - uvo));
+                if (signed_area_ring_2d(ring_loc) < 0.0) std::reverse(ring_loc.begin(), ring_loc.end());
+                if (signed_area_ring_2d(ring_loc) < 0.08 * tile_along * tile_across) return false;
+                uv_cut = true;
+            }
+        }
+
+        int m = static_cast<int>(ring_loc.size());
+        Eigen::MatrixXd verts(2 * m, 3);
+        for (int i = 0; i < m; ++i) {
+            Eigen::Vector3d mid = c3 + ring_loc[i].x() * ex + ring_loc[i].y() * ey;
+            verts.row(i) = (mid - 0.5 * tile_T * ez).transpose();
+            verts.row(m + i) = (mid + 0.5 * tile_T * ez).transpose();
+        }
+        std::vector<std::vector<int>> faces;
+        std::vector<int> bot(m), top(m);
+        for (int i = 0; i < m; ++i) { bot[i] = m - 1 - i; top[i] = m + i; }
+        faces.push_back(std::move(bot)); faces.push_back(std::move(top));
+        for (int i = 0; i < m; ++i) faces.push_back({i, (i + 1) % m, m + (i + 1) % m, m + i});
+
+        bool outline_cut = uv_cut, floor_cut = false;
+        for (int pi = 0; pi < clip_planes_3d.rows(); ++pi) {
+            Eigen::Vector3d pn = clip_planes_3d.row(pi).head<3>().transpose();
+            double pd = clip_planes_3d(pi, 3);
+            double nrm = pn.norm();
+            if (nrm < 1e-12) continue;
+            pn /= nrm; pd /= nrm;
+            bool did = false;
+            if (!clip_poly3d_halfspace(verts, faces, pn, pd, did)) return false;
+            if (did) {
+                if (pn.z() > 0.94 && std::abs(pd) < 0.02) floor_cut = true;
+                else outline_cut = true;
+            }
+        }
+        if (polyhedron_volume(verts, faces) < 0.08 * full_vol) return false;
+
+        t_out.c = c3; t_out.ex = ex; t_out.ey = ey; t_out.ez = ez;
+        t_out.verts = verts;
+        t_out.faces = std::move(faces);
+        t_out.parts = {verts};
+        t_out.outline_cut = outline_cut;
+        t_out.floor_cut = floor_cut;
+        t_out.is_cut = outline_cut || floor_cut;
+        t_out.layer = layer_id;
+        t_out.group = group_name;
+        update_tile_bounds(t_out);
+        return true;
+    };
+
+    std::vector<TileCpp> out;
+    double sc = 0.5 * tile_along + phase_shift;
+    bool has_prev = false;
+    Eigen::MatrixXd prev_box;
+
+    while (sc <= S_end - 0.15 * tile_along) {
+        if (has_prev) {
+            double lo = sc + tile_along + joint_min;
+            double hi = std::min(sc + tile_along + 0.065, S_end);
+            if (lo > S_end - 0.10 * tile_along) break;
+            for (int it = 0; it < 10; ++it) {
+                double mid = 0.5 * (lo + hi);
+                Eigen::Vector2d uvm; Eigen::Vector3d tgm;
+                eval_s(mid, uvm, tgm);
+                TileCpp tm;
+                if (box_at(uvm, tgm, 0.0, tm) && gjk_distance_3d(prev_box, tm.verts) < joint_nom) lo = mid;
+                else hi = mid;
+            }
+            sc = hi;
+        }
+
+        Eigen::Vector2d uvo; Eigen::Vector3d tgo;
+        eval_s(sc, uvo, tgo);
+        TileCpp t;
+        if (!box_at(uvo, tgo, 0.0, t)) { sc += tile_along + joint_nom; continue; }
+        prev_box = t.verts;
+        has_prev = true;
+
+        // Seat above lower_tiles if needed
+        if (!lower_tiles.empty()) {
+            double dl = 1e30;
+            for (const auto& lt : lower_tiles) {
+                if ((lt.center - t.center).squaredNorm() <= std::pow(lt.radius + t.radius + 0.05, 2))
+                    dl = std::min(dl, tile_distance_3d(t, lt));
+            }
+            if (dl < min_bed) {
+                double lo = 0.0, hi = 0.025;
+                bool ok_s = false;
+                TileCpp best_s;
+                for (int it = 0; it < 8; ++it) {
+                    double mid = 0.5 * (lo + hi);
+                    TileCpp ts;
+                    if (box_at(uvo, tgo, mid, ts)) {
+                        double dm = 1e30;
+                        for (const auto& lt : lower_tiles) {
+                            if ((lt.center - ts.center).squaredNorm() <= std::pow(lt.radius + ts.radius + 0.05, 2))
+                                dm = std::min(dm, tile_distance_3d(ts, lt));
+                        }
+                        if (dm >= min_bed + 0.0002) { best_s = std::move(ts); ok_s = true; hi = mid; }
+                        else lo = mid;
+                    } else lo = mid;
+                }
+                if (!ok_s) continue;
+                t = std::move(best_s);
+            }
+        }
+
+        // Check / bevel-trim against prior_tiles (boss intersections, crossing ribs, arch ends)
+        bool ok_p = true;
+        for (const auto& pt : prior_tiles) {
+            if ((pt.center - t.center).squaredNorm() <= std::pow(pt.radius + t.radius + 0.03, 2)) {
+                if (tile_distance_3d(t, pt) < joint_min) {
+                    if (!bevel_trim_against_tile(t, pt, joint_min + 0.0005, full_vol)) { ok_p = false; break; }
+                }
+            }
+        }
+        if (!ok_p) continue;
+        for (int k = std::max(0, static_cast<int>(out.size()) - 2); k < static_cast<int>(out.size()); ++k) {
+            if (tile_distance_3d(t, out[k]) < joint_min) { ok_p = false; break; }
+        }
+        if (!ok_p) continue;
+
+        out.push_back(std::move(t));
+    }
+    return out;
+}
+
 std::vector<std::pair<double, int>> audit_multi_layers_cpp(
     const std::vector<std::vector<TileCpp>>& layers
 ) {

@@ -242,5 +242,14 @@ NB_MODULE(_mada_cpp, m) {
           "lower_tiles"_a = std::vector<mada::TileCpp>{},
           "min_bed"_a = 0.005, "layer_id"_a = 1, "group_name"_a = "catalan_nurbs");
 
+    m.def("tile_nurbs_spine_rib_cpp", &mada::tile_nurbs_spine_rib_cpp,
+          "surf"_a, "h_off"_a, "uv_spine"_a, "uv_domain_polys"_a, "clip_planes_3d"_a,
+          "tile_along"_a, "tile_across"_a, "tile_T"_a,
+          "joint_nom"_a = 0.007, "joint_min"_a = 0.005,
+          "phase_shift"_a = 0.0, "lateral_offset"_a = 0.0,
+          "prior_tiles"_a = std::vector<mada::TileCpp>{},
+          "lower_tiles"_a = std::vector<mada::TileCpp>{},
+          "min_bed"_a = 0.005, "layer_id"_a = 1, "group_name"_a = "nurbs_rib");
+
     m.def("audit_multi_layers_cpp", &mada::audit_multi_layers_cpp, "layers"_a);
 }
