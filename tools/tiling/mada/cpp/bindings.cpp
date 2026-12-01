@@ -7,6 +7,7 @@
 #include "shell_cgal.hpp"
 #include "shm_bff_bridge.hpp"
 #include "tiler_gjk.hpp"
+#include "nurbs_catalan.hpp"
 
 namespace nb = nanobind;
 using namespace nb::literals;
@@ -148,6 +149,7 @@ NB_MODULE(_mada_cpp, m) {
         .def_static("build_cleared", &mada::SmoothOffsetGridCpp::build_cleared,
              "shell"_a, "h_nominal"_a, "lower_tiles"_a,
              "x_min"_a, "x_max"_a, "y_min"_a, "y_max"_a, "min_bed"_a = 0.0060,
+             "domain_polys"_a = std::vector<mada::PolyWithHoles2D>{},
              nb::keep_alive<0, 1>())
         .def_ro("h_base", &mada::SmoothOffsetGridCpp::h_base)
         .def_ro("lift_grid", &mada::SmoothOffsetGridCpp::lift_grid)
@@ -168,11 +170,13 @@ NB_MODULE(_mada_cpp, m) {
 
     m.def("tile_rib_chain_layer2_cpp", &mada::tile_rib_chain_layer2_cpp,
           "surf"_a, "xy_uni"_a, "tang_uni"_a,
-          "domain_polys"_a, "prior_tiles"_a, "chain_id"_a);
+          "domain_polys"_a, "prior_tiles"_a, "chain_id"_a,
+          "lower_tiles"_a = std::vector<mada::TileCpp>{});
 
     m.def("tile_field_domain_cpp", &mada::tile_field_domain_cpp,
           "surf"_a, "V_mesh"_a, "F_mesh"_a, "field"_a,
-          "domain_polys"_a, "hard_obstacles"_a, "layer_id"_a, "group_name"_a);
+          "domain_polys"_a, "hard_obstacles"_a, "layer_id"_a, "group_name"_a,
+          "lower_tiles"_a = std::vector<mada::TileCpp>{});
 
     m.def("lay_naive_along_curves_cpp", &mada::lay_naive_along_curves_cpp,
           "shell"_a, "h_off"_a, "V_mesh"_a, "F_mesh"_a,
@@ -197,4 +201,46 @@ NB_MODULE(_mada_cpp, m) {
 
     m.def("audit_inter_layer_cpp", &mada::audit_inter_layer_cpp,
           "l1"_a, "l2"_a, "l3"_a);
+
+    // 4. General 3D Rational NURBS Catalan / Guastavino Vaulting Engine
+    nb::class_<mada::NurbsMeshData>(m, "NurbsMeshData")
+        .def_ro("V", &mada::NurbsMeshData::V)
+        .def_ro("UV", &mada::NurbsMeshData::UV)
+        .def_ro("F", &mada::NurbsMeshData::F)
+        .def_ro("outer_uv", &mada::NurbsMeshData::outer_uv)
+        .def_ro("holes_uv", &mada::NurbsMeshData::holes_uv);
+
+    nb::class_<mada::NurbsSurface3DCpp>(m, "NurbsSurface3DCpp")
+        .def(nb::init<int, int, const Eigen::VectorXd&, const Eigen::VectorXd&,
+                      const Eigen::MatrixXd&, const Eigen::MatrixXd&,
+                      const Eigen::MatrixXd&, const Eigen::MatrixXd&>(),
+             "p"_a, "q"_a, "ku"_a, "kv"_a, "Px"_a, "Py"_a, "Pz"_a, "W"_a)
+        .def_ro("p", &mada::NurbsSurface3DCpp::p)
+        .def_ro("q", &mada::NurbsSurface3DCpp::q)
+        .def_ro("ku", &mada::NurbsSurface3DCpp::ku)
+        .def_ro("kv", &mada::NurbsSurface3DCpp::kv)
+        .def_ro("Px", &mada::NurbsSurface3DCpp::Px)
+        .def_ro("Py", &mada::NurbsSurface3DCpp::Py)
+        .def_ro("Pz", &mada::NurbsSurface3DCpp::Pz)
+        .def_ro("W", &mada::NurbsSurface3DCpp::W)
+        .def("eval_points", &mada::NurbsSurface3DCpp::eval_points, "uv"_a)
+        .def("eval_normals", &mada::NurbsSurface3DCpp::eval_normals, "uv"_a)
+        .def("eval_offset_points", &mada::NurbsSurface3DCpp::eval_offset_points, "uv"_a, "h"_a)
+        .def("eval_offset_normals", &mada::NurbsSurface3DCpp::eval_offset_normals, "uv"_a, "h"_a);
+
+    m.def("mesh_nurbs_uv_cgal", &mada::mesh_nurbs_uv_cgal,
+          "surf"_a, "outer_uv"_a, "holes_uv"_a,
+          "offset"_a = 0.0, "h_uv"_a = 0.03, "h_edge_uv"_a = 0.02);
+
+    m.def("tile_nurbs_courses_cpp", &mada::tile_nurbs_courses_cpp,
+          "surf"_a, "h_off"_a, "V_mesh"_a, "UV_mesh"_a, "F_mesh"_a, "field"_a,
+          "uv_domain_polys"_a, "clip_planes_3d"_a,
+          "tile_L"_a, "tile_W"_a, "tile_T"_a,
+          "joint_nom"_a = 0.007, "joint_min"_a = 0.005,
+          "course_phase"_a = 0.0, "cross_oriented"_a = false,
+          "hard_obstacles"_a = std::vector<mada::TileCpp>{},
+          "lower_tiles"_a = std::vector<mada::TileCpp>{},
+          "min_bed"_a = 0.005, "layer_id"_a = 1, "group_name"_a = "catalan_nurbs");
+
+    m.def("audit_multi_layers_cpp", &mada::audit_multi_layers_cpp, "layers"_a);
 }

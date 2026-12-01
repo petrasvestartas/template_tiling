@@ -1498,25 +1498,29 @@ SmoothOffsetGridCpp SmoothOffsetGridCpp::build_cleared(
     double h_nominal,
     const std::vector<TileCpp>& lower_tiles,
     double x_min, double x_max, double y_min, double y_max,
-    double min_bed
+    double min_bed,
+    const std::vector<PolyWithHoles2D>& domain_polys
 ) {
     SmoothOffsetGridCpp g(&shell, h_nominal);
     if (lower_tiles.empty()) return g;
 
-    g.dx = 0.035;
-    g.dy = 0.035;
-    g.x0 = x_min - 0.38;
-    g.y0 = y_min - 0.38;
-    g.nx = static_cast<int>(std::ceil((x_max + 0.38 - g.x0) / g.dx)) + 1;
-    g.ny = static_cast<int>(std::ceil((y_max + 0.38 - g.y0) / g.dy)) + 1;
+    const bool has_dom = !domain_polys.empty();
+    TriangulatedDomain2D dom(domain_polys);
+
+    g.dx = 0.040;
+    g.dy = 0.040;
+    g.x0 = x_min - 0.30;
+    g.y0 = y_min - 0.30;
+    g.nx = static_cast<int>(std::ceil((x_max + 0.30 - g.x0) / g.dx)) + 1;
+    g.ny = static_cast<int>(std::ceil((y_max + 0.30 - g.y0) / g.dy)) + 1;
     Eigen::MatrixXd raw_lift = Eigen::MatrixXd::Zero(g.nx, g.ny);
 
     SpatialGrid3D sgrid(&lower_tiles, 0.16);
     std::vector<int> near_idxs;
 
-    // 8-gon disk of radius 0.084 m strictly bounds any 140x65x20 mm tile in any tangent orientation
+    // Gentle local mortar-bed probe strictly inside domain_polys (capped at 14 mm so shell geometry never bulges!)
     std::vector<Eigen::Vector2d> oct_uv(8);
-    const double r_disk = 0.084;
+    const double r_disk = 0.050;
     for (int k = 0; k < 8; ++k) {
         double ang = k * (M_PI / 4.0);
         oct_uv[k] = Eigen::Vector2d(r_disk * std::cos(ang), r_disk * std::sin(ang));
@@ -1533,13 +1537,16 @@ SmoothOffsetGridCpp SmoothOffsetGridCpp::build_cleared(
         return P;
     };
 
+    const double max_grid_lift = 0.014;
     for (int ix = 0; ix < g.nx; ++ix) {
         double x = g.x0 + ix * g.dx;
         for (int iy = 0; iy < g.ny; ++iy) {
             double y = g.y0 + iy * g.dy;
+            if (has_dom && !dom.contains_point(Eigen::Vector2d(x, y))) continue;
             Eigen::Vector3d pt0, ez0;
             shell.offset_single(x, y, h_nominal, pt0, ez0);
-            sgrid.query_ball(pt0, 0.25, near_idxs);
+            if (pt0.z() < -0.05) continue;
+            sgrid.query_ball(pt0, 0.16, near_idxs);
             if (near_idxs.empty()) continue;
 
             Eigen::Vector3d ex0(1.0, 0.0, -ez0.x() / std::max(ez0.z(), 1e-6));
@@ -1554,12 +1561,12 @@ SmoothOffsetGridCpp SmoothOffsetGridCpp::build_cleared(
                 }
             }
             if (d0 < min_bed) {
-                double lo = 0.0, hi = 0.130;
-                for (int it = 0; it < 12; ++it) {
+                double lo = 0.0, hi = max_grid_lift;
+                for (int it = 0; it < 9; ++it) {
                     double mid = 0.5 * (lo + hi);
                     Eigen::Vector3d ptm, ezm;
                     shell.offset_single(x, y, h_nominal + mid, ptm, ezm);
-                    sgrid.query_ball(ptm, 0.25, near_idxs);
+                    sgrid.query_ball(ptm, 0.16, near_idxs);
                     Eigen::Vector3d exm(1.0, 0.0, -ezm.x() / std::max(ezm.z(), 1e-6));
                     exm.normalize();
                     Eigen::Vector3d eym = ezm.cross(exm).normalized();
@@ -1578,33 +1585,29 @@ SmoothOffsetGridCpp SmoothOffsetGridCpp::build_cleared(
         }
     }
 
-    // Max-dilate by 3 cells (10.5 cm > tile half-diagonal!) then smooth with separable Gaussian,
-    // taking elementwise max with dilated lift so bilinear interpolation NEVER dips below required lift!
-    Eigen::MatrixXd dil = raw_lift;
+    // 1-cell gentle dilation + pure Gaussian smoothing (no plateau clamping -> ultra-smooth shell!)
+    Eigen::MatrixXd sm = raw_lift;
     for (int ix = 0; ix < g.nx; ++ix) {
         for (int iy = 0; iy < g.ny; ++iy) {
             double mx = raw_lift(ix, iy);
-            for (int dx_i = -3; dx_i <= 3; ++dx_i) {
-                for (int dy_i = -3; dy_i <= 3; ++dy_i) {
+            for (int dx_i = -1; dx_i <= 1; ++dx_i) {
+                for (int dy_i = -1; dy_i <= 1; ++dy_i) {
                     int jx = std::clamp(ix + dx_i, 0, g.nx - 1);
                     int jy = std::clamp(iy + dy_i, 0, g.ny - 1);
                     mx = std::max(mx, raw_lift(jx, jy));
                 }
             }
-            dil(ix, iy) = mx;
+            sm(ix, iy) = mx;
         }
     }
-
-    Eigen::MatrixXd sm = dil;
-    for (int pass = 0; pass < 3; ++pass) {
+    for (int pass = 0; pass < 2; ++pass) {
         for (int ix = 0; ix < g.nx; ++ix) {
             Eigen::VectorXd row = sm.row(ix).transpose();
-            sm.row(ix) = gaussian_smooth_1d(row, 3.5).transpose();
+            sm.row(ix) = gaussian_smooth_1d(row, 2.8).transpose();
         }
         for (int iy = 0; iy < g.ny; ++iy) {
-            sm.col(iy) = gaussian_smooth_1d(sm.col(iy), 3.5);
+            sm.col(iy) = gaussian_smooth_1d(sm.col(iy), 2.8);
         }
-        sm = sm.cwiseMax(dil);
     }
     g.lift_grid = sm;
     return g;
@@ -1692,16 +1695,75 @@ std::vector<TileCpp> tile_rib_chain_layer1_cpp(
     return chain_tiles;
 }
 
+// Seat a single tile along +ez (local mortar bed) if any corner dips within min_bed of lower_tiles
+static bool seat_tile_above_lower_layer(
+    TileCpp& t,
+    const SpatialGrid3D& low_grid,
+    const std::vector<TileCpp>& lower_tiles,
+    const TriangulatedDomain2D* dom,
+    double L, double W, double T,
+    double min_bed = 0.0055
+) {
+    if (lower_tiles.empty()) return true;
+    std::vector<int> low_idxs;
+    low_grid.query_ball(t.center, t.radius + 0.08, low_idxs);
+    if (low_idxs.empty()) return true;
+
+    double d0 = std::numeric_limits<double>::infinity();
+    for (int li : low_idxs) d0 = std::min(d0, tile_distance_3d(t, lower_tiles[li]));
+    if (d0 >= min_bed) return true;
+
+    double lo = 0.0, hi = 0.026;
+    TileCpp best;
+    bool found = false;
+    for (int it = 0; it < 9; ++it) {
+        double mid = 0.5 * (lo + hi);
+        auto cands = make_tile_with_domain(t.c + mid * t.ez, t.ex, t.ey, t.ez, dom, L, W, T, 0.06, true);
+        if (cands.size() != 1) { lo = mid; continue; }
+        low_grid.query_ball(cands[0].center, cands[0].radius + 0.08, low_idxs);
+        double dm = std::numeric_limits<double>::infinity();
+        for (int li : low_idxs) dm = std::min(dm, tile_distance_3d(cands[0], lower_tiles[li]));
+        if (dm >= min_bed + 0.0002) {
+            best = std::move(cands[0]);
+            found = true;
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    if (!found) {
+        // Fallback: if border cut tile at a sharp concave foot corner still touches lower layer, bevel-trim its underside
+        if (t.is_cut) {
+            low_grid.query_ball(t.center, t.radius + 0.08, low_idxs);
+            for (int li : low_idxs) {
+                if (tile_distance_3d(t, lower_tiles[li]) < min_bed) {
+                    if (!bevel_trim_cut_tile_against_obstacle(t, lower_tiles[li], min_bed)) return false;
+                }
+            }
+            return true;
+        }
+        return false;
+    }
+    best.layer = t.layer;
+    best.course = t.course;
+    best.s_course = t.s_course;
+    best.group = t.group;
+    t = std::move(best);
+    return true;
+}
+
 std::vector<TileCpp> tile_rib_chain_layer2_cpp(
     const SmoothOffsetGridCpp& surf,
     const Eigen::MatrixXd& xy_uni,
     const Eigen::MatrixXd& tang_uni,
     const std::vector<PolyWithHoles2D>& domain_polys,
     const std::vector<TileCpp>& prior_tiles,
-    int chain_id
+    int chain_id,
+    const std::vector<TileCpp>& lower_tiles
 ) {
     TriangulatedDomain2D dom(domain_polys);
     SpatialGrid3D prior_grid(&prior_tiles, 0.16);
+    SpatialGrid3D low_grid(&lower_tiles, 0.16);
     std::vector<int> near_idxs;
 
     const double lat_mag = 0.5 * (kTileW + 0.0085);
@@ -1755,6 +1817,7 @@ std::vector<TileCpp> tile_rib_chain_layer2_cpp(
 
             auto made = make_tile_with_domain(c, ex, ey, ez, &dom, kTileL, kTileW, kTileT, 0.06, true);
             for (auto& t : made) {
+                if (!seat_tile_above_lower_layer(t, low_grid, lower_tiles, &dom, kTileL, kTileW, kTileT, 0.0055)) continue;
                 prior_grid.query_ball(t.center, t.radius + 0.13, near_idxs);
                 bool ok = true;
                 for (int ii : near_idxs) {
@@ -1799,12 +1862,14 @@ std::vector<TileCpp> tile_field_domain_cpp(
     const std::vector<PolyWithHoles2D>& domain_polys,
     const std::vector<TileCpp>& hard_obstacles,
     int layer_id,
-    const std::string& group_name
+    const std::string& group_name,
+    const std::vector<TileCpp>& lower_tiles
 ) {
     TriangulatedDomain2D dom(domain_polys);
     if (dom.tris.empty()) return {};
 
     SpatialGrid3D obs_grid(&hard_obstacles, 0.16);
+    SpatialGrid3D low_grid(&lower_tiles, 0.16);
     std::vector<int> near_idxs;
 
     // Use 75th percentile of |grad phi| so baseline scalar band width is >= 71.5 mm almost everywhere
@@ -1990,6 +2055,7 @@ std::vector<TileCpp> tile_field_domain_cpp(
                 bt.layer = layer_id;
                 bt.group = group_name;
                 bt.course = course_idx;
+                if (!seat_tile_above_lower_layer(bt, low_grid, lower_tiles, &dom, kTileL, kTileW, kTileT, 0.0055)) continue;
 
                 // 1. Check against previous courses in this domain; if still < 5 mm, bisect individual normal nudge!
                 domain_grid.query_ball(bt.center, bt.radius + 0.13, near_idxs);
@@ -2078,6 +2144,39 @@ std::vector<TileCpp> tile_field_domain_cpp(
                     }
                 }
                 if (!same_ok) continue;
+
+                // 4. Final inter-layer bed verification after any intra-layer nudge/trim
+                if (!lower_tiles.empty()) {
+                    std::vector<int> li_check;
+                    low_grid.query_ball(bt.center, bt.radius + 0.08, li_check);
+                    bool low_ok = true;
+                    for (int li : li_check) {
+                        if (tile_distance_3d(bt, lower_tiles[li]) < 0.0050) {
+                            if (!seat_tile_above_lower_layer(bt, low_grid, lower_tiles, &dom, kTileL, kTileW, kTileT, 0.0055)) {
+                                low_ok = false; break;
+                            }
+                            // Re-verify intra-layer after seating
+                            domain_grid.query_ball(bt.center, bt.radius + 0.13, near_idxs);
+                            for (int ii : near_idxs) {
+                                if (tile_distance_3d(bt, all_tiles[ii]) < kJointMin) { low_ok = false; break; }
+                            }
+                            if (!low_ok) break;
+                            if (!hard_obstacles.empty()) {
+                                obs_grid.query_ball(bt.center, bt.radius + 0.13, near_idxs);
+                                for (int ii : near_idxs) {
+                                    if (tile_distance_3d(bt, hard_obstacles[ii]) < kJointMin) { low_ok = false; break; }
+                                }
+                            }
+                            if (!low_ok) break;
+                            for (const auto& ct : accepted_course) {
+                                if ((bt.center - ct.center).norm() <= bt.radius + ct.radius + 0.012 &&
+                                    tile_distance_3d(bt, ct) < kJointMin) { low_ok = false; break; }
+                            }
+                            break;
+                        }
+                    }
+                    if (!low_ok) continue;
+                }
 
                 accepted_course.push_back(std::move(bt));
             }

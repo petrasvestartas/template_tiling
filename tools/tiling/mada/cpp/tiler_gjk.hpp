@@ -76,7 +76,8 @@ public:
         double h_nominal,
         const std::vector<TileCpp>& lower_tiles,
         double x_min, double x_max, double y_min, double y_max,
-        double min_bed = 0.0060
+        double min_bed = 0.0060,
+        const std::vector<PolyWithHoles2D>& domain_polys = {}
     );
 
     double h_at(double x, double y) const;
@@ -121,7 +122,8 @@ std::vector<TileCpp> tile_rib_chain_layer2_cpp(
     const Eigen::MatrixXd& tang_uni,
     const std::vector<PolyWithHoles2D>& domain_polys,
     const std::vector<TileCpp>& prior_tiles,
-    int chain_id
+    int chain_id,
+    const std::vector<TileCpp>& lower_tiles = {}
 );
 
 // Hole-free, collision-free Signed Heat course-band running-bond tiler (Layers 2 & 3)
@@ -133,7 +135,8 @@ std::vector<TileCpp> tile_field_domain_cpp(
     const std::vector<PolyWithHoles2D>& domain_polys,
     const std::vector<TileCpp>& hard_obstacles,
     int layer_id,
-    const std::string& group_name
+    const std::string& group_name,
+    const std::vector<TileCpp>& lower_tiles = {}
 );
 
 // Naive fixed-step curve tiler for Deliverable 5 controlled test ('on_curve' vs 'plain_offset_between')

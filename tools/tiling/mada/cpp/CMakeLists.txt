@@ -120,6 +120,7 @@ nanobind_add_module(
     shell_cgal.cpp
     shm_bff_bridge.cpp
     tiler_gjk.cpp
+    nurbs_catalan.cpp
     bindings.cpp
 )
 target_compile_definitions(_mada_cpp PRIVATE

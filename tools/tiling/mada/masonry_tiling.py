@@ -265,7 +265,7 @@ def tile_ribs_layer1(M, Omega_tiling):
     return [cpp_tile_to_dict(ct) for ct in cpp_tiles]
 
 
-def tile_ribs_layer2(M, Omega_tiling, surf_l2=None):
+def tile_ribs_layer2(M, Omega_tiling, surf_l2=None, lower_tiles_cpp=()):
     """Lay Layer 2 two staggered lengthwise 140x65x20 mm rows along all 18 hierarchical rib chains via C++20."""
     if surf_l2 is None:
         surf_l2 = _mada_cpp.SmoothOffsetGridCpp(M["S"]._cpp, float(OFFSET[2]))
@@ -282,7 +282,7 @@ def tile_ribs_layer2(M, Omega_tiling, surf_l2=None):
 
         chain_cts = _mada_cpp.tile_rib_chain_layer2_cpp(
             surf_l2, xy_uni, tang_uni,
-            shapely_to_cpp_polys(dom), cpp_tiles, int(chain_id),
+            shapely_to_cpp_polys(dom), cpp_tiles, int(chain_id), list(lower_tiles_cpp),
         )
         cpp_tiles.extend(chain_cts)
         if chain_cts:
@@ -295,7 +295,7 @@ def tile_ribs_layer2(M, Omega_tiling, surf_l2=None):
     return [cpp_tile_to_dict(ct) for ct in cpp_tiles], all_rib2_union
 
 
-def tile_field_domain(S, h_off_or_surf, V_mesh, F_mesh, field_res, domain_poly, layer_id, group_name, hard_obstacles_cpp=()):
+def tile_field_domain(S, h_off_or_surf, V_mesh, F_mesh, field_res, domain_poly, layer_id, group_name, hard_obstacles_cpp=(), lower_tiles_cpp=()):
     """Lay running-bond courses driven by Signed Heat field phi via C++20 `_mada_cpp.tile_field_domain_cpp`."""
     if isinstance(h_off_or_surf, _mada_cpp.SmoothOffsetGridCpp):
         surf = h_off_or_surf
@@ -317,6 +317,7 @@ def tile_field_domain(S, h_off_or_surf, V_mesh, F_mesh, field_res, domain_poly, 
         list(hard_obstacles_cpp),
         int(layer_id),
         str(group_name),
+        list(lower_tiles_cpp),
     )
     return [cpp_tile_to_dict(ct) for ct in cts]
 
@@ -391,7 +392,7 @@ def build_three_layer_tiling(M, log=print):
     X = M["X"]
     x_min, y_min = X.min(axis=0)
     x_max, y_max = X.max(axis=0)
-    Omega_tiling = build_tiling_domain(M, foot_ext=0.11)
+    Omega_tiling = build_tiling_domain(M, foot_ext=0.135)
 
     # 1. C++ geometry-central Signed Heat Method course fields
     top_field = sd.compute_top_course_field(M)
@@ -401,13 +402,15 @@ def build_three_layer_tiling(M, log=print):
     tiles_l1 = tile_ribs_layer1(M, Omega_tiling)
     cpp_l1 = [t["_cpp"] for t in tiles_l1]
 
-    # 3. Pre-clear smooth C2 offset surface for Layer 2 above Layer 1 (zero post-hoc tile lifting or holes!)
+    dom_polys_cpp = shapely_to_cpp_polys(Omega_tiling)
+
+    # 3. Pre-clear smooth C2 offset surface for Layer 2 above Layer 1 (capped gentle mortar cushion inside Omega!)
     surf_l2 = _mada_cpp.SmoothOffsetGridCpp.build_cleared(
-        S._cpp, float(OFFSET[2] + 0.0015), cpp_l1,
-        float(x_min), float(x_max), float(y_min), float(y_max), 0.0062,
+        S._cpp, float(OFFSET[2] + 0.0010), cpp_l1,
+        float(x_min), float(x_max), float(y_min), float(y_max), 0.0058, dom_polys_cpp,
     )
 
-    tiles_l2_ribs, rib2_footprint = tile_ribs_layer2(M, Omega_tiling, surf_l2=surf_l2)
+    tiles_l2_ribs, rib2_footprint = tile_ribs_layer2(M, Omega_tiling, surf_l2=surf_l2, lower_tiles_cpp=cpp_l1)
     cpp_l2_all = [t["_cpp"] for t in tiles_l2_ribs]
     rib2_excl = rib2_footprint.buffer(JOINT + 0.0030, join_style=2)
 
@@ -426,17 +429,17 @@ def build_three_layer_tiling(M, log=print):
         Vp = np.asarray(surf_l2.offset_point(np.ascontiguousarray(p["V"][:, :2], dtype=np.float64)))
         ptiles = tile_field_domain(
             S, surf_l2, Vp, p["T"], patch_fields[f], p_dom,
-            layer_id=2, group_name=f"patch_{f}", hard_obstacles_cpp=cpp_l2_all,
+            layer_id=2, group_name=f"patch_{f}", hard_obstacles_cpp=cpp_l2_all, lower_tiles_cpp=cpp_l1,
         )
         tiles_l2_patches.extend(ptiles)
         cpp_l2_all.extend(t["_cpp"] for t in ptiles)
 
     tiles_l2 = tiles_l2_ribs + tiles_l2_patches
 
-    # 4. Pre-clear smooth C2 offset surface for Layer 3 above Layer 2 (zero post-hoc tile lifting or holes!)
+    # 4. Pre-clear smooth C2 offset surface for Layer 3 above Layer 2 (capped gentle mortar cushion inside Omega!)
     surf_l3 = _mada_cpp.SmoothOffsetGridCpp.build_cleared(
-        S._cpp, float(OFFSET[3] + 0.0030), cpp_l2_all,
-        float(x_min), float(x_max), float(y_min), float(y_max), 0.0062,
+        S._cpp, float(OFFSET[3] + 0.0020), cpp_l2_all,
+        float(x_min), float(x_max), float(y_min), float(y_max), 0.0058, dom_polys_cpp,
     )
 
     Vt_xy = np.ascontiguousarray(M["top_surface"]["V"][:, :2], dtype=np.float64)
@@ -444,7 +447,7 @@ def build_three_layer_tiling(M, log=print):
     Tt = M["top_surface"]["T"]
     tiles_l3 = tile_field_domain(
         S, surf_l3, Vt, Tt, top_field, Omega_tiling,
-        layer_id=3, group_name="top_shell", hard_obstacles_cpp=(),
+        layer_id=3, group_name="top_shell", hard_obstacles_cpp=(), lower_tiles_cpp=cpp_l2_all,
     )
     cpp_l3 = [t["_cpp"] for t in tiles_l3]
 

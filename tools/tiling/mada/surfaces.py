@@ -86,24 +86,44 @@ class SmoothShell:
         return np.asarray(self._cpp.geodesic_torsion(pts, dirs))
 
 
-def fit_shell_surface(D, G, cls, segs, X, Z, h=0.14, w_sup=2e4, w_node=4e2, w_rib=25.0, w_bend=0.06, w_prin=0.35):
+def fit_shell_surface(D, G, cls, segs, X, Z, h=0.14, w_sup=2e3, w_node=6e2, w_rib=100.0, w_bend=0.015, w_prin=0.01):
     sup_idx = sorted(v for v in cls if cls[v] == "S")
     int_idx = sorted(v for v in cls if cls[v] in "VEF")
 
-    close_pts, close_z = [], []
-    for u, v in D["support_closing_edges"]:
-        t = np.linspace(0, 1, 9)[1:-1]
-        close_pts.append(X[u] + np.outer(t, X[v] - X[u]))
-        close_z.append(Z[u] + t * (Z[v] - Z[u]))
-
+    # 1. Solve topology-aware thin-plate Hessian fairing strictly on the welded 16-patch vault topology
+    #    (natural boundary conditions on free arch rims & octagonal openings -> zero bleed across air cutouts!)
     lines = dg.rib_lines(segs, cls, X)
     ribs_init = dg.sample_ribs(segs, lines, X, Z)
-    rib_pts, rib_z = [], []
+    polys = dg.patch_polygons(D, G, cls, X)
+    patches_init = {}
+    for f, poly in polys.items():
+        B3, tags = [], []
+        for p, q in zip(poly, poly[1:] + poly[:1]):
+            P_seg, tg = dg.boundary_piece(p, q, segs, ribs_init, Z, X)
+            B3.append(P_seg[:-1])
+            tags += tg[:-1]
+        B3 = np.vstack(B3)
+        C3, curve_lines = dg.cross_curves(f, G, cls, X, Z)
+        V2, T = dg.mesh_patch(B3[:, :2], X[f], C3[:, :2])
+        nb_p = len(B3)
+        z_p = dg.solve_patch(V2, T, np.arange(nb_p + 1 + len(C3)), np.concatenate([B3[:, 2], [Z[f]], C3[:, 2]]))
+        patches_init[f] = dict(V=np.column_stack([V2, z_p]), T=T, nb=nb_p, tags=tags, poly=poly, curves=curve_lines)
+
+    fair = dg.fair_surface(patches_init, ribs_init, cls, X, Z, dg.FAIR_WEIGHT)
+    V_fair = fair["V"]
+
+    # 2. Only clamp continuous closing lines along the elevated west wall (Z > 0.5 m), NOT non-collinear z=0 foot
+    #    triangles (which would otherwise lock both S_x = 0 and S_y = 0 at steep 72 deg floor springings!)
+    close_pts, close_z = [], []
+    for u, v in D["support_closing_edges"]:
+        if Z[u] > 0.5 and Z[v] > 0.5:
+            t = np.linspace(0, 1, 9)[1:-1]
+            close_pts.append(X[u] + np.outer(t, X[v] - X[u]))
+            close_z.append(Z[u] + t * (Z[v] - Z[u]))
+
     prin_pts, prin_d, prin_n = [], [], []
     rank_of = {k: r for r, ch in RIB_CHAINS for k in ch}
     for k, r in enumerate(ribs_init):
-        rib_pts.append(r["P"][:, :2])
-        rib_z.append(r["P"][:, 2])
         if rank_of.get(k, 2) <= 1:
             prin_pts.append(r["P"][:, :2])
             prin_d.append(np.tile(r["d"], (len(r["P"]), 1)))
@@ -120,8 +140,8 @@ def fit_shell_surface(D, G, cls, segs, X, Z, h=0.14, w_sup=2e4, w_node=4e2, w_ri
         np.ascontiguousarray(np.concatenate(close_z), dtype=np.float64),
         np.ascontiguousarray(X[int_idx], dtype=np.float64),
         np.ascontiguousarray(Z[int_idx], dtype=np.float64),
-        np.ascontiguousarray(np.vstack(rib_pts), dtype=np.float64),
-        np.ascontiguousarray(np.concatenate(rib_z), dtype=np.float64),
+        np.ascontiguousarray(V_fair[:, :2], dtype=np.float64),
+        np.ascontiguousarray(V_fair[:, 2], dtype=np.float64),
         prin_xy, pd, pn,
         np.ascontiguousarray(X, dtype=np.float64),
         float(h), float(w_sup), float(w_node), float(w_rib), float(w_bend), float(w_prin),
@@ -129,12 +149,14 @@ def fit_shell_surface(D, G, cls, segs, X, Z, h=0.14, w_sup=2e4, w_node=4e2, w_ri
     S = SmoothShell(cpp_shell)
     sup_err = S.f(X[sup_idx]) - Z[sup_idx]
     int_err = S.f(X[int_idx]) - Z[int_idx]
+    fair_err = S.f(V_fair[:, :2]) - V_fair[:, 2]
     tau = np.abs(S.geodesic_torsion(prin_xy, pd))
     stats = dict(
         sup_rms_mm=float(np.sqrt(np.mean(sup_err ** 2)) * 1000.0),
         sup_max_mm=float(np.max(np.abs(sup_err)) * 1000.0),
         node_rms_mm=float(np.sqrt(np.mean(int_err ** 2)) * 1000.0),
         node_max_mm=float(np.max(np.abs(int_err)) * 1000.0),
+        fair_rms_mm=float(np.sqrt(np.mean(fair_err ** 2)) * 1000.0),
         torsion_p50=float(np.median(tau)),
         torsion_p90=float(np.percentile(tau, 90)),
     )
@@ -396,22 +418,30 @@ def build_model(D, XY, Z, log=print):
             polys.append(shapely.set_precision(Polygon(np.vstack([Lc, Rc[::-1]])).buffer(0), GRID))
         return shapely.union_all(polys, grid_size=GRID), [o["mid"] for o in oriented]
 
+    def _only_polys(geom):
+        if geom is None or geom.is_empty:
+            return Polygon()
+        if geom.geom_type == "Polygon":
+            return geom
+        ps = [g for g in getattr(geom, "geoms", []) if g.geom_type == "Polygon" and g.area > 1e-6]
+        return shapely.union_all(ps, grid_size=GRID) if ps else Polygon()
+
     rib_strips = []
     occupied = Polygon()
     raw_piece_list = []
     for chain_id, (rank, chain) in enumerate(RIB_CHAINS):
         raw_p, mids = raw_chain_poly(chain)
-        clipped = shapely.intersection(raw_p, Omega, grid_size=GRID)
-        diff = shapely.difference(clipped, occupied, grid_size=GRID)
+        clipped = _only_polys(shapely.intersection(_only_polys(raw_p), Omega, grid_size=GRID))
+        diff = _only_polys(shapely.difference(clipped, occupied, grid_size=GRID))
         geoms = [diff] if diff.geom_type == "Polygon" else list(getattr(diff, "geoms", []))
         valid_geoms = [g for g in geoms if g.area > 1e-4 and any(g.contains(mp) or g.distance(mp) < 0.02 for mp in mids)]
-        clean_p = shapely.union_all(valid_geoms, grid_size=GRID)
-        occupied = shapely.union_all([occupied, clean_p], grid_size=GRID)
+        clean_p = _only_polys(shapely.union_all(valid_geoms, grid_size=GRID))
+        occupied = _only_polys(shapely.union_all([occupied, clean_p], grid_size=GRID))
         for piece_idx, g_poly in enumerate(valid_geoms):
             raw_piece_list.append((chain_id, rank, chain, piece_idx, g_poly))
 
     # 4. Sixteen infill patches between ribs (Omega \ occupied), flush on S (offset = 0.0)
-    fills_diff = shapely.difference(Omega, occupied, grid_size=GRID)
+    fills_diff = _only_polys(shapely.difference(Omega, occupied, grid_size=GRID))
     fill_geoms = [fills_diff] if fills_diff.geom_type == "Polygon" else [g for g in fills_diff.geoms if g.area > 1e-3]
 
     # Mesh rib strips and infill patches on the exact OverlayNG snap-rounded arrangement
