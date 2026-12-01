@@ -177,6 +177,58 @@ def convex_hull_2d(P):
     return np.array(lo[:-1] + up[:-1])
 
 
+def diff_convex(A, B):
+    """A less B for convex polygons (CCW): convex pieces of A outside B, one per edge of B (exact)."""
+    if poly_area(B) < 0:
+        B = B[::-1]
+    out, rest = [], A
+    for i in range(len(B)):
+        p, q = B[i], B[(i + 1) % len(B)]
+        nrm = np.array([p[1] - q[1], q[0] - p[0]])        # inward
+        o = clip_halfplane(rest, -nrm[0], -nrm[1], -(nrm @ p))
+        if len(o) >= 3 and poly_area(o) > 1e-12:
+            out.append(o)
+        rest = clip_halfplane(rest, nrm[0], nrm[1], nrm @ p)
+        if len(rest) < 3:
+            break
+    return out
+
+
+def tile_plan_map(tile):
+    """The affine map of a tile plane onto the plan: plan = C2 + A (x, y); None for a tile too steep (> 87 deg)."""
+    A = np.array([tile.t[:2], tile.g[:2]]).T
+    return (tile.C[:2], A) if abs(np.linalg.det(A)) >= 0.05 else None
+
+
+def subtract_plan(tile, polys):
+    """Cut away from a tile (in plan, vertically) every plan polygon in polys (convex, CCW); exact."""
+    m = tile_plan_map(tile)
+    if m is None:
+        return
+    C2, A = m; Ai = np.linalg.inv(A)
+    parts = []
+    for part in tile.parts:
+        if len(part) < 3:
+            continue
+        W = C2 + part @ A.T
+        if poly_area(W) < 0:
+            W = W[::-1]
+        pieces = [W]
+        lo, hi = W.min(0), W.max(0)
+        for B in polys:
+            if (B.min(0) > hi).any() or (B.max(0) < lo).any():
+                continue
+            pieces = [q for P in pieces for q in diff_convex(P, B)]
+            if not pieces:
+                break
+        for Q in merge_convex(pieces):
+            P = (Q - C2) @ Ai.T
+            parts.append(P if poly_area(P) > 0 else P[::-1])
+    if sum(poly_area(p) for p in parts) < tile.area() - 1e-10:
+        tile.cut = True
+    tile.parts = parts or [np.zeros((0, 2))]
+
+
 def merge_convex(pieces, tol=1e-9):
     """Merge convex pieces (a tile cut triangle by triangle) into few convex parts: two pieces are joined when their
     convex hull has no more area than the two together (Hertel-Mehlhorn style, greedy)."""
@@ -2368,42 +2420,99 @@ def join_lines(lines, tol=0.03):
     return out
 
 
+def extend_line(P, Nn, ext, base=0.03):
+    """A polyline run on straight past both ends by ext (the end directions over the last `base` of arc length)."""
+    s = arclen(P)
+    j0 = min(len(s) - 1, max(1, int(np.searchsorted(s, base))))
+    j1 = max(0, min(len(s) - 2, int(np.searchsorted(s, s[-1] - base)) - 1))
+    u0 = unit(P[0] - P[j0]); u1 = unit(P[-1] - P[j1])
+    return (np.vstack([P[0] + ext * u0, P, P[-1] + ext * u1]), np.vstack([Nn[:1], Nn, Nn[-1:]]))
+
+
 def tile_courses_simple(R, gcuts, prio_base=()):
     """petras 2026-12-01: the top layer in four plain steps. (1) Every course line (the level set of the course field
-    at the course centre) joined into one polyline. (2) Divided by arc length at the tile pitch (tile length + joint),
-    every other course shifted half a tile (running bond), counted from the wall so neighbouring courses stagger.
-    (3) A whole tile at every division: its plane from the course direction (the chord over the tile) and the mesh
-    normal, bedded on the surface under it. (4) Run on past both ends and cut by the borders (Region.clip)."""
+    at the course centre) joined into one polyline and run on straight past both ends by a tile length, so a course
+    reaches every corner of the outline its strip touches. (2) Divided by arc length at the tile pitch (tile length +
+    joint), every other course shifted half a tile (running bond), counted from the wall so neighbouring courses
+    stagger. (3) A whole tile at every division: its plane from the course direction (the chord over the tile) and the
+    mesh normal, bedded on the surface under it. (4) Cut exactly by the plan outline (Region.clip, vertical cuts).
+    Where the strip of a course reaches the outline but its centre line does not (a corner of the outline between two
+    course lines), the strip's edge line carries the tiles there, shifted half a tile width onto the course."""
     d = R.d; dmax, dmin = d.max(), d.min()
     pitch = TILE_L + JOINT
+    eps = 0.003
     tiles, k = [], 0
+
+    def lay(P, Nn, k, li, shift, keep=None, away=None):
+        if P[-1, 0] < P[0, 0]:                             # every course run from the wall side
+            P, Nn, shift = P[::-1], Nn[::-1], -shift       # (reversed: its left side, higher d, is now on the right)
+        s = arclen(P)
+        if s[-1] < 0.005:
+            return
+        j0 = min(len(s) - 1, int(np.searchsorted(s, 0.05)))
+        dxds = max((P[j0, 0] - P[0, 0]) / max(s[j0], 1e-9), 0.2)
+        ext = (P[0, 0] - dg.WALL_X) / dxds                 # the course's arc length from the wall
+        phase = 0.5 * pitch * (k % 2) - ext + 0.5 * JOINT
+        Pe, Ne = extend_line(P, Nn, TILE_L)
+        se = arclen(Pe)                                    # arc positions on the extended line: + TILE_L
+        for i in range(int(np.floor((-2 * TILE_L - phase) / pitch)), int(np.ceil((s[-1] + TILE_L - phase) / pitch)) + 1):
+            a = phase + i * pitch
+            if a + TILE_L <= -TILE_L or a >= s[-1] + TILE_L:
+                continue
+            if keep is not None and not keep(a):
+                continue
+            tl = make_tile(R, Pe, se, Ne, a + TILE_L, k, i, shift, prio_base + (k, li, i))
+            R.clip(tl)
+            apply_global(tl, gcuts)
+            if away:
+                subtract_plan(tl, away)                    # an edge tile fills only what the course left open
+            if tl.ok_size():
+                tiles.append(tl)
+
+    ks = []                                            # pass 1: every course on its centre line
     while R.o0 + k * PITCH < dmax:
         v = R.o0 + k * PITCH + TILE_W / 2
-        if v <= dmin:
-            k += 1; continue
-        lines = join_lines(isolines(R.V, R.T, R.N, d, v))
-        for li, (P, Nn) in enumerate(lines):
-            if P[-1, 0] < P[0, 0]:                         # every course run from the wall side
-                P, Nn = P[::-1], Nn[::-1]
-            s = arclen(P)
-            if s[-1] < 0.02:
-                continue
-            j0 = min(len(s) - 1, int(np.searchsorted(s, 0.05)))
-            dxds = max((P[j0, 0] - P[0, 0]) / max(s[j0], 1e-9), 0.2)
-            ext = (P[0, 0] - dg.WALL_X) / dxds                 # the course's arc length from the wall
-            phase = 0.5 * pitch * (k % 2) - ext + 0.5 * JOINT
-            i0 = int(np.floor((-TILE_L - phase) / pitch))
-            i1 = int(np.ceil((s[-1] - phase) / pitch))
-            for i in range(i0, i1 + 1):
-                a = phase + i * pitch
-                if a + TILE_L <= 0 or a >= s[-1]:
-                    continue
-                tl = make_tile(R, P, s, Nn, a, k, i, 0.0, prio_base + (k, li, i))
-                R.clip(tl)
-                apply_global(tl, gcuts)
-                if tl.ok_size():
-                    tiles.append(tl)
+        if v + TILE_W / 2 > dmin:
+            ks.append(k)
+            if dmin < v < dmax:
+                for li, (P, Nn) in enumerate(join_lines(isolines(R.V, R.T, R.N, d, v))):
+                    lay(P, Nn, k, li, 0.0)
         k += 1
+    plan = {}                                          # the plan of the laid tiles per course: enlarged a little (the
+    for tl in tiles:                                   # coverage test) and by a joint (cut away from the edge tiles)
+        for part in tl.parts:
+            if len(part) >= 3:
+                Q = part + 0.02 * np.sign(part)
+                Q = (tl.C + np.outer(Q[:, 0], tl.t) + np.outer(Q[:, 1], tl.g))[:, :2]
+                B = part + JOINT * np.sign(part)
+                B = (tl.C + np.outer(B[:, 0], tl.t) + np.outer(B[:, 1], tl.g))[:, :2]
+                plan.setdefault(tl.course, []).append((Q.min(0), Q.max(0), Path(np.vstack([Q, Q[:1]]), closed=True),
+                                                       B if poly_area(B) > 0 else B[::-1]))
+    for k in ks:                                       # pass 2: what the strip of a course reaches past its tiles
+        v = R.o0 + k * PITCH + TILE_W / 2
+        near = plan.get(k - 1, []) + plan.get(k, []) + plan.get(k + 1, [])
+        away = [b for _, _, _, b in near]
+        for side, ve in ((-1, v - TILE_W / 2 + eps), (1, v + TILE_W / 2 - eps)):
+            if not dmin < ve < dmax:
+                continue
+            for lj, (P, Nn) in enumerate(join_lines(isolines(R.V, R.T, R.N, d, ve))):
+                far = np.ones(len(P), bool)                # edge points under none of the tiles of this or the next courses
+                for lo_, hi_, path, _ in near:
+                    m = far & (P[:, 0] >= lo_[0]) & (P[:, 0] <= hi_[0]) & (P[:, 1] >= lo_[1]) & (P[:, 1] <= hi_[1])
+                    if m.any():
+                        far[np.where(m)[0][path.contains_points(P[m, :2])]] = False
+                far &= R.outer_path.contains_points(P[:, :2]) & ~np.any([h.contains_points(P[:, :2]) for h in R.hole_paths] or [np.zeros(len(P), bool)], axis=0)
+                s = arclen(P)
+                far &= (s > 0.01) & (s < s[-1] - 0.01)    # (the end points lie on the outline itself)
+                if not far.any():
+                    continue
+                j = np.where(far)[0]                       # the uncovered runs of the edge line (arc ranges)
+                cuts = np.where(np.diff(j) > 1)[0]
+                runs = [(s[r[0]], s[r[-1]]) for r in np.split(j, cuts + 1)]
+                if P[-1, 0] < P[0, 0]:
+                    runs = [(s[-1] - hi, s[-1] - lo) for lo, hi in runs]
+                lay(P, Nn, k, 100 + 10 * lj + (side > 0), -side * (TILE_W / 2 - eps),
+                    keep=lambda a, runs=runs: any(a + TILE_L > lo and a < hi for lo, hi in runs), away=away)
     R.n_courses = k
     return tiles
 
