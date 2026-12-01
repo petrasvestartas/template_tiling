@@ -45,7 +45,8 @@ OUT = os.environ.get('MADA_OUT', os.path.join(ROOT, 'build', 'mada', 'fabricatio
 TILE_L = 0.140         # tile length; one tile spans the rib (Fig. 2b draws the same 140 x 65 mm tile in all three layers)
 TILE_W = 0.065         # tile width; 2 x 65 + 10 = 140, so two tiles side by side match one tile length
 TILE_T = 0.020         # tile thickness (not given in the paper; assumed)
-JOINT = 0.010          # mortar joint between neighbouring tiles of one layer (drawn about 10 mm wide in Fig. 2b)
+JOINT = float(os.environ.get("MADA_JOINT", 0.006))   # mortar joint between neighbouring tiles of one layer: petras 2026-12-01, as thin
+                       # as the mortar allows (6 mm; the joints stay at JOINT_MIN 5 mm or more on the bends). Fig. 2b draws about 10 mm
 BED = 0.010            # mortar bed between two layers
 FILL_LAYERS = 2        # "three layers along the ribs, transitioning to two layers for the fills"
 RIB_LAYERS = 3         # rib layer, patch layer, top layer; the rib layer stays visible below the fills

@@ -281,7 +281,7 @@ def coons_grid(S, sides, h=0.02):
 
 # ---------------------------------------------------------------------------------------------- skeleton
 TILE_W = 0.065                # tile width: the cells of an edge quad hold one tile each, laid across the rib
-JOINT = 0.010
+JOINT = dg.JOINT
 JOINT_MIN, JOINT_MAX = 0.005, 0.015
 WALL_X = dg.WALL_X
 FACADE = (71, 74)

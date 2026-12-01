@@ -93,6 +93,11 @@ TOP_STRIPES = False       # petras 2026-12-01 (node 91, after the fan): the top 
                          # (Knoeppel et al. 2015) on the course field: the pitch kept, courses ending at forks
 TOP_STACK = 'stack'   # petras 2026-12-01: each course laid on the one below with a JOINT bed joint (Guastavino), cut only at the outline; where it is pushed past half a course off its line it tapers out as a seam (STACK_SEAM). 'drop', 'push': before
 TOP_GUIDES = [[7, 12, 20, 23], [27, 30], [45, 41, 37], [17, 9, 0]]
+TOP_SPREAD_MAX = 0.03    # a top piece is left out where the surface under it departs more than this from its plane
+TOP_BED_STACK = True     # each top course moved on by the p90 shortfall of its beds against the course before
+TOP_BED_PUSH = 0.004     # a top tile moved off the course before by up to this to keep its bed joint at JOINT_MIN
+TOP_SEAM = 'through'     # where two guide families meet, the one listed first runs through with whole tiles and the
+                         # other is cut a joint off it (as the rib hierarchy at a node); 'stop': both stop short
                          # petras 2026-12-01 (from the photos, his colleague's advice, his pick "one edge per arm"):
                          # the top courses run along the arms as exact offsets (geodesic parallels, a constant joint)
                          # of one free edge chain per arm, cut only at the other edges; each chain's family holds the
@@ -4893,27 +4898,32 @@ def top_guides(R, gcuts, guides, log=print):
         _, src = vt2.query(pts)
         D.append(geodesic.heat_idt_far(R.V, R.T, np.unique(src), log=None)[0])
     D = np.array(D)
-    lines = []
-    for gi in range(len(guides)):
-        d = D[gi]
-        other = np.min(np.delete(D, gi, axis=0), axis=0) if len(guides) > 1 else np.full(len(d), np.inf)
-        own = d <= other
-        Town = R.T[np.all(own[R.T], axis=1)]
-        k = 0
-        while TILE_W / 2 + k * PITCH < d[own].max():
-            for P, Nn in join_lines(isolines(R.V, Town, R.N, d, TILE_W / 2 + k * PITCH)):
-                if len(P) > 2 and arclen(P)[-1] > 0.05:
-                    lines.append((gi, k, P, Nn))
-            k += 1
-    log(f'layer 3: {len(lines)} courses from {len(guides)} guide edges')
     bt = cKDTree(np.vstack([np.asarray(L[0]) for L in R.loops]))
     pitch = TILE_L + JOINT
-    tiles, cent = [], np.zeros((0, 3))
-    for li, (gi, k, P, Nn) in enumerate(lines):      # R.V is the layer's level (the tiles' mid-surface): the courses
-        L = P[:, :2]                                   # stay where they were traced (lifting their plan points again
+    tiles, st = [], dict(cent=np.zeros((0, 3)), li=0)
+    course_tiles, ctrees = {}, {}
+
+    def bed_on(tl, gi, k):                             # the tiles of the course before (same family) beside tl
+        key = (gi, k - 1)
+        if key not in course_tiles:
+            return []
+        if key not in ctrees:
+            ctrees[key] = cKDTree(np.array([t.C for t in course_tiles[key]]))
+        return [course_tiles[key][j] for j in ctrees[key].query_ball_point(tl.C, TILE_L + 0.03)]
+
+    def lay_piece(gi, k, P, Nn):
+        li = st['li']; st['li'] += 1
+        cent = st['cent']
+        L = P[:, :2]                                   # R.V is the layer's level: the courses stay where they were traced (lifting their plan points again
         Nn = Nn / np.linalg.norm(Nn, axis=1)[:, None]  # moved them up to 13 cm along a slope, the beds opened by 2 mm)
         s = arclen(P)
         end_in = [bt.query(L[0])[0] > 0.06, bt.query(L[-1])[0] > 0.06]     # a course ending at a seam
+        if TOP_SEAM == 'through':                      # at a seam the family laid first runs through (its last tile
+            for e_, j_ in ((0, 0), (1, -1)):           # stays whole, up to half over the seam); the other runs on past
+                if end_in[e_]:                         # the seam and is cut a joint off it (below): no gap left
+                    vj = vt2.query(L[j_])[1]
+                    oth = int(np.argmin(np.where(np.arange(len(guides)) == gi, np.inf, D[:, vj])))
+                    end_in[e_] = 'half' if oth > gi else False
         a0 = 0.0
         if len(cent):                                  # the bond: a head joint under the middle of the tiles beside
             near = np.where(cKDTree(P).query(cent)[0] < 0.11)[0]
@@ -4928,9 +4938,9 @@ def top_guides(R, gcuts, guides, log=print):
         i = int(np.floor((lo - TILE_L - a0) / pitch)) - 1
         while True:
             a = a0 + i * pitch + push
-            if a > hi or (end_in[1] and a + TILE_L > hi + 0.01):
+            if a > hi or (end_in[1] and a + (0.5 if end_in[1] == 'half' else 1.0) * TILE_L > hi + 0.01):
                 break
-            if a + TILE_L < lo or (end_in[0] and a < lo - 0.01):
+            if a + TILE_L < lo or (end_in[0] and a + (0.5 if end_in[0] == 'half' else 0.0) * TILE_L < lo - 0.01):
                 i += 1
                 continue
             tl = make_tile(R, Pe, se, Ne, a + TILE_L, li, i, 0.0, (gi, k, li, i))
@@ -4942,11 +4952,62 @@ def top_guides(R, gcuts, guides, log=print):
                     break
                 push += (JOINT - g_) + 0.0005
                 tl = make_tile(R, Pe, se, Ne, a0 + i * pitch + push + TILE_L, li, i, 0.0, (gi, k, li, i))
+            below = bed_on(tl, gi, k)
+            if below:                                  # bedded on the course before: a straight tile on a bent course
+                sh = 0.0                               # comes closer to it at its ends, so it is moved off by the
+                for _ in range(5):                     # shortfall (up to TOP_BED_PUSH), as a mason beds the tile
+                    g_, nb = min(((tile_gap(tl, b), b) for b in below), key=lambda x: x[0])
+                    if g_ >= JOINT_MIN + 0.0005 or abs(sh) >= TOP_BED_PUSH:
+                        break
+                    sg = 1.0 if (tl.C - nb.C) @ tl.g >= 0 else -1.0
+                    sh = float(np.clip(sh + sg * (JOINT_MIN + 0.0008 - g_), -TOP_BED_PUSH, TOP_BED_PUSH))
+                    tl = make_tile(R, Pe, se, Ne, a0 + i * pitch + push + TILE_L, li, i, sh, (gi, k, li, i))
             prev = tl
             tiles.append(tl)
+            course_tiles.setdefault((gi, k), []).append(tl)
             i += 1
         if len(tiles) > n0:
-            cent = np.vstack([cent, np.array([t.C for t in tiles[n0:]])])
+            st['cent'] = np.vstack([st['cent'], np.array([t.C for t in tiles[n0:]])])
+
+    def shortfall(gi, k):                              # how much the course's beds fall short of JOINT_MIN (p90)
+        short = []
+        for tl in course_tiles.get((gi, k), []):
+            below = bed_on(tl, gi, k)
+            if below:
+                short.append(max(0.0, JOINT_MIN + 0.0005 - min(tile_gap(tl, b) for b in below)))
+        return float(np.percentile(short, 90)) if short else 0.0
+    ncourses = 0
+    for gi in range(len(guides)):                      # each family course by course from its guide edge: a course
+        d = D[gi]                                      # one pitch on from the one before, moved on by the shortfall
+        other = np.min(np.delete(D, gi, axis=0), axis=0) if len(guides) > 1 else np.full(len(d), np.inf)
+        own = d <= other                               # of its beds where the courses bend (a straight tile on a
+        Town = R.T[np.all(own[R.T], axis=1)]           # bent course comes closer to the course before at its ends),
+        dmax, level, k = d[own].max(), TILE_W / 2, 0   # as a mason beds each course on the last
+        while level < dmax:
+            for attempt in range(2):
+                n_start, c_start = len(tiles), len(st['cent'])
+                for P, Nn in join_lines(isolines(R.V, Town, R.N, d, level)):
+                    if len(P) > 2 and arclen(P)[-1] > 0.05:
+                        lay_piece(gi, k, P, Nn); ncourses += 1
+                sf = shortfall(gi, k) if TOP_BED_STACK and k > 0 else 0.0
+                if attempt == 1 or sf < 0.0003:
+                    break
+                del tiles[n_start:]; st['cent'] = st['cent'][:c_start]
+                course_tiles.pop((gi, k), None); ctrees.pop((gi, k), None)
+                level += sf + 0.0002
+            level += PITCH
+            k += 1
+    log(f'layer 3: {ncourses} courses from {len(guides)} guide edges')
+    if TOP_SEAM == 'through':                          # a family's tiles cut a joint off those of the families before
+        ctr = cKDTree(np.array([t.C for t in tiles]))
+        fam_of = np.array([t.prio[0] for t in tiles])
+        for j, tl in enumerate(tiles):
+            near = [tiles[q] for q in ctr.query_ball_point(tl.C, 0.25) if fam_of[q] < fam_of[j]]
+            if near and subtract_tiles(tl, near, JOINT):
+                tl.cut = True
+                tl.parts = [p for p in tl.parts if len(p) >= 3 and poly_min_width(p) >= 0.02]
+                if 'seam' not in tl.notes:
+                    tl.notes.append('seam')
     out = []
     for tl in tiles:
         R.clip(tl)
@@ -5160,6 +5221,11 @@ def lay_tiles(F, log=print):
         tiles3 = split_on_creases(M, tiles3, 3, log=log)
     elif TOP_CREASES:                                  # petras 2026-12-01: a seam on the sharp creases of the top surface
         tiles3 = split_on_creases(M, tiles3, 3, log=log, segs=crease_segments(TOP_CREASES), NS=top.fit_surf)
+    spread = np.array([bed_spread(top, t) for t in tiles3])   # a piece on a fold of the surface (the crease at the
+    if (spread > TOP_SPREAD_MAX).any():                        # node 91 foot) that no flat tile can follow: mortar
+        log(f'layer 3: {int((spread > TOP_SPREAD_MAX).sum())} pieces left out, the surface under them departs more'
+            f' than {TOP_SPREAD_MAX * 1000:.0f} mm from a flat tile')
+        tiles3 = [t for t, b in zip(tiles3, spread) if b <= TOP_SPREAD_MAX]
     log('collision check (GJK on every pair of neighbouring tiles):')
     for t in tiles1 + tiles2 + tiles3:                  # (no outline edge shorter than SLIVER_EDGE: the cuts leave
         t.drop_slivers()                               # near-duplicate corners, drawn as tiny sharp faces)
