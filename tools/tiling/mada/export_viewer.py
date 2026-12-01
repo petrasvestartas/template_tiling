@@ -10,7 +10,7 @@ Millimetres, z up, as every laika scene. It reads only what the pipeline has wri
 mada_tiles.obj), so export_tiling.export_all calls it at the end of every tiling run and the scene never lags the tiles.
 When ~/.aws/credentials has the [r2] profile and a laika checkout is found (LAIKA, or ../laika beside this repository),
 the scene is published as the viewer's live scene (laika/bash/view_live.sh), so the page that is open reloads it;
-MADA_VIEWER_PUBLISH=0 keeps it local.
+MADA_VIEWER_PUBLISH=0 keeps it local; MADA_VIEWER_PUBLISHER=<script> publishes with that script instead (same arguments).
 
     python export_viewer.py [tiling_out]        # the scene alone, from the files of the last runs
 """
@@ -163,11 +163,13 @@ def publish(pb, manifest):
     """The scene as the viewer's live scene, when this machine can: the [r2] credentials and a laika checkout."""
     if os.environ.get('MADA_VIEWER_PUBLISH', '1') == '0':
         return 'off (MADA_VIEWER_PUBLISH=0)'
-    credentials = os.path.expanduser('~/.aws/credentials')
-    if not os.path.exists(credentials) or '[r2]' not in open(credentials).read():
-        return 'skipped: no [r2] profile in ~/.aws/credentials'
-    laika = os.environ.get('LAIKA', os.path.join(dg.ROOT, '..', 'laika'))
-    script = os.path.join(laika, 'bash', 'view_live.sh')
+    script = os.environ.get('MADA_VIEWER_PUBLISHER')     # a script of its own, called as view_live.sh is (a cloud session)
+    if not script:
+        credentials = os.path.expanduser('~/.aws/credentials')
+        if not os.path.exists(credentials) or '[r2]' not in open(credentials).read():
+            return 'skipped: no [r2] profile in ~/.aws/credentials'
+        laika = os.environ.get('LAIKA', os.path.join(dg.ROOT, '..', 'laika'))
+        script = os.path.join(laika, 'bash', 'view_live.sh')
     if not os.path.exists(script):
         return f'skipped: no {script} (set LAIKA to the laika checkout)'
     run = subprocess.run(['bash', script, manifest, pb], capture_output=True, text=True)
