@@ -92,6 +92,12 @@ STRIPE_GRAD = (0.95, 1.05)   # course spacing PITCH / |grad d| kept within 71-79
 TOP_STRIPES = False       # petras 2026-12-01 (node 91, after the fan): the top course lines from a stripe pattern
                          # (Knoeppel et al. 2015) on the course field: the pitch kept, courses ending at forks
 TOP_STACK = 'stack'   # petras 2026-12-01: each course laid on the one below with a JOINT bed joint (Guastavino), cut only at the outline; where it is pushed past half a course off its line it tapers out as a seam (STACK_SEAM). 'drop', 'push': before
+TOP_GUIDES = [[7, 12, 20, 23], [27, 30], [45, 41, 37], [17, 9, 0]]
+                         # petras 2026-12-01 (from the photos, his colleague's advice, his pick "one edge per arm"):
+                         # the top courses run along the arms as exact offsets (geodesic parallels, a constant joint)
+                         # of one free edge chain per arm, cut only at the other edges; each chain's family holds the
+                         # part of the shell nearest to it and where two families meet one seam course is cut to fit.
+                         # Ribs by their form-diagram index; [] for the course field below.
 TOP_COURSES = 'sections'   # petras 2026-12-01: on the fitted top surface, true offsets (geodesic parallels) of the line through
                          # the middle of the wall, both ways, at the course pitch; 'sections': least-squares section arc
                          # length on the network (petras 23:33 CET, before the fitted surface)
@@ -4868,6 +4874,170 @@ def scheme_half():
     return sch.HALF
 
 
+def top_guides(R, gcuts, guides, log=print):
+    """Layer 3 as a mason lays it from the edges (TOP_GUIDES): the geodesic distance from each guide edge chain
+    (heat method); a family's courses are the levels TILE_W / 2 + k PITCH of its distance on its own triangles
+    (nearer to its chain than to any other), so its courses end at the seam with the next family. On every course
+    whole tiles in running bond (the bond phase from the course laid before, a head joint opened to JOINT at the
+    tightest point on a bend), run on past the outline and cut there exactly; then the seams and any gap wider
+    than a few cm get a course along it of tiles cut a joint off their neighbours (notes 'seam')."""
+    from matplotlib.path import Path as _Path
+    from scipy import ndimage
+    P0, kinds, owners = R.loops[0]
+    P0 = np.asarray(P0); owners = list(owners)
+    vt2 = cKDTree(R.V[:, :2])
+    D = []
+    for g in guides:
+        pts = np.array([P0[a] for a in range(len(P0)) if owners[a] is not None and int(owners[a]) in g
+                        and kinds[a] == 'edge'])
+        _, src = vt2.query(pts)
+        D.append(geodesic.heat_idt_far(R.V, R.T, np.unique(src), log=None)[0])
+    D = np.array(D)
+    lines = []
+    for gi in range(len(guides)):
+        d = D[gi]
+        other = np.min(np.delete(D, gi, axis=0), axis=0) if len(guides) > 1 else np.full(len(d), np.inf)
+        own = d <= other
+        Town = R.T[np.all(own[R.T], axis=1)]
+        k = 0
+        while TILE_W / 2 + k * PITCH < d[own].max():
+            for P, Nn in join_lines(isolines(R.V, Town, R.N, d, TILE_W / 2 + k * PITCH)):
+                if len(P) > 2 and arclen(P)[-1] > 0.05:
+                    lines.append((gi, k, P[:, :2]))
+            k += 1
+    log(f'layer 3: {len(lines)} courses from {len(guides)} guide edges')
+    S = R.fit_surf
+    lift = lambda xy: S.point(xy) + OFFSET[3] * S.normal(xy)      # the layer's level: the tiles' mid-surface
+    bt = cKDTree(np.vstack([np.asarray(L[0]) for L in R.loops]))
+    pitch = TILE_L + JOINT
+    tiles, cent = [], np.zeros((0, 3))
+    for li, (gi, k, L) in enumerate(lines):
+        P, Nn = lift(L), S.normal(L)
+        s = arclen(P)
+        end_in = [bt.query(L[0])[0] > 0.06, bt.query(L[-1])[0] > 0.06]     # a course ending at a seam
+        a0 = 0.0
+        if len(cent):                                  # the bond: a head joint under the middle of the tiles beside
+            near = np.where(cKDTree(P).query(cent)[0] < 0.11)[0]
+            if len(near):
+                xc = s[cKDTree(P).query(cent[near])[1]]
+                a0 = np.angle(np.mean(np.exp(2j * np.pi * (xc - TILE_L - JOINT / 2) / pitch))) / (2 * np.pi) * pitch
+        Pe, Ne = extend_line(P, Nn, TILE_L)
+        se = arclen(Pe)
+        lo = 0.0 if end_in[0] else -TILE_L
+        hi = s[-1] if end_in[1] else s[-1] + TILE_L
+        prev, push, n0 = None, 0.0, len(tiles)
+        i = int(np.floor((lo - TILE_L - a0) / pitch)) - 1
+        while True:
+            a = a0 + i * pitch + push
+            if a > hi or (end_in[1] and a + TILE_L > hi + 0.01):
+                break
+            if a + TILE_L < lo or (end_in[0] and a < lo - 0.01):
+                i += 1
+                continue
+            tl = make_tile(R, Pe, se, Ne, a + TILE_L, li, i, 0.0, (gi, k, li, i))
+            for _ in range(6):
+                if prev is None:
+                    break
+                g_ = tile_gap(tl, prev)
+                if g_ >= JOINT - 0.0005:
+                    break
+                push += (JOINT - g_) + 0.0005
+                tl = make_tile(R, Pe, se, Ne, a0 + i * pitch + push + TILE_L, li, i, 0.0, (gi, k, li, i))
+            prev = tl
+            tiles.append(tl)
+            i += 1
+        if len(tiles) > n0:
+            cent = np.vstack([cent, np.array([t.C for t in tiles[n0:]])])
+    out = []
+    for tl in tiles:
+        R.clip(tl)
+        apply_global(tl, gcuts)
+        if tl.ok_size():
+            out.append(tl)
+    # seams and gaps: a coverage raster of the plan (1 cm), a course along the field through each gap
+    h = 0.01
+    lo2, hi2 = P0.min(0) - 0.05, P0.max(0) + 0.05
+    nx, ny = int((hi2[0] - lo2[0]) / h), int((hi2[1] - lo2[1]) / h)
+    gx, gy = np.meshgrid(lo2[0] + h * (np.arange(nx) + 0.5), lo2[1] + h * (np.arange(ny) + 0.5))
+    G2 = np.c_[gx.ravel(), gy.ravel()]
+    dom = R.outer_path.contains_points(G2)
+    for hp in R.hole_paths:
+        dom &= ~hp.contains_points(G2)
+    dom = dom.reshape(ny, nx)
+    cov = np.zeros((ny, nx), bool)
+    def cover(tl):
+        for p in tl.parts:
+            if len(p) < 3:
+                continue
+            q = p + JOINT * np.sign(p)
+            Q = (tl.centre + np.outer(q[:, 0], tl.t) + np.outer(q[:, 1], tl.g))[:, :2]
+            a_ = np.maximum(np.floor((Q.min(0) - lo2) / h).astype(int), 0)
+            b_ = np.minimum(np.ceil((Q.max(0) - lo2) / h).astype(int), [nx, ny])
+            if (b_ <= a_).any():
+                continue
+            sub = np.c_[gx[a_[1]:b_[1], a_[0]:b_[0]].ravel(), gy[a_[1]:b_[1], a_[0]:b_[0]].ravel()]
+            cov[a_[1]:b_[1], a_[0]:b_[0]] |= _Path(Q).contains_points(sub).reshape(b_[1] - a_[1], b_[0] - a_[0])
+    for tl in out:
+        cover(tl)
+    # the course direction in a gap: along the levels of the nearest family
+    fam = np.argmin(D, axis=0)
+    Gd = [tri_grad(R.V, R.T, D[gi]) for gi in range(len(guides))]
+    ctree = cKDTree(R.V[R.T].mean(1)[:, :2])
+    def along(xy, prev):
+        j = ctree.query(xy)[1]
+        gi = fam[R.T[j][0]]
+        gv = Gd[gi][j]
+        nn = R.N[R.T[j][0]]
+        c = unit(np.cross(nn, gv))
+        return c if prev is None or c @ prev >= 0 else -c
+    otree = cKDTree(np.array([t.C for t in out]))
+    seam = []
+    for it in range(600):
+        dt = ndimage.distance_transform_edt(dom & ~cov) * h
+        kk = int(np.argmax(dt))
+        if dt.flat[kk] < 0.012:                        # under 2.4 cm wide: a joint, mortar
+            break
+        seed = G2[kk]
+        halves = []
+        for sg in (1, -1):
+            xy, prev, run = seed.copy(), None, []
+            for _ in range(400):
+                c = along(xy, prev)
+                c = c if prev is not None else sg * c
+                nxt = xy + c[:2] * h / max(np.linalg.norm(c), 1e-9)
+                ij = np.floor((nxt - lo2) / h).astype(int)
+                if not (0 <= ij[0] < nx and 0 <= ij[1] < ny) or dt[ij[1], ij[0]] < 0.004:
+                    break
+                run.append(nxt); xy, prev = nxt, c
+            halves.append(run)
+        Lp = np.array(halves[1][::-1] + [seed] + halves[0])
+        P, Nn = lift(Lp), S.normal(Lp)
+        s = arclen(P)
+        if s[-1] >= 0.03:
+            Pe, Ne = extend_line(P, Nn, TILE_L)
+            se = arclen(Pe)
+            nt = max(1, int(np.ceil((s[-1] + JOINT) / pitch)))
+            a0 = 0.5 * (s[-1] - (nt * pitch - JOINT))
+            for i in range(nt):
+                tl = make_tile(R, Pe, se, Ne, a0 + i * pitch + TILE_L, 9000 + it, i, 0.0, (99, 9000 + it, i))
+                near = [out[j] for j in otree.query_ball_point(tl.C, 0.25)] + \
+                       [o for o in seam if np.linalg.norm(o.C - tl.C) < 0.25]
+                subtract_tiles(tl, near, JOINT)
+                tl.cut = True
+                R.clip(tl)
+                apply_global(tl, gcuts)
+                parts = [p for p in tl.parts if len(p) >= 3 and poly_min_width(p) >= 0.02]
+                if parts:
+                    tl.parts = parts
+                    tl.notes.append('seam')
+                    seam.append(tl)
+                    cover(tl)
+        rr = 2
+        cov[max(0, kk // nx - rr):kk // nx + rr + 1, max(0, kk % nx - rr):kk % nx + rr + 1] = True
+    log(f'layer 3: {len(out)} tiles on the courses, {len(seam)} seam tiles')
+    return out + seam
+
+
 def lay_tiles(F, log=print):
     M, gcuts, regions, top = F['M'], F['gcuts'], F['regions'], F['top']
     t0 = time.time()
@@ -4892,7 +5062,10 @@ def lay_tiles(F, log=print):
             tl = (tile_courses_simple if FILL_SIMPLE else tile_courses)(R, gcuts, prio_base=(1000 + f,))   # the rib tiles win a clash
         tiles2 += tl
     log(f'fills: {sum(t.layer == 1 for t in tiles2)} tiles in layer 1, {sum(t.layer == 2 for t in tiles2)} in layer 2')
-    tiles3 = tile_courses_simple(top, gcuts) if TOP_SIMPLE else tile_courses(top, gcuts)
+    if TOP_GUIDES:
+        tiles3 = top_guides(top, gcuts, TOP_GUIDES, log=log)
+    else:
+        tiles3 = tile_courses_simple(top, gcuts) if TOP_SIMPLE else tile_courses(top, gcuts)
     log(f'layer 3: {len(tiles3)} tiles ({time.time() - t0:.1f} s)')
     NS = net_surface(M)
     if NS is not None:                                 # a last check against the network itself: a tile turned off
