@@ -1,0 +1,2355 @@
+#include "tiler_gjk.hpp"
+
+#include <CGAL/Exact_predicates_inexact_constructions_kernel.h>
+#include <CGAL/Constrained_Delaunay_triangulation_2.h>
+#include <CGAL/Triangulation_vertex_base_with_info_2.h>
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <limits>
+#include <map>
+#include <numeric>
+#include <set>
+#include <unordered_map>
+#include <unordered_set>
+
+namespace mada {
+
+namespace {
+
+constexpr double kTileL = 0.140;
+constexpr double kTileW = 0.065;
+constexpr double kTileT = 0.020;
+constexpr double kJoint = 0.006;
+constexpr double kJointMin = 0.005;
+
+// ============================================================================
+// 1. Exact Stack-Allocated 3D GJK with Closest-Point Witness Pairs
+// ============================================================================
+struct GjkVertex {
+    Eigen::Vector3d s;  // a - b
+    Eigen::Vector3d a;  // point in P
+    Eigen::Vector3d b;  // point in Q
+};
+
+void solve_simplex(std::array<GjkVertex, 4>& S, int& k, Eigen::Vector3d& v, Eigen::Vector3d& pa, Eigen::Vector3d& qb) {
+    if (k == 1) {
+        v = S[0].s;
+        pa = S[0].a;
+        qb = S[0].b;
+        return;
+    }
+    if (k == 2) {
+        Eigen::Vector3d ab = S[1].s - S[0].s;
+        double denom = ab.squaredNorm();
+        if (denom < 1e-24) {
+            k = 1;
+            v = S[0].s; pa = S[0].a; qb = S[0].b;
+            return;
+        }
+        double t = (-S[0].s.dot(ab)) / denom;
+        if (t <= 0.0) {
+            k = 1;
+            v = S[0].s; pa = S[0].a; qb = S[0].b;
+            return;
+        }
+        if (t >= 1.0) {
+            S[0] = S[1];
+            k = 1;
+            v = S[0].s; pa = S[0].a; qb = S[0].b;
+            return;
+        }
+        v = S[0].s + t * ab;
+        pa = (1.0 - t) * S[0].a + t * S[1].a;
+        qb = (1.0 - t) * S[0].b + t * S[1].b;
+        return;
+    }
+    if (k == 3) {
+        const Eigen::Vector3d& a = S[0].s;
+        const Eigen::Vector3d& b = S[1].s;
+        const Eigen::Vector3d& c = S[2].s;
+        Eigen::Vector3d ab = b - a, ac = c - a, ap = -a;
+        double d1 = ab.dot(ap), d2 = ac.dot(ap);
+        if (d1 <= 0.0 && d2 <= 0.0) {
+            k = 1;
+            v = S[0].s; pa = S[0].a; qb = S[0].b;
+            return;
+        }
+        Eigen::Vector3d bp = -b;
+        double d3 = ab.dot(bp), d4 = ac.dot(bp);
+        if (d3 >= 0.0 && d4 <= d3) {
+            S[0] = S[1]; k = 1;
+            v = S[0].s; pa = S[0].a; qb = S[0].b;
+            return;
+        }
+        double vc = d1 * d4 - d3 * d2;
+        if (vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0) {
+            double w = d1 / (d1 - d3);
+            k = 2;
+            v = a + w * ab;
+            pa = (1.0 - w) * S[0].a + w * S[1].a;
+            qb = (1.0 - w) * S[0].b + w * S[1].b;
+            return;
+        }
+        Eigen::Vector3d cp = -c;
+        double d5 = ab.dot(cp), d6 = ac.dot(cp);
+        if (d6 >= 0.0 && d5 <= d6) {
+            S[0] = S[2]; k = 1;
+            v = S[0].s; pa = S[0].a; qb = S[0].b;
+            return;
+        }
+        double vb = d5 * d2 - d1 * d6;
+        if (vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0) {
+            double w = d2 / (d2 - d6);
+            S[1] = S[2]; k = 2;
+            v = a + w * ac;
+            pa = (1.0 - w) * S[0].a + w * S[1].a;
+            qb = (1.0 - w) * S[0].b + w * S[1].b;
+            return;
+        }
+        double va = d3 * d6 - d5 * d4;
+        if (va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0) {
+            double w = (d4 - d3) / ((d4 - d3) + (d5 - d6));
+            S[0] = S[1]; S[1] = S[2]; k = 2;
+            v = S[0].s + w * (S[1].s - S[0].s);
+            pa = (1.0 - w) * S[0].a + w * S[1].a;
+            qb = (1.0 - w) * S[0].b + w * S[1].b;
+            return;
+        }
+        double denom = 1.0 / (va + vb + vc);
+        double wb = vb * denom, wc = vc * denom, wa = 1.0 - wb - wc;
+        v = wa * a + wb * b + wc * c;
+        pa = wa * S[0].a + wb * S[1].a + wc * S[2].a;
+        qb = wa * S[0].b + wb * S[1].b + wc * S[2].b;
+        return;
+    }
+
+    // k == 4 tetrahedron
+    static const int faces[4][4] = {{0, 1, 2, 3}, {0, 2, 3, 1}, {0, 3, 1, 2}, {1, 3, 2, 0}};
+    double best_d2 = std::numeric_limits<double>::infinity();
+    std::array<GjkVertex, 4> best_S = S;
+    int best_k = 4;
+    Eigen::Vector3d best_v = Eigen::Vector3d::Zero(), best_pa = S[0].a, best_qb = S[0].b;
+    bool inside = true;
+
+    for (int f = 0; f < 4; ++f) {
+        int i0 = faces[f][0], i1 = faces[f][1], i2 = faces[f][2], io = faces[f][3];
+        Eigen::Vector3d n = (S[i1].s - S[i0].s).cross(S[i2].s - S[i0].s);
+        if (n.dot(S[io].s - S[i0].s) > 0.0) n = -n;
+        if (n.dot(-S[i0].s) > 1e-14) {
+            inside = false;
+            std::array<GjkVertex, 4> sub{S[i0], S[i1], S[i2], S[0]};
+            int sk = 3;
+            Eigen::Vector3d sv, spa, sqb;
+            solve_simplex(sub, sk, sv, spa, sqb);
+            double d2 = sv.squaredNorm();
+            if (d2 < best_d2) {
+                best_d2 = d2;
+                best_S = sub;
+                best_k = sk;
+                best_v = sv;
+                best_pa = spa;
+                best_qb = sqb;
+            }
+        }
+    }
+    if (inside) {
+        v = Eigen::Vector3d::Zero();
+        pa = S[0].a;
+        qb = S[0].b;
+        return;
+    }
+    S = best_S;
+    k = best_k;
+    v = best_v;
+    pa = best_pa;
+    qb = best_qb;
+}
+
+double gjk_closest_points_3d(
+    const Eigen::MatrixXd& P,
+    const Eigen::MatrixXd& Q,
+    Eigen::Vector3d& pa_out,
+    Eigen::Vector3d& qb_out
+) {
+    const int nP = P.rows(), nQ = Q.rows();
+    if (nP == 0 || nQ == 0) return std::numeric_limits<double>::infinity();
+
+    auto support = [&](const Eigen::Vector3d& dir) -> GjkVertex {
+        int ip = 0, iq = 0;
+        double best_p = -std::numeric_limits<double>::infinity();
+        double best_q = -std::numeric_limits<double>::infinity();
+        for (int i = 0; i < nP; ++i) {
+            double val = P(i, 0) * (-dir.x()) + P(i, 1) * (-dir.y()) + P(i, 2) * (-dir.z());
+            if (val > best_p) { best_p = val; ip = i; }
+        }
+        for (int j = 0; j < nQ; ++j) {
+            double val = Q(j, 0) * dir.x() + Q(j, 1) * dir.y() + Q(j, 2) * dir.z();
+            if (val > best_q) { best_q = val; iq = j; }
+        }
+        Eigen::Vector3d a = P.row(ip).transpose();
+        Eigen::Vector3d b = Q.row(iq).transpose();
+        return GjkVertex{a - b, a, b};
+    };
+
+    Eigen::Vector3d v = P.colwise().mean().transpose() - Q.colwise().mean().transpose();
+    if (v.squaredNorm() < 1e-24) v = Eigen::Vector3d(1.0, 0.0, 0.0);
+
+    std::array<GjkVertex, 4> S;
+    S[0] = support(v);
+    int k = 1;
+    v = S[0].s;
+    pa_out = S[0].a;
+    qb_out = S[0].b;
+
+    for (int iter = 0; iter < 30; ++iter) {
+        double d2 = v.squaredNorm();
+        if (d2 < 1e-20) return 0.0;
+        GjkVertex w = support(v);
+        if (d2 - v.dot(w.s) <= 1e-8 * std::sqrt(d2) + 1e-16) {
+            return std::sqrt(d2);
+        }
+        bool dup = false;
+        for (int i = 0; i < k; ++i) {
+            if ((S[i].s - w.s).squaredNorm() < 1e-20) { dup = true; break; }
+        }
+        if (dup) return std::sqrt(d2);
+        S[k++] = w;
+        solve_simplex(S, k, v, pa_out, qb_out);
+        if (k == 4 && v.squaredNorm() < 1e-20) return 0.0;
+    }
+    return std::sqrt(std::max(v.squaredNorm(), 0.0));
+}
+
+double tile_closest_points_3d(
+    const TileCpp& t1,
+    const TileCpp& t2,
+    Eigen::Vector3d& p1_out,
+    Eigen::Vector3d& p2_out
+) {
+    double cen_d = (t1.center - t2.center).norm();
+    if (cen_d - (t1.radius + t2.radius) > 0.25) {
+        return cen_d - (t1.radius + t2.radius);
+    }
+    double best = std::numeric_limits<double>::infinity();
+    for (const auto& P : t1.parts) {
+        for (const auto& Q : t2.parts) {
+            Eigen::Vector3d pa, qb;
+            double d = gjk_closest_points_3d(P, Q, pa, qb);
+            if (d < best) {
+                best = d;
+                p1_out = pa;
+                p2_out = qb;
+                if (best == 0.0) return 0.0;
+            }
+        }
+    }
+    return best;
+}
+
+// ============================================================================
+// 2. Fast 3D Spatial Hash Grid
+// ============================================================================
+class SpatialGrid3D {
+public:
+    double cell = 0.16;
+    const std::vector<TileCpp>* ref_tiles = nullptr;
+    std::unordered_map<int64_t, std::vector<int>> buckets;
+
+    SpatialGrid3D() = default;
+    explicit SpatialGrid3D(const std::vector<TileCpp>* tiles, double cell_size = 0.16)
+        : cell(cell_size), ref_tiles(tiles) {
+        if (tiles) {
+            buckets.reserve(tiles->size() * 2 + 16);
+            for (size_t i = 0; i < tiles->size(); ++i) insert_index(static_cast<int>(i), (*tiles)[i].center);
+        }
+    }
+
+    static int64_t pack(int ix, int iy, int iz) {
+        return (static_cast<int64_t>(ix & 0xFFFFF) << 40)
+             | (static_cast<int64_t>(iy & 0xFFFFF) << 20)
+             | static_cast<int64_t>(iz & 0xFFFFF);
+    }
+
+    void insert_index(int idx, const Eigen::Vector3d& p) {
+        int ix = static_cast<int>(std::floor(p.x() / cell));
+        int iy = static_cast<int>(std::floor(p.y() / cell));
+        int iz = static_cast<int>(std::floor(p.z() / cell));
+        buckets[pack(ix, iy, iz)].push_back(idx);
+    }
+
+    void query_ball(const Eigen::Vector3d& p, double r, std::vector<int>& out) const {
+        out.clear();
+        if (!ref_tiles || buckets.empty()) return;
+        const double r2 = r * r;
+        int ix0 = static_cast<int>(std::floor((p.x() - r) / cell));
+        int ix1 = static_cast<int>(std::floor((p.x() + r) / cell));
+        int iy0 = static_cast<int>(std::floor((p.y() - r) / cell));
+        int iy1 = static_cast<int>(std::floor((p.y() + r) / cell));
+        int iz0 = static_cast<int>(std::floor((p.z() - r) / cell));
+        int iz1 = static_cast<int>(std::floor((p.z() + r) / cell));
+        for (int ix = ix0; ix <= ix1; ++ix) {
+            for (int iy = iy0; iy <= iy1; ++iy) {
+                for (int iz = iz0; iz <= iz1; ++iz) {
+                    auto it = buckets.find(pack(ix, iy, iz));
+                    if (it == buckets.end()) continue;
+                    for (int idx : it->second) {
+                        if (((*ref_tiles)[idx].center - p).squaredNorm() <= r2) {
+                            out.push_back(idx);
+                        }
+                    }
+                }
+            }
+        }
+    }
+};
+
+// ============================================================================
+// 3. Exact CGAL-Triangulated 2D Domain Clipper (Zero-Exception Polygon+Holes)
+// ============================================================================
+double signed_area_ring(const std::vector<Eigen::Vector2d>& pts) {
+    double a = 0.0;
+    const size_t n = pts.size();
+    for (size_t i = 0; i < n; ++i) {
+        const auto& p = pts[i];
+        const auto& q = pts[(i + 1) % n];
+        a += p.x() * q.y() - q.x() * p.y();
+    }
+    return 0.5 * a;
+}
+
+bool point_in_vec_ring(const Eigen::Vector2d& pt, const std::vector<Eigen::Vector2d>& ring) {
+    bool inside = false;
+    const size_t n = ring.size();
+    for (size_t i = 0, j = n - 1; i < n; j = i++) {
+        double xi = ring[i].x(), yi = ring[i].y();
+        double xj = ring[j].x(), yj = ring[j].y();
+        bool inter = ((yi > pt.y()) != (yj > pt.y())) &&
+                     (pt.x() < (xj - xi) * (pt.y() - yi) / (yj - yi + 1e-30) + xi);
+        if (inter) inside = !inside;
+    }
+    return inside;
+}
+
+bool segs_intersect_2d(
+    const Eigen::Vector2d& a, const Eigen::Vector2d& b,
+    const Eigen::Vector2d& c, const Eigen::Vector2d& d
+) {
+    auto cross2 = [](const Eigen::Vector2d& u, const Eigen::Vector2d& v) {
+        return u.x() * v.y() - u.y() * v.x();
+    };
+    Eigen::Vector2d ab = b - a, cd = d - c;
+    double d1 = cross2(ab, c - a), d2 = cross2(ab, d - a);
+    double d3 = cross2(cd, a - c), d4 = cross2(cd, b - c);
+    if (((d1 > -1e-9 && d2 < 1e-9) || (d1 < 1e-9 && d2 > -1e-9)) &&
+        ((d3 > -1e-9 && d4 < 1e-9) || (d3 < 1e-9 && d4 > -1e-9))) {
+        // Also verify bounding box overlap (handles collinear case)
+        if (std::max(a.x(), b.x()) < std::min(c.x(), d.x()) - 1e-9) return false;
+        if (std::max(c.x(), d.x()) < std::min(a.x(), b.x()) - 1e-9) return false;
+        if (std::max(a.y(), b.y()) < std::min(c.y(), d.y()) - 1e-9) return false;
+        if (std::max(c.y(), d.y()) < std::min(a.y(), b.y()) - 1e-9) return false;
+        return true;
+    }
+    return false;
+}
+
+std::vector<Eigen::Vector2d> clip_poly_against_ccw_tri(
+    const std::array<Eigen::Vector2d, 4>& quad,
+    const std::array<Eigen::Vector2d, 3>& tri
+) {
+    std::vector<Eigen::Vector2d> poly(quad.begin(), quad.end());
+    std::vector<Eigen::Vector2d> next_poly;
+    next_poly.reserve(8);
+
+    for (int e = 0; e < 3; ++e) {
+        const Eigen::Vector2d& A = tri[e];
+        const Eigen::Vector2d& B = tri[(e + 1) % 3];
+        Eigen::Vector2d edge = B - A;
+        // Inward normal of CCW triangle edge A->B: (-edge.y, edge.x)
+        Eigen::Vector2d n(-edge.y(), edge.x());
+        next_poly.clear();
+        const size_t m = poly.size();
+        if (m < 3) return {};
+        for (size_t i = 0; i < m; ++i) {
+            const Eigen::Vector2d& P = poly[i];
+            const Eigen::Vector2d& Q = poly[(i + 1) % m];
+            double dP = n.dot(P - A);
+            double dQ = n.dot(Q - A);
+            bool inP = dP >= -1e-12;
+            bool inQ = dQ >= -1e-12;
+            if (inP) next_poly.push_back(P);
+            if (inP != inQ && std::abs(dQ - dP) > 1e-20) {
+                double t = dP / (dP - dQ);
+                next_poly.push_back(P + std::clamp(t, 0.0, 1.0) * (Q - P));
+            }
+        }
+        poly.swap(next_poly);
+    }
+    return poly;
+}
+
+double min_caliper_width(const std::vector<Eigen::Vector2d>& pts) {
+    const size_t n = pts.size();
+    if (n < 3) return 0.0;
+    double min_w = std::numeric_limits<double>::infinity();
+    for (size_t i = 0; i < n; ++i) {
+        Eigen::Vector2d d = pts[(i + 1) % n] - pts[i];
+        double len = d.norm();
+        if (len < 1e-8) continue;
+        Eigen::Vector2d nrm(-d.y() / len, d.x() / len);
+        double lo = std::numeric_limits<double>::infinity();
+        double hi = -std::numeric_limits<double>::infinity();
+        for (const auto& p : pts) {
+            double v = nrm.dot(p);
+            lo = std::min(lo, v);
+            hi = std::max(hi, v);
+        }
+        min_w = std::min(min_w, hi - lo);
+    }
+    return std::isfinite(min_w) ? min_w : 0.0;
+}
+
+class TriangulatedDomain2D {
+public:
+    struct CompRings {
+        std::vector<Eigen::Vector2d> outer;
+        std::vector<std::vector<Eigen::Vector2d>> holes;
+    };
+
+    std::vector<CompRings> comps;
+    std::vector<std::array<Eigen::Vector2d, 3>> tris;
+    std::vector<std::pair<Eigen::Vector2d, Eigen::Vector2d>> bnd_segs;
+    double cell = 0.16;
+    std::unordered_map<int64_t, std::vector<int>> tri_grid;
+    std::unordered_map<int64_t, std::vector<int>> seg_grid;
+
+    static int64_t pack2(int ix, int iy) {
+        return (static_cast<int64_t>(ix) << 32) | static_cast<uint32_t>(iy);
+    }
+
+    static std::vector<Eigen::Vector2d> clean_ring(const Eigen::MatrixXd& m, bool want_ccw) {
+        std::vector<Eigen::Vector2d> out;
+        out.reserve(m.rows());
+        for (int i = 0; i < m.rows(); ++i) {
+            Eigen::Vector2d p = m.row(i).head<2>();
+            if (out.empty() || (p - out.back()).norm() > 1e-7) out.push_back(p);
+        }
+        if (out.size() > 1 && (out.front() - out.back()).norm() < 1e-7) out.pop_back();
+        if (out.size() < 3) return {};
+        double a = signed_area_ring(out);
+        if (std::abs(a) < 1e-10) return {};
+        if ((want_ccw && a < 0.0) || (!want_ccw && a > 0.0)) {
+            std::reverse(out.begin(), out.end());
+        }
+        return out;
+    }
+
+    explicit TriangulatedDomain2D(const std::vector<PolyWithHoles2D>& polys) {
+        using K = CGAL::Exact_predicates_inexact_constructions_kernel;
+        using Vb = CGAL::Triangulation_vertex_base_with_info_2<int, K>;
+        using Fb = CGAL::Constrained_triangulation_face_base_2<K>;
+        using Tds = CGAL::Triangulation_data_structure_2<Vb, Fb>;
+        using CDT = CGAL::Constrained_Delaunay_triangulation_2<K, Tds, CGAL::Exact_predicates_tag>;
+        using Point2 = CDT::Point;
+
+        for (const auto& ph : polys) {
+            CompRings cr;
+            cr.outer = clean_ring(ph.first, true);
+            if (cr.outer.size() < 3) continue;
+            for (const auto& h : ph.second) {
+                auto hc = clean_ring(h, false);
+                if (hc.size() >= 3) cr.holes.push_back(std::move(hc));
+            }
+
+            CDT cdt;
+            auto add_ring = [&](const std::vector<Eigen::Vector2d>& r) {
+                size_t m = r.size();
+                std::vector<CDT::Vertex_handle> vhs(m);
+                for (size_t i = 0; i < m; ++i) vhs[i] = cdt.insert(Point2(r[i].x(), r[i].y()));
+                for (size_t i = 0; i < m; ++i) {
+                    size_t j = (i + 1) % m;
+                    if (vhs[i] != vhs[j]) cdt.insert_constraint(vhs[i], vhs[j]);
+                    int si = static_cast<int>(bnd_segs.size());
+                    bnd_segs.emplace_back(r[i], r[j]);
+                    double x0 = std::min(r[i].x(), r[j].x()), x1 = std::max(r[i].x(), r[j].x());
+                    double y0 = std::min(r[i].y(), r[j].y()), y1 = std::max(r[i].y(), r[j].y());
+                    for (int ix = static_cast<int>(std::floor(x0 / cell)); ix <= static_cast<int>(std::floor(x1 / cell)); ++ix)
+                        for (int iy = static_cast<int>(std::floor(y0 / cell)); iy <= static_cast<int>(std::floor(y1 / cell)); ++iy)
+                            seg_grid[pack2(ix, iy)].push_back(si);
+                }
+            };
+            add_ring(cr.outer);
+            for (const auto& hr : cr.holes) add_ring(hr);
+
+            for (auto fit = cdt.finite_faces_begin(); fit != cdt.finite_faces_end(); ++fit) {
+                Eigen::Vector2d p0(fit->vertex(0)->point().x(), fit->vertex(0)->point().y());
+                Eigen::Vector2d p1(fit->vertex(1)->point().x(), fit->vertex(1)->point().y());
+                Eigen::Vector2d p2(fit->vertex(2)->point().x(), fit->vertex(2)->point().y());
+                double a2 = (p1.x() - p0.x()) * (p2.y() - p0.y()) - (p1.y() - p0.y()) * (p2.x() - p0.x());
+                if (std::abs(a2) <= 1e-13) continue;
+                Eigen::Vector2d cen = (p0 + p1 + p2) / 3.0;
+                if (!point_in_vec_ring(cen, cr.outer)) continue;
+                bool in_h = false;
+                for (const auto& hr : cr.holes) {
+                    if (point_in_vec_ring(cen, hr)) { in_h = true; break; }
+                }
+                if (in_h) continue;
+                if (a2 < 0.0) std::swap(p1, p2);
+                int ti = static_cast<int>(tris.size());
+                tris.push_back({p0, p1, p2});
+                double x0 = std::min({p0.x(), p1.x(), p2.x()}), x1 = std::max({p0.x(), p1.x(), p2.x()});
+                double y0 = std::min({p0.y(), p1.y(), p2.y()}), y1 = std::max({p0.y(), p1.y(), p2.y()});
+                for (int ix = static_cast<int>(std::floor(x0 / cell)); ix <= static_cast<int>(std::floor(x1 / cell)); ++ix)
+                    for (int iy = static_cast<int>(std::floor(y0 / cell)); iy <= static_cast<int>(std::floor(y1 / cell)); ++iy)
+                        tri_grid[pack2(ix, iy)].push_back(ti);
+            }
+            comps.push_back(std::move(cr));
+        }
+    }
+
+    bool contains_point(const Eigen::Vector2d& p) const {
+        for (const auto& cr : comps) {
+            if (!point_in_vec_ring(p, cr.outer)) continue;
+            bool in_h = false;
+            for (const auto& hr : cr.holes) {
+                if (point_in_vec_ring(p, hr)) { in_h = true; break; }
+            }
+            if (!in_h) return true;
+        }
+        return false;
+    }
+
+    bool quad_strictly_inside(const std::array<Eigen::Vector2d, 4>& q) const {
+        Eigen::Vector2d cen = 0.25 * (q[0] + q[1] + q[2] + q[3]);
+        if (!contains_point(cen)) return false;
+
+        double x0 = std::min({q[0].x(), q[1].x(), q[2].x(), q[3].x()}) - 1e-5;
+        double x1 = std::max({q[0].x(), q[1].x(), q[2].x(), q[3].x()}) + 1e-5;
+        double y0 = std::min({q[0].y(), q[1].y(), q[2].y(), q[3].y()}) - 1e-5;
+        double y1 = std::max({q[0].y(), q[1].y(), q[2].y(), q[3].y()}) + 1e-5;
+
+        auto pt_in_ccw_quad = [&](const Eigen::Vector2d& p) {
+            for (int e = 0; e < 4; ++e) {
+                Eigen::Vector2d edge = q[(e + 1) % 4] - q[e];
+                Eigen::Vector2d n(-edge.y(), edge.x());
+                if (n.dot(p - q[e]) < -1e-9) return false;
+            }
+            return true;
+        };
+
+        for (int ix = static_cast<int>(std::floor(x0 / cell)); ix <= static_cast<int>(std::floor(x1 / cell)); ++ix) {
+            for (int iy = static_cast<int>(std::floor(y0 / cell)); iy <= static_cast<int>(std::floor(y1 / cell)); ++iy) {
+                auto it = seg_grid.find(pack2(ix, iy));
+                if (it == seg_grid.end()) continue;
+                for (int si : it->second) {
+                    const auto& seg = bnd_segs[si];
+                    if (pt_in_ccw_quad(seg.first) || pt_in_ccw_quad(seg.second)) return false;
+                    for (int e = 0; e < 4; ++e) {
+                        if (segs_intersect_2d(q[e], q[(e + 1) % 4], seg.first, seg.second)) return false;
+                    }
+                }
+            }
+        }
+        return true;
+    }
+
+    struct ClippedPiece2D {
+        std::vector<Eigen::Vector2d> outer_xy;
+        std::vector<std::vector<Eigen::Vector2d>> convex_parts_xy;
+    };
+
+    std::vector<ClippedPiece2D> clip_quad(const std::array<Eigen::Vector2d, 4>& q) const {
+        double x0 = std::min({q[0].x(), q[1].x(), q[2].x(), q[3].x()});
+        double x1 = std::max({q[0].x(), q[1].x(), q[2].x(), q[3].x()});
+        double y0 = std::min({q[0].y(), q[1].y(), q[2].y(), q[3].y()});
+        double y1 = std::max({q[0].y(), q[1].y(), q[2].y(), q[3].y()});
+
+        std::vector<int> cand_tris;
+        for (int ix = static_cast<int>(std::floor(x0 / cell)); ix <= static_cast<int>(std::floor(x1 / cell)); ++ix) {
+            for (int iy = static_cast<int>(std::floor(y0 / cell)); iy <= static_cast<int>(std::floor(y1 / cell)); ++iy) {
+                auto it = tri_grid.find(pack2(ix, iy));
+                if (it != tri_grid.end()) {
+                    cand_tris.insert(cand_tris.end(), it->second.begin(), it->second.end());
+                }
+            }
+        }
+        if (cand_tris.empty()) return {};
+        std::sort(cand_tris.begin(), cand_tris.end());
+        cand_tris.erase(std::unique(cand_tris.begin(), cand_tris.end()), cand_tris.end());
+
+        // Snap vertices to 0.1 micron grid so shared mesh-edge intersections unify identically
+        std::map<std::pair<int64_t, int64_t>, int> snap_map;
+        std::vector<Eigen::Vector2d> v_pool;
+        auto get_vid = [&](const Eigen::Vector2d& p) -> int {
+            std::pair<int64_t, int64_t> key{
+                static_cast<int64_t>(std::llround(p.x() * 1e7)),
+                static_cast<int64_t>(std::llround(p.y() * 1e7))
+            };
+            auto it = snap_map.find(key);
+            if (it != snap_map.end()) return it->second;
+            int id = static_cast<int>(v_pool.size());
+            snap_map[key] = id;
+            v_pool.push_back(p);
+            return id;
+        };
+
+        std::vector<std::vector<int>> pieces_vids;
+        std::vector<std::vector<Eigen::Vector2d>> pieces_xy;
+
+        for (int ti : cand_tris) {
+            auto cp = clip_poly_against_ccw_tri(q, tris[ti]);
+            if (cp.size() < 3 || signed_area_ring(cp) < 1e-9) continue;
+            std::vector<int> vids;
+            for (const auto& pt : cp) {
+                int id = get_vid(pt);
+                if (vids.empty() || vids.back() != id) vids.push_back(id);
+            }
+            if (vids.size() > 1 && vids.front() == vids.back()) vids.pop_back();
+            if (vids.size() < 3) continue;
+            std::vector<Eigen::Vector2d> clean_xy;
+            clean_xy.reserve(vids.size());
+            for (int id : vids) clean_xy.push_back(v_pool[id]);
+            if (signed_area_ring(clean_xy) < 1e-9) continue;
+            pieces_vids.push_back(std::move(vids));
+            pieces_xy.push_back(std::move(clean_xy));
+        }
+
+        const int nP = static_cast<int>(pieces_vids.size());
+        if (nP == 0) return {};
+
+        // Union-Find on pieces sharing cancelled internal half-edges (u->v and v->u)
+        std::vector<int> parent(nP);
+        std::iota(parent.begin(), parent.end(), 0);
+        auto find_p = [&](auto& self, int x) -> int {
+            return parent[x] == x ? x : (parent[x] = self(self, parent[x]));
+        };
+        auto unite_p = [&](int a, int b) {
+            a = find_p(find_p, a); b = find_p(find_p, b);
+            if (a != b) parent[b] = a;
+        };
+
+        std::map<std::pair<int, int>, int> he_owner;
+        std::set<std::pair<int, int>> cancelled;
+        for (int pi = 0; pi < nP; ++pi) {
+            const auto& pv = pieces_vids[pi];
+            size_t m = pv.size();
+            for (size_t k = 0; k < m; ++k) {
+                int u = pv[k], v = pv[(k + 1) % m];
+                auto rev = he_owner.find({v, u});
+                if (rev != he_owner.end()) {
+                    unite_p(pi, rev->second);
+                    cancelled.insert({u, v});
+                    cancelled.insert({v, u});
+                } else {
+                    he_owner[{u, v}] = pi;
+                }
+            }
+        }
+
+        std::map<int, std::vector<int>> groups;
+        for (int pi = 0; pi < nP; ++pi) groups[find_p(find_p, pi)].push_back(pi);
+
+        std::vector<ClippedPiece2D> result;
+        for (const auto& kv : groups) {
+            const auto& g_pieces = kv.second;
+            std::unordered_map<int, std::vector<int>> out_edges;
+            for (int pi : g_pieces) {
+                const auto& pv = pieces_vids[pi];
+                size_t m = pv.size();
+                for (size_t k = 0; k < m; ++k) {
+                    int u = pv[k], v = pv[(k + 1) % m];
+                    if (cancelled.count({u, v}) == 0) {
+                        out_edges[u].push_back(v);
+                    }
+                }
+            }
+            if (out_edges.empty()) continue;
+
+            // Trace largest outer boundary loop
+            std::set<std::pair<int, int>> used_he;
+            std::vector<Eigen::Vector2d> best_loop;
+            double best_area = 0.0;
+
+            for (const auto& oe : out_edges) {
+                for (int second_v : oe.second) {
+                    if (used_he.count({oe.first, second_v})) continue;
+                    std::vector<int> loop_ids;
+                    int prev = oe.first, cur = second_v;
+                    loop_ids.push_back(prev);
+                    used_he.insert({prev, cur});
+                    for (int step = 0; step < 512; ++step) {
+                        if (cur == oe.first) break;
+                        loop_ids.push_back(cur);
+                        auto it = out_edges.find(cur);
+                        if (it == out_edges.end() || it->second.empty()) break;
+                        int nxt = -1;
+                        if (it->second.size() == 1) {
+                            nxt = it->second[0];
+                        } else {
+                            // Pick unused outgoing edge turning most clockwise (exterior walk)
+                            Eigen::Vector2d dir_in = (v_pool[cur] - v_pool[prev]).normalized();
+                            double best_ang = std::numeric_limits<double>::infinity();
+                            for (int cand : it->second) {
+                                if (used_he.count({cur, cand})) continue;
+                                Eigen::Vector2d d_out = (v_pool[cand] - v_pool[cur]).normalized();
+                                double ang = std::atan2(dir_in.x() * d_out.y() - dir_in.y() * d_out.x(), dir_in.dot(d_out));
+                                if (ang < best_ang) { best_ang = ang; nxt = cand; }
+                            }
+                        }
+                        if (nxt < 0 || used_he.count({cur, nxt})) break;
+                        used_he.insert({cur, nxt});
+                        prev = cur;
+                        cur = nxt;
+                    }
+                    if (loop_ids.size() >= 3) {
+                        std::vector<Eigen::Vector2d> lpts;
+                        for (int id : loop_ids) lpts.push_back(v_pool[id]);
+                        // Simplify nearly collinear intermediate vertices along straight cut lines
+                        bool changed = true;
+                        while (changed && lpts.size() > 3) {
+                            changed = false;
+                            for (size_t i = 0; i < lpts.size(); ++i) {
+                                const auto& a = lpts[(i + lpts.size() - 1) % lpts.size()];
+                                const auto& b = lpts[i];
+                                const auto& c = lpts[(i + 1) % lpts.size()];
+                                Eigen::Vector2d e1 = b - a, e2 = c - b;
+                                double l1 = e1.norm(), l2 = e2.norm();
+                                if (l1 < 2e-4 || (e1.dot(e2) > 0.0 && std::abs(e1.x() * e2.y() - e1.y() * e2.x()) < 2e-4 * (l1 + l2))) {
+                                    lpts.erase(lpts.begin() + i);
+                                    changed = true;
+                                    break;
+                                }
+                            }
+                        }
+                        double a = signed_area_ring(lpts);
+                        if (a > best_area) {
+                            best_area = a;
+                            best_loop = std::move(lpts);
+                        }
+                    }
+                }
+            }
+            if (best_loop.size() >= 3 && best_area > 1e-8) {
+                ClippedPiece2D item;
+                item.outer_xy = std::move(best_loop);
+                for (int pi : g_pieces) item.convex_parts_xy.push_back(pieces_xy[pi]);
+                result.push_back(std::move(item));
+            }
+        }
+        return result;
+    }
+};
+
+// ============================================================================
+// 4. 3D Prism Construction & Exact Polyhedron Half-Space Clipping
+// ============================================================================
+Eigen::MatrixXd box_corners_3d(
+    const Eigen::Vector3d& c,
+    const Eigen::Vector3d& ex,
+    const Eigen::Vector3d& ey,
+    const Eigen::Vector3d& ez,
+    double L = kTileL,
+    double W = kTileW,
+    double T = kTileT
+) {
+    const double hx = 0.5 * L, hy = 0.5 * W, hz = 0.5 * T;
+    Eigen::MatrixXd V(8, 3);
+    const double sx[4] = {-hx, hx, hx, -hx};
+    const double sy[4] = {-hy, -hy, hy, hy};
+    for (int i = 0; i < 4; ++i) {
+        Eigen::Vector3d mid = c + sx[i] * ex + sy[i] * ey;
+        V.row(i) = (mid - hz * ez).transpose();
+        V.row(i + 4) = (mid + hz * ez).transpose();
+    }
+    return V;
+}
+
+void prism_from_uv_ring(
+    const Eigen::Vector3d& c,
+    const Eigen::Vector3d& ex,
+    const Eigen::Vector3d& ey,
+    const Eigen::Vector3d& ez,
+    const std::vector<Eigen::Vector2d>& uv_ring,
+    double T,
+    Eigen::MatrixXd& verts,
+    std::vector<std::vector<int>>& faces
+) {
+    const int m = static_cast<int>(uv_ring.size());
+    verts.resize(2 * m, 3);
+    for (int i = 0; i < m; ++i) {
+        Eigen::Vector3d mid = c + uv_ring[i].x() * ex + uv_ring[i].y() * ey;
+        verts.row(i) = (mid - 0.5 * T * ez).transpose();
+        verts.row(m + i) = (mid + 0.5 * T * ez).transpose();
+    }
+    faces.clear();
+    faces.reserve(m + 2);
+    std::vector<int> bot(m), top(m);
+    for (int i = 0; i < m; ++i) {
+        bot[i] = m - 1 - i;
+        top[i] = m + i;
+    }
+    faces.push_back(std::move(bot));
+    faces.push_back(std::move(top));
+    for (int i = 0; i < m; ++i) {
+        int j = (i + 1) % m;
+        faces.push_back({i, j, m + j, m + i});
+    }
+}
+
+bool clip_polyhedron_halfspace(
+    Eigen::MatrixXd& verts,
+    std::vector<std::vector<int>>& faces,
+    const Eigen::Vector3d& normal,
+    double offset,
+    bool& did_cut
+) {
+    const int nV = verts.rows();
+    if (nV < 4 || faces.size() < 4) return false;
+    Eigen::VectorXd vals = (verts * normal).array() - offset;
+    if (vals.minCoeff() >= -1e-9) {
+        did_cut = false;
+        return true;
+    }
+    if (vals.maxCoeff() <= 1e-9) {
+        did_cut = true;
+        return false;
+    }
+    did_cut = true;
+
+    std::vector<Eigen::Vector3d> new_verts(nV);
+    for (int i = 0; i < nV; ++i) new_verts[i] = verts.row(i).transpose();
+
+    std::map<std::pair<int, int>, int> edge_cut;
+    auto get_cut_vert = [&](int u, int v) -> int {
+        std::pair<int, int> key = (u < v) ? std::make_pair(u, v) : std::make_pair(v, u);
+        auto it = edge_cut.find(key);
+        if (it != edge_cut.end()) return it->second;
+        double vu = vals[u], vv = vals[v];
+        double t = std::clamp(vu / (vu - vv), 0.0, 1.0);
+        Eigen::Vector3d p = new_verts[u] + t * (new_verts[v] - new_verts[u]);
+        int idx = static_cast<int>(new_verts.size());
+        new_verts.push_back(p);
+        edge_cut[key] = idx;
+        return idx;
+    };
+
+    std::vector<std::vector<int>> new_faces;
+    std::vector<std::pair<int, int>> cap_segs;
+
+    for (const auto& f : faces) {
+        std::vector<int> clipped;
+        int enter_v = -1, exit_v = -1;
+        size_t n = f.size();
+        for (size_t i = 0; i < n; ++i) {
+            int u = f[i], v = f[(i + 1) % n];
+            bool in_u = vals[u] >= -1e-12;
+            bool in_v = vals[v] >= -1e-12;
+            if (in_u) clipped.push_back(u);
+            if (in_u != in_v) {
+                int w = get_cut_vert(u, v);
+                clipped.push_back(w);
+                if (in_u && !in_v) exit_v = w;
+                else enter_v = w;
+            }
+        }
+        std::vector<int> clean;
+        for (int idx : clipped) {
+            if (clean.empty() || clean.back() != idx) clean.push_back(idx);
+        }
+        if (clean.size() > 1 && clean.front() == clean.back()) clean.pop_back();
+        if (clean.size() >= 3) {
+            new_faces.push_back(std::move(clean));
+            if (exit_v >= 0 && enter_v >= 0 && exit_v != enter_v) {
+                cap_segs.emplace_back(exit_v, enter_v);
+            }
+        }
+    }
+
+    if (cap_segs.size() >= 3) {
+        std::unordered_map<int, int> nxt_map;
+        for (const auto& s : cap_segs) nxt_map[s.first] = s.second;
+        int start = cap_segs[0].first;
+        std::vector<int> loop{start};
+        int cur = start;
+        for (size_t step = 0; step <= cap_segs.size() + 1; ++step) {
+            auto it = nxt_map.find(cur);
+            if (it == nxt_map.end() || it->second == start) break;
+            loop.push_back(it->second);
+            cur = it->second;
+        }
+        if (loop.size() >= 3) {
+            Eigen::Vector3d p0 = new_verts[loop[0]];
+            Eigen::Vector3d area_vec = Eigen::Vector3d::Zero();
+            for (size_t k = 1; k + 1 < loop.size(); ++k) {
+                area_vec += (new_verts[loop[k]] - p0).cross(new_verts[loop[k + 1]] - p0);
+            }
+            if (area_vec.dot(normal) > 0.0) std::reverse(loop.begin(), loop.end());
+            new_faces.push_back(std::move(loop));
+        }
+    }
+
+    std::vector<int> used_flag(new_verts.size(), -1);
+    std::vector<Eigen::Vector3d> compact_v;
+    for (const auto& f : new_faces) {
+        for (int idx : f) {
+            if (used_flag[idx] < 0) {
+                used_flag[idx] = static_cast<int>(compact_v.size());
+                compact_v.push_back(new_verts[idx]);
+            }
+        }
+    }
+    if (compact_v.size() < 4 || new_faces.size() < 4) return false;
+
+    verts.resize(compact_v.size(), 3);
+    for (size_t i = 0; i < compact_v.size(); ++i) verts.row(i) = compact_v[i].transpose();
+    for (auto& f : new_faces) {
+        for (int& idx : f) idx = used_flag[idx];
+    }
+    faces = std::move(new_faces);
+    return true;
+}
+
+bool clip_convex_cloud_halfspace(Eigen::MatrixXd& P, const Eigen::Vector3d& normal, double offset) {
+    // Clip a convex prism's vertex set P (by intersecting edges) so GJK parts stay exact
+    const int n = P.rows();
+    if (n == 0) return false;
+    Eigen::VectorXd vals = (P * normal).array() - offset;
+    if (vals.minCoeff() >= -1e-9) return true;
+    if (vals.maxCoeff() <= 1e-9) return false;
+
+    std::vector<Eigen::Vector3d> kept;
+    kept.reserve(n + 8);
+    for (int i = 0; i < n; ++i) {
+        if (vals[i] >= -1e-12) kept.push_back(P.row(i).transpose());
+    }
+    for (int i = 0; i < n; ++i) {
+        for (int j = i + 1; j < n; ++j) {
+            if ((vals[i] >= -1e-12) != (vals[j] >= -1e-12) && std::abs(vals[i] - vals[j]) > 1e-15) {
+                double t = std::clamp(vals[i] / (vals[i] - vals[j]), 0.0, 1.0);
+                kept.push_back((1.0 - t) * P.row(i).transpose() + t * P.row(j).transpose());
+            }
+        }
+    }
+    if (kept.size() < 4) return false;
+    P.resize(kept.size(), 3);
+    for (size_t i = 0; i < kept.size(); ++i) P.row(i) = kept[i].transpose();
+    return true;
+}
+
+std::vector<TileCpp> make_tile_with_domain(
+    const Eigen::Vector3d& c,
+    const Eigen::Vector3d& ex,
+    const Eigen::Vector3d& ey,
+    const Eigen::Vector3d& ez,
+    const TriangulatedDomain2D* dom,
+    double L,
+    double W,
+    double T,
+    double min_area_frac,
+    bool clip_wall
+) {
+    const double hx = 0.5 * L, hy = 0.5 * W;
+    std::vector<Eigen::Vector2d> uv_rect{{-hx, -hy}, {hx, -hy}, {hx, hy}, {-hx, hy}};
+    Eigen::Matrix2d J;
+    J.col(0) = ex.head<2>();
+    J.col(1) = ey.head<2>();
+    double detJ = J.determinant();
+    if (std::abs(detJ) < 1e-12) return {};
+    Eigen::Matrix2d J_inv = J.inverse();
+    const double full_area = L * W;
+
+    struct CandPoly {
+        std::vector<Eigen::Vector2d> uv_ring;
+        std::vector<std::vector<Eigen::Vector2d>> uv_parts;
+        bool is_out_cut = false;
+    };
+    std::vector<CandPoly> cands;
+
+    if (!dom) {
+        cands.push_back({uv_rect, {uv_rect}, false});
+    } else {
+        std::array<Eigen::Vector2d, 4> xy_q;
+        for (int i = 0; i < 4; ++i) xy_q[i] = c.head<2>() + J * uv_rect[i];
+        if (detJ < 0.0) std::swap(xy_q[1], xy_q[3]);
+
+        if (dom->quad_strictly_inside(xy_q)) {
+            cands.push_back({uv_rect, {uv_rect}, false});
+        } else {
+            auto pieces = dom->clip_quad(xy_q);
+            for (const auto& pc : pieces) {
+                std::vector<Eigen::Vector2d> uv_r;
+                uv_r.reserve(pc.outer_xy.size());
+                for (const auto& p2 : pc.outer_xy) uv_r.push_back(J_inv * (p2 - c.head<2>()));
+                double a_uv = signed_area_ring(uv_r);
+                if (a_uv < 0.0) {
+                    std::reverse(uv_r.begin(), uv_r.end());
+                    a_uv = -a_uv;
+                }
+                if (a_uv < min_area_frac * full_area) continue;
+                if (min_caliper_width(pc.outer_xy) < 0.010) continue;
+
+                bool is_c = std::abs(a_uv - full_area) > 5e-5;
+                std::vector<std::vector<Eigen::Vector2d>> uv_pts;
+                if (!is_c) {
+                    uv_pts.push_back(uv_rect);
+                } else {
+                    for (const auto& cxy : pc.convex_parts_xy) {
+                        std::vector<Eigen::Vector2d> cup;
+                        for (const auto& p2 : cxy) cup.push_back(J_inv * (p2 - c.head<2>()));
+                        if (signed_area_ring(cup) < 0.0) std::reverse(cup.begin(), cup.end());
+                        if (cup.size() >= 3) uv_pts.push_back(std::move(cup));
+                    }
+                    if (uv_pts.empty()) uv_pts.push_back(uv_r);
+                }
+                cands.push_back({std::move(uv_r), std::move(uv_pts), is_c});
+            }
+        }
+    }
+
+    std::vector<TileCpp> results;
+    const Eigen::Vector3d ez_floor(0.0, 0.0, 1.0);
+    const Eigen::Vector3d ex_wall(1.0, 0.0, 0.0);
+
+    for (const auto& cp : cands) {
+        Eigen::MatrixXd verts;
+        std::vector<std::vector<int>> faces;
+        prism_from_uv_ring(c, ex, ey, ez, cp.uv_ring, T, verts, faces);
+
+        bool floor_cut = false;
+        if (!clip_polyhedron_halfspace(verts, faces, ez_floor, 0.0, floor_cut)) continue;
+
+        bool wall_cut = false;
+        if (clip_wall && verts.col(0).minCoeff() < -1e-5 && c.x() < 0.25) {
+            if (!clip_polyhedron_halfspace(verts, faces, ex_wall, 0.0, wall_cut)) continue;
+        }
+
+        // Check remaining span >= 12 mm x 10 mm
+        Eigen::VectorXd proj_u = (verts.rowwise() - c.transpose()) * ex;
+        Eigen::VectorXd proj_v = (verts.rowwise() - c.transpose()) * ey;
+        if ((proj_u.maxCoeff() - proj_u.minCoeff()) < 0.012 ||
+            (proj_v.maxCoeff() - proj_v.minCoeff()) < 0.010) {
+            continue;
+        }
+
+        std::vector<Eigen::MatrixXd> parts;
+        if (cp.uv_parts.size() == 1 && !cp.is_out_cut) {
+            parts.push_back(verts);
+        } else {
+            for (const auto& uvp : cp.uv_parts) {
+                Eigen::MatrixXd vp;
+                std::vector<std::vector<int>> fp;
+                prism_from_uv_ring(c, ex, ey, ez, uvp, T, vp, fp);
+                bool dummy = false;
+                if (!clip_polyhedron_halfspace(vp, fp, ez_floor, 0.0, dummy)) continue;
+                if (clip_wall && vp.col(0).minCoeff() < -1e-5 && c.x() < 0.25) {
+                    if (!clip_polyhedron_halfspace(vp, fp, ex_wall, 0.0, dummy)) continue;
+                }
+                if (vp.rows() >= 4) parts.push_back(std::move(vp));
+            }
+            if (parts.empty()) parts.push_back(verts);
+        }
+
+        TileCpp t;
+        t.c = c; t.ex = ex; t.ey = ey; t.ez = ez;
+        t.verts = std::move(verts);
+        t.faces = std::move(faces);
+        t.parts = std::move(parts);
+        t.center = t.verts.colwise().mean().transpose();
+        t.radius = 0.0;
+        for (int i = 0; i < t.verts.rows(); ++i) {
+            t.radius = std::max(t.radius, (t.verts.row(i).transpose() - t.center).norm());
+        }
+        t.is_cut = cp.is_out_cut || floor_cut || wall_cut;
+        t.outline_cut = cp.is_out_cut || wall_cut;
+        t.floor_cut = floor_cut;
+        results.push_back(std::move(t));
+    }
+    return results;
+}
+
+// Trim an outline-cut border tile in 3D against an obstacle tile so d_GJK >= target_gap (zero dropped border tiles!)
+bool bevel_trim_cut_tile_against_obstacle(TileCpp& t, const TileCpp& obs, double target_gap = 0.0055) {
+    if (!t.is_cut) return false;
+    Eigen::Vector3d pt, qo;
+    double d = tile_closest_points_3d(t, obs, pt, qo);
+    if (d >= target_gap - 1e-4) return true;
+
+    Eigen::Vector3d n_sep = (d > 1e-6) ? (pt - qo) : (t.center - obs.center);
+    if (n_sep.dot(t.center - obs.center) < 0.0) n_sep = -n_sep;
+    Eigen::Vector3d n_tan = n_sep - (n_sep.dot(t.ez)) * t.ez;
+    if (n_tan.norm() > 1e-6) n_sep = n_tan.normalized();
+    else n_sep.normalize();
+
+    // Exact support plane of obstacle along n_sep (valid even when d == 0 overlap!)
+    double obs_sup = (obs.verts * n_sep).maxCoeff();
+    double cut_off = obs_sup + target_gap + 0.0004;
+    bool did_cut = false;
+    if (!clip_polyhedron_halfspace(t.verts, t.faces, n_sep, cut_off, did_cut)) return false;
+
+    Eigen::VectorXd proj_u = (t.verts.rowwise() - t.c.transpose()) * t.ex;
+    Eigen::VectorXd proj_v = (t.verts.rowwise() - t.c.transpose()) * t.ey;
+    if ((proj_u.maxCoeff() - proj_u.minCoeff()) < 0.012 ||
+        (proj_v.maxCoeff() - proj_v.minCoeff()) < 0.010) {
+        return false;
+    }
+
+    std::vector<Eigen::MatrixXd> new_parts;
+    for (auto P : t.parts) {
+        if (clip_convex_cloud_halfspace(P, n_sep, cut_off)) {
+            new_parts.push_back(std::move(P));
+        }
+    }
+    if (new_parts.empty()) return false;
+    t.parts = std::move(new_parts);
+    t.center = t.verts.colwise().mean().transpose();
+    t.radius = 0.0;
+    for (int i = 0; i < t.verts.rows(); ++i) {
+        t.radius = std::max(t.radius, (t.verts.row(i).transpose() - t.center).norm());
+    }
+    t.outline_cut = true;
+    t.is_cut = true;
+    return tile_distance_3d(t, obs) >= kJointMin;
+}
+
+// ============================================================================
+// 5. 1D Gaussian Smoothing & Curve Frame Helpers
+// ============================================================================
+Eigen::VectorXd gaussian_smooth_1d(const Eigen::VectorXd& x, double sigma) {
+    const int n = x.size();
+    if (n <= 2 || sigma <= 1e-6) return x;
+    int rad = std::max(1, static_cast<int>(std::ceil(3.0 * sigma)));
+    std::vector<double> kern(2 * rad + 1);
+    double ksum = 0.0;
+    for (int k = -rad; k <= rad; ++k) {
+        kern[k + rad] = std::exp(-0.5 * (k * k) / (sigma * sigma));
+        ksum += kern[k + rad];
+    }
+    for (double& v : kern) v /= ksum;
+
+    Eigen::VectorXd out(n);
+    for (int i = 0; i < n; ++i) {
+        double acc = 0.0;
+        for (int k = -rad; k <= rad; ++k) {
+            int j = std::clamp(i + k, 0, n - 1);
+            acc += kern[k + rad] * x[j];
+        }
+        out[i] = acc;
+    }
+    return out;
+}
+
+struct CurveFrames3D {
+    Eigen::VectorXd s_3d;
+    Eigen::MatrixXd c;
+    Eigen::MatrixXd ex;
+    Eigen::MatrixXd ey;
+    Eigen::MatrixXd ez;
+};
+
+CurveFrames3D precompute_curve_frames_surf(
+    const SmoothOffsetGridCpp& surf,
+    const Eigen::MatrixXd& xy_arr,
+    const Eigen::MatrixXd& tang_arr,
+    const Eigen::VectorXd* shift_arr = nullptr
+) {
+    const int n = xy_arr.rows();
+    CurveFrames3D out;
+    out.c.resize(n, 3);
+    out.ex.resize(n, 3);
+    out.ey.resize(n, 3);
+    out.ez.resize(n, 3);
+    out.s_3d.resize(n);
+
+    for (int i = 0; i < n; ++i) {
+        Eigen::Vector3d pt, ez;
+        surf.eval_point_and_normal(xy_arr(i, 0), xy_arr(i, 1), pt, ez);
+        Eigen::Vector2d tg = tang_arr.row(i).head<2>();
+        Eigen::Vector3d ex(tg.x(), tg.y(), -(ez.x() * tg.x() + ez.y() * tg.y()) / std::max(ez.z(), 1e-6));
+        ex.normalize();
+        Eigen::Vector3d ey = ez.cross(ex).normalized();
+
+        if (shift_arr && shift_arr->size() == n && std::abs((*shift_arr)[i]) > 1e-9) {
+            Eigen::Vector2d xy_sh = xy_arr.row(i).head<2>().transpose() + (*shift_arr)[i] * ey.head<2>();
+            surf.eval_point_and_normal(xy_sh.x(), xy_sh.y(), pt, ez);
+            ex = Eigen::Vector3d(tg.x(), tg.y(), -(ez.x() * tg.x() + ez.y() * tg.y()) / std::max(ez.z(), 1e-6)).normalized();
+            ey = ez.cross(ex).normalized();
+        }
+        out.c.row(i) = pt.transpose();
+        out.ex.row(i) = ex.transpose();
+        out.ey.row(i) = ey.transpose();
+        out.ez.row(i) = ez.transpose();
+        out.s_3d[i] = (i == 0) ? 0.0 : (out.s_3d[i - 1] + (pt - out.c.row(i - 1).transpose()).norm());
+    }
+    return out;
+}
+
+void interp_frame_3d(
+    const CurveFrames3D& fr,
+    double s_val,
+    Eigen::Vector3d& c,
+    Eigen::Vector3d& ex,
+    Eigen::Vector3d& ey,
+    Eigen::Vector3d& ez
+) {
+    const int n = fr.s_3d.size();
+    if (s_val <= fr.s_3d[0]) {
+        c = fr.c.row(0); ex = fr.ex.row(0); ey = fr.ey.row(0); ez = fr.ez.row(0);
+        return;
+    }
+    if (s_val >= fr.s_3d[n - 1]) {
+        c = fr.c.row(n - 1); ex = fr.ex.row(n - 1); ey = fr.ey.row(n - 1); ez = fr.ez.row(n - 1);
+        return;
+    }
+    auto it = std::upper_bound(fr.s_3d.data(), fr.s_3d.data() + n, s_val);
+    int idx = std::clamp(static_cast<int>(it - fr.s_3d.data()) - 1, 0, n - 2);
+    double ds = fr.s_3d[idx + 1] - fr.s_3d[idx];
+    double w = (ds > 1e-15) ? ((s_val - fr.s_3d[idx]) / ds) : 0.0;
+    c = (1.0 - w) * fr.c.row(idx).transpose() + w * fr.c.row(idx + 1).transpose();
+    ez = ((1.0 - w) * fr.ez.row(idx).transpose() + w * fr.ez.row(idx + 1).transpose()).normalized();
+    ex = (1.0 - w) * fr.ex.row(idx).transpose() + w * fr.ex.row(idx + 1).transpose();
+    ex = (ex - ex.dot(ez) * ez).normalized();
+    ey = ez.cross(ex).normalized();
+}
+
+bool resample_and_extend_polyline_2d(
+    const Eigen::MatrixXd& pts_in,
+    double ds,
+    double ext,
+    double smooth_sigma,
+    Eigen::VectorXd& s_arc,
+    Eigen::MatrixXd& full_xy,
+    Eigen::MatrixXd& tang
+) {
+    std::vector<Eigen::Vector2d> pts;
+    pts.reserve(pts_in.rows());
+    for (int i = 0; i < pts_in.rows(); ++i) {
+        Eigen::Vector2d p = pts_in.row(i).head<2>();
+        if (pts.empty() || (p - pts.back()).norm() > 1e-6) pts.push_back(p);
+    }
+    if (pts.size() < 2) return false;
+
+    std::vector<double> s_raw(pts.size(), 0.0);
+    for (size_t i = 1; i < pts.size(); ++i) s_raw[i] = s_raw[i - 1] + (pts[i] - pts[i - 1]).norm();
+    if (s_raw.back() < 1e-4) return false;
+
+    int n_in = std::max(2, static_cast<int>(std::floor(s_raw.back() / ds)) + 1);
+    Eigen::VectorXd xs(n_in), ys(n_in);
+    for (int i = 0; i < n_in; ++i) {
+        double sv = (i == n_in - 1) ? s_raw.back() : (i * ds);
+        auto it = std::upper_bound(s_raw.begin(), s_raw.end(), sv);
+        size_t idx = std::min(static_cast<size_t>(std::max<ptrdiff_t>(0, it - s_raw.begin() - 1)), pts.size() - 2);
+        double seg = s_raw[idx + 1] - s_raw[idx];
+        double w = (seg > 1e-15) ? ((sv - s_raw[idx]) / seg) : 0.0;
+        Eigen::Vector2d p = (1.0 - w) * pts[idx] + w * pts[idx + 1];
+        xs[i] = p.x();
+        ys[i] = p.y();
+    }
+    if (n_in >= 7 && smooth_sigma > 0.0) {
+        xs = gaussian_smooth_1d(xs, smooth_sigma);
+        ys = gaussian_smooth_1d(ys, smooth_sigma);
+    }
+
+    int k_span = std::min(n_in - 1, 8);
+    Eigen::Vector2d t_start(xs[k_span] - xs[0], ys[k_span] - ys[0]);
+    t_start /= std::max(t_start.norm(), 1e-12);
+    Eigen::Vector2d t_end(xs[n_in - 1] - xs[n_in - 1 - k_span], ys[n_in - 1] - ys[n_in - 1 - k_span]);
+    t_end /= std::max(t_end.norm(), 1e-12);
+
+    int n_ext = static_cast<int>(std::floor(ext / ds));
+    const int n_tot = 2 * n_ext + n_in;
+    full_xy.resize(n_tot, 2);
+    Eigen::Vector2d p0(xs[0], ys[0]), p1(xs[n_in - 1], ys[n_in - 1]);
+    for (int i = 0; i < n_ext; ++i) {
+        full_xy.row(i) = (p0 - (n_ext - i) * ds * t_start).transpose();
+    }
+    for (int i = 0; i < n_in; ++i) {
+        full_xy(n_ext + i, 0) = xs[i];
+        full_xy(n_ext + i, 1) = ys[i];
+    }
+    for (int i = 0; i < n_ext; ++i) {
+        full_xy.row(n_ext + n_in + i) = (p1 + (i + 1) * ds * t_end).transpose();
+    }
+
+    s_arc.resize(n_tot);
+    s_arc[0] = 0.0;
+    for (int i = 1; i < n_tot; ++i) {
+        s_arc[i] = s_arc[i - 1] + (full_xy.row(i) - full_xy.row(i - 1)).norm();
+    }
+    tang.resize(n_tot, 2);
+    for (int i = 0; i < n_tot; ++i) {
+        int a = std::max(0, i - 1), b = std::min(n_tot - 1, i + 1);
+        Eigen::Vector2d tg = (full_xy.row(b) - full_xy.row(a)).transpose();
+        tang.row(i) = (tg / std::max(tg.norm(), 1e-12)).transpose();
+    }
+    return true;
+}
+
+void center_between_curves_2d(
+    Eigen::MatrixXd& xy_mid,
+    Eigen::MatrixXd& tang_mid,
+    const std::vector<Eigen::MatrixXd>& lo_curves,
+    const std::vector<Eigen::MatrixXd>& hi_curves
+) {
+    std::vector<Eigen::Vector2d> lo_pts, hi_pts;
+    for (const auto& c : lo_curves)
+        for (int i = 0; i < c.rows(); ++i) lo_pts.push_back(c.row(i).head<2>());
+    for (const auto& c : hi_curves)
+        for (int i = 0; i < c.rows(); ++i) hi_pts.push_back(c.row(i).head<2>());
+    if (lo_pts.size() < 3 || hi_pts.size() < 3) return;
+
+    const int n = xy_mid.rows();
+    Eigen::VectorXd corr_n = Eigen::VectorXd::Zero(n);
+    Eigen::VectorXd valid_f = Eigen::VectorXd::Zero(n);
+    int n_valid = 0;
+
+    for (int i = 0; i < n; ++i) {
+        Eigen::Vector2d p = xy_mid.row(i).transpose();
+        double d_lo2 = std::numeric_limits<double>::infinity();
+        Eigen::Vector2d best_lo = p;
+        for (const auto& q : lo_pts) {
+            double d2 = (p - q).squaredNorm();
+            if (d2 < d_lo2) { d_lo2 = d2; best_lo = q; }
+        }
+        double d_hi2 = std::numeric_limits<double>::infinity();
+        Eigen::Vector2d best_hi = p;
+        for (const auto& q : hi_pts) {
+            double d2 = (p - q).squaredNorm();
+            if (d2 < d_hi2) { d_hi2 = d2; best_hi = q; }
+        }
+        if (d_lo2 < 0.065 * 0.065 && d_hi2 < 0.065 * 0.065) {
+            Eigen::Vector2d n_mid(-tang_mid(i, 1), tang_mid(i, 0));
+            Eigen::Vector2d diff = 0.5 * (best_lo + best_hi) - p;
+            corr_n[i] = std::clamp(diff.dot(n_mid), -0.008, 0.008);
+            valid_f[i] = 1.0;
+            ++n_valid;
+        }
+    }
+    if (n_valid < 5) return;
+
+    Eigen::VectorXd w_sm = gaussian_smooth_1d(valid_f, 8.0).cwiseMin(1.0);
+    Eigen::VectorXd c_sm = gaussian_smooth_1d(corr_n, 8.0).cwiseProduct(w_sm);
+    for (int i = 0; i < n; ++i) {
+        Eigen::Vector2d n_mid(-tang_mid(i, 1), tang_mid(i, 0));
+        xy_mid.row(i) += (c_sm[i] * n_mid).transpose();
+    }
+    for (int i = 0; i < n; ++i) {
+        int a = std::max(0, i - 1), b = std::min(n - 1, i + 1);
+        Eigen::Vector2d tg = (xy_mid.row(b) - xy_mid.row(a)).transpose();
+        tang_mid.row(i) = (tg / std::max(tg.norm(), 1e-12)).transpose();
+    }
+}
+
+std::vector<TileCpp> march_branch_tiles_cpp(
+    const SmoothOffsetGridCpp& surf,
+    const Eigen::MatrixXd& xy_c,
+    const Eigen::MatrixXd& tang_c,
+    double s_seed_in,
+    const TriangulatedDomain2D& dom,
+    const Eigen::VectorXd* shift_arr
+) {
+    CurveFrames3D frames = precompute_curve_frames_surf(surf, xy_c, tang_c, shift_arr);
+    const double s_end = frames.s_3d[frames.s_3d.size() - 1];
+    if (s_end < 0.04) return {};
+    const double s_seed = std::clamp(s_seed_in, 0.01, s_end - 0.01);
+
+    struct Station {
+        double s;
+        Eigen::Vector3d c, ex, ey, ez;
+    };
+
+    Eigen::Vector3d c0, ex0, ey0, ez0;
+    interp_frame_3d(frames, s_seed, c0, ex0, ey0, ez0);
+    Eigen::MatrixXd box0 = box_corners_3d(c0, ex0, ey0, ez0);
+
+    std::vector<Station> fwd_stations{{s_seed, c0, ex0, ey0, ez0}};
+    double s_cur = s_seed;
+    Eigen::MatrixXd prev_box = box0;
+    Eigen::Vector3d prev_ex = ex0, prev_ez = ez0;
+
+    while (s_cur + kTileL + 0.0045 < s_end) {
+        double lo = s_cur + kTileL + 0.0045;
+        double hi = std::min(s_cur + kTileL + 0.050, s_end);
+        Eigen::Vector3d c_pr, ex_pr, ey_pr, ez_pr;
+        interp_frame_3d(frames, std::min(s_cur + kTileL, s_end), c_pr, ex_pr, ey_pr, ez_pr);
+        double j_tgt = kJoint + (((ez_pr - prev_ez).dot(prev_ex) < -0.010) ? 0.0015 : 0.0);
+        for (int it = 0; it < 10; ++it) {
+            double mid = 0.5 * (lo + hi);
+            Eigen::Vector3d cm, exm, eym, ezm;
+            interp_frame_3d(frames, mid, cm, exm, eym, ezm);
+            Eigen::MatrixXd bm = box_corners_3d(cm, exm, eym, ezm);
+            if (gjk_distance_3d(prev_box, bm) < j_tgt) lo = mid;
+            else hi = mid;
+        }
+        s_cur = hi;
+        Eigen::Vector3d cc, exc, eyc, ezc;
+        interp_frame_3d(frames, s_cur, cc, exc, eyc, ezc);
+        prev_box = box_corners_3d(cc, exc, eyc, ezc);
+        fwd_stations.push_back({s_cur, cc, exc, eyc, ezc});
+        prev_ex = exc; prev_ez = ezc;
+    }
+
+    std::vector<Station> back_stations;
+    s_cur = s_seed;
+    prev_box = box0;
+    prev_ex = ex0; prev_ez = ez0;
+    while (s_cur - (kTileL + 0.0045) > 0.0) {
+        double hi = s_cur - (kTileL + 0.0045);
+        double lo = std::max(s_cur - (kTileL + 0.050), 0.0);
+        Eigen::Vector3d c_pr, ex_pr, ey_pr, ez_pr;
+        interp_frame_3d(frames, std::max(s_cur - kTileL, 0.0), c_pr, ex_pr, ey_pr, ez_pr);
+        double j_tgt = kJoint + (((prev_ez - ez_pr).dot(prev_ex) < -0.010) ? 0.0015 : 0.0);
+        for (int it = 0; it < 10; ++it) {
+            double mid = 0.5 * (lo + hi);
+            Eigen::Vector3d cm, exm, eym, ezm;
+            interp_frame_3d(frames, mid, cm, exm, eym, ezm);
+            Eigen::MatrixXd bm = box_corners_3d(cm, exm, eym, ezm);
+            if (gjk_distance_3d(prev_box, bm) < j_tgt) hi = mid;
+            else lo = mid;
+        }
+        s_cur = lo;
+        Eigen::Vector3d cc, exc, eyc, ezc;
+        interp_frame_3d(frames, s_cur, cc, exc, eyc, ezc);
+        prev_box = box_corners_3d(cc, exc, eyc, ezc);
+        back_stations.push_back({s_cur, cc, exc, eyc, ezc});
+        prev_ex = exc; prev_ez = ezc;
+    }
+
+    std::reverse(back_stations.begin(), back_stations.end());
+    back_stations.insert(back_stations.end(), fwd_stations.begin(), fwd_stations.end());
+
+    std::vector<TileCpp> branch_tiles;
+    branch_tiles.reserve(back_stations.size());
+    for (const auto& st : back_stations) {
+        auto made = make_tile_with_domain(st.c, st.ex, st.ey, st.ez, &dom, kTileL, kTileW, kTileT, 0.06, true);
+        for (auto& t : made) {
+            // Check against immediate neighbours along the same branch (in case a reflex boundary splits a tile)
+            bool ok = true;
+            for (int k = std::max(0, static_cast<int>(branch_tiles.size()) - 3); k < static_cast<int>(branch_tiles.size()); ++k) {
+                if (tile_distance_3d(t, branch_tiles[k]) < kJointMin) {
+                    if (t.is_cut && bevel_trim_cut_tile_against_obstacle(t, branch_tiles[k], 0.0056)) continue;
+                    ok = false;
+                    break;
+                }
+            }
+            if (!ok) continue;
+            t.s_course = st.s;
+            branch_tiles.push_back(std::move(t));
+        }
+    }
+    return branch_tiles;
+}
+
+} // namespace
+
+// ============================================================================
+// Public API Implementations
+// ============================================================================
+double gjk_distance_3d(const Eigen::MatrixXd& P, const Eigen::MatrixXd& Q) {
+    Eigen::Vector3d pa, qb;
+    return gjk_closest_points_3d(P, Q, pa, qb);
+}
+
+double tile_distance_3d(const TileCpp& a, const TileCpp& b) {
+    Eigen::Vector3d pa, qb;
+    return tile_closest_points_3d(a, b, pa, qb);
+}
+
+double SmoothOffsetGridCpp::h_at(double x, double y) const {
+    if (nx < 2 || ny < 2 || lift_grid.size() == 0) return h_base;
+    double fx = std::clamp((x - x0) / dx, 0.0, static_cast<double>(nx - 1) - 1e-9);
+    double fy = std::clamp((y - y0) / dy, 0.0, static_cast<double>(ny - 1) - 1e-9);
+    int ix = static_cast<int>(fx), iy = static_cast<int>(fy);
+    double wx = fx - ix, wy = fy - iy;
+    double l00 = lift_grid(ix, iy), l10 = lift_grid(ix + 1, iy);
+    double l01 = lift_grid(ix, iy + 1), l11 = lift_grid(ix + 1, iy + 1);
+    double lift = (1.0 - wx) * ((1.0 - wy) * l00 + wy * l01) + wx * ((1.0 - wy) * l10 + wy * l11);
+    return h_base + lift;
+}
+
+void SmoothOffsetGridCpp::eval_point_and_normal(double x, double y, Eigen::Vector3d& pt, Eigen::Vector3d& nrm) const {
+    double h = h_at(x, y);
+    shell->offset_single(x, y, h, pt, nrm);
+}
+
+Eigen::MatrixXd SmoothOffsetGridCpp::offset_point(const Eigen::MatrixXd& xy) const {
+    Eigen::MatrixXd out(xy.rows(), 3);
+    for (int i = 0; i < xy.rows(); ++i) {
+        Eigen::Vector3d pt, nrm;
+        eval_point_and_normal(xy(i, 0), xy(i, 1), pt, nrm);
+        out.row(i) = pt.transpose();
+    }
+    return out;
+}
+
+Eigen::MatrixXd SmoothOffsetGridCpp::offset_normal(const Eigen::MatrixXd& xy) const {
+    Eigen::MatrixXd out(xy.rows(), 3);
+    for (int i = 0; i < xy.rows(); ++i) {
+        Eigen::Vector3d pt, nrm;
+        eval_point_and_normal(xy(i, 0), xy(i, 1), pt, nrm);
+        out.row(i) = nrm.transpose();
+    }
+    return out;
+}
+
+SmoothOffsetGridCpp SmoothOffsetGridCpp::build_cleared(
+    const SmoothShellCpp& shell,
+    double h_nominal,
+    const std::vector<TileCpp>& lower_tiles,
+    double x_min, double x_max, double y_min, double y_max,
+    double min_bed
+) {
+    SmoothOffsetGridCpp g(&shell, h_nominal);
+    if (lower_tiles.empty()) return g;
+
+    g.dx = 0.035;
+    g.dy = 0.035;
+    g.x0 = x_min - 0.38;
+    g.y0 = y_min - 0.38;
+    g.nx = static_cast<int>(std::ceil((x_max + 0.38 - g.x0) / g.dx)) + 1;
+    g.ny = static_cast<int>(std::ceil((y_max + 0.38 - g.y0) / g.dy)) + 1;
+    Eigen::MatrixXd raw_lift = Eigen::MatrixXd::Zero(g.nx, g.ny);
+
+    SpatialGrid3D sgrid(&lower_tiles, 0.16);
+    std::vector<int> near_idxs;
+
+    // 8-gon disk of radius 0.084 m strictly bounds any 140x65x20 mm tile in any tangent orientation
+    std::vector<Eigen::Vector2d> oct_uv(8);
+    const double r_disk = 0.084;
+    for (int k = 0; k < 8; ++k) {
+        double ang = k * (M_PI / 4.0);
+        oct_uv[k] = Eigen::Vector2d(r_disk * std::cos(ang), r_disk * std::sin(ang));
+    }
+
+    auto make_oct_cloud = [&](const Eigen::Vector3d& c, const Eigen::Vector3d& ex,
+                              const Eigen::Vector3d& ey, const Eigen::Vector3d& ez) {
+        Eigen::MatrixXd P(16, 3);
+        for (int k = 0; k < 8; ++k) {
+            Eigen::Vector3d mid = c + oct_uv[k].x() * ex + oct_uv[k].y() * ey;
+            P.row(k) = (mid - (0.5 * kTileT) * ez).transpose();
+            P.row(k + 8) = (mid + (0.5 * kTileT) * ez).transpose();
+        }
+        return P;
+    };
+
+    for (int ix = 0; ix < g.nx; ++ix) {
+        double x = g.x0 + ix * g.dx;
+        for (int iy = 0; iy < g.ny; ++iy) {
+            double y = g.y0 + iy * g.dy;
+            Eigen::Vector3d pt0, ez0;
+            shell.offset_single(x, y, h_nominal, pt0, ez0);
+            sgrid.query_ball(pt0, 0.25, near_idxs);
+            if (near_idxs.empty()) continue;
+
+            Eigen::Vector3d ex0(1.0, 0.0, -ez0.x() / std::max(ez0.z(), 1e-6));
+            ex0.normalize();
+            Eigen::Vector3d ey0 = ez0.cross(ex0).normalized();
+
+            Eigen::MatrixXd P0 = make_oct_cloud(pt0, ex0, ey0, ez0);
+            double d0 = std::numeric_limits<double>::infinity();
+            for (int ti : near_idxs) {
+                for (const auto& Q : lower_tiles[ti].parts) {
+                    d0 = std::min(d0, gjk_distance_3d(P0, Q));
+                }
+            }
+            if (d0 < min_bed) {
+                double lo = 0.0, hi = 0.130;
+                for (int it = 0; it < 12; ++it) {
+                    double mid = 0.5 * (lo + hi);
+                    Eigen::Vector3d ptm, ezm;
+                    shell.offset_single(x, y, h_nominal + mid, ptm, ezm);
+                    sgrid.query_ball(ptm, 0.25, near_idxs);
+                    Eigen::Vector3d exm(1.0, 0.0, -ezm.x() / std::max(ezm.z(), 1e-6));
+                    exm.normalize();
+                    Eigen::Vector3d eym = ezm.cross(exm).normalized();
+                    Eigen::MatrixXd Pm = make_oct_cloud(ptm, exm, eym, ezm);
+                    double dm = std::numeric_limits<double>::infinity();
+                    for (int ti : near_idxs) {
+                        for (const auto& Q : lower_tiles[ti].parts) {
+                            dm = std::min(dm, gjk_distance_3d(Pm, Q));
+                        }
+                    }
+                    if (dm < min_bed) lo = mid;
+                    else hi = mid;
+                }
+                raw_lift(ix, iy) = hi;
+            }
+        }
+    }
+
+    // Max-dilate by 3 cells (10.5 cm > tile half-diagonal!) then smooth with separable Gaussian,
+    // taking elementwise max with dilated lift so bilinear interpolation NEVER dips below required lift!
+    Eigen::MatrixXd dil = raw_lift;
+    for (int ix = 0; ix < g.nx; ++ix) {
+        for (int iy = 0; iy < g.ny; ++iy) {
+            double mx = raw_lift(ix, iy);
+            for (int dx_i = -3; dx_i <= 3; ++dx_i) {
+                for (int dy_i = -3; dy_i <= 3; ++dy_i) {
+                    int jx = std::clamp(ix + dx_i, 0, g.nx - 1);
+                    int jy = std::clamp(iy + dy_i, 0, g.ny - 1);
+                    mx = std::max(mx, raw_lift(jx, jy));
+                }
+            }
+            dil(ix, iy) = mx;
+        }
+    }
+
+    Eigen::MatrixXd sm = dil;
+    for (int pass = 0; pass < 3; ++pass) {
+        for (int ix = 0; ix < g.nx; ++ix) {
+            Eigen::VectorXd row = sm.row(ix).transpose();
+            sm.row(ix) = gaussian_smooth_1d(row, 3.5).transpose();
+        }
+        for (int iy = 0; iy < g.ny; ++iy) {
+            sm.col(iy) = gaussian_smooth_1d(sm.col(iy), 3.5);
+        }
+        sm = sm.cwiseMax(dil);
+    }
+    g.lift_grid = sm;
+    return g;
+}
+
+std::vector<TileCpp> make_tile_cpp(
+    const Eigen::Vector3d& c,
+    const Eigen::Vector3d& ex,
+    const Eigen::Vector3d& ey,
+    const Eigen::Vector3d& ez,
+    const std::vector<PolyWithHoles2D>& domain_polys,
+    double L, double W, double T, double min_area_frac, bool clip_wall
+) {
+    if (domain_polys.empty()) {
+        return make_tile_with_domain(c, ex, ey, ez, nullptr, L, W, T, min_area_frac, clip_wall);
+    }
+    TriangulatedDomain2D dom(domain_polys);
+    return make_tile_with_domain(c, ex, ey, ez, &dom, L, W, T, min_area_frac, clip_wall);
+}
+
+std::vector<TileCpp> tile_rib_chain_layer1_cpp(
+    const SmoothShellCpp& shell,
+    double h_off,
+    const Eigen::MatrixXd& xy_uni,
+    const Eigen::MatrixXd& tang_uni,
+    const std::vector<PolyWithHoles2D>& domain_polys,
+    const std::vector<TileCpp>& prior_tiles,
+    int chain_id
+) {
+    SmoothOffsetGridCpp surf(&shell, h_off);
+    TriangulatedDomain2D dom(domain_polys);
+    SpatialGrid3D prior_grid(&prior_tiles, 0.16);
+    std::vector<int> near_idxs;
+
+    CurveFrames3D frames = precompute_curve_frames_surf(surf, xy_uni, tang_uni);
+    const double s_end = frames.s_3d[frames.s_3d.size() - 1];
+    double s_cur = 0.04;
+    bool has_prev = false;
+    Eigen::MatrixXd prev_whole;
+    std::vector<TileCpp> chain_tiles;
+    const std::string gname = "rib_chain_" + std::to_string(chain_id);
+
+    while (s_cur <= s_end - 0.03) {
+        if (has_prev) {
+            double lo = s_cur + kTileW + 0.0045;
+            double hi = std::min(s_cur + kTileW + 0.048, s_end);
+            if (lo >= s_end - 0.02) break;
+            for (int it = 0; it < 10; ++it) {
+                double mid = 0.5 * (lo + hi);
+                Eigen::Vector3d cm, exm, eym, ezm;
+                interp_frame_3d(frames, mid, cm, exm, eym, ezm);
+                Eigen::MatrixXd cand = box_corners_3d(cm, exm, eym, ezm, kTileW, kTileL, kTileT);
+                if (gjk_distance_3d(prev_whole, cand) < kJoint) lo = mid;
+                else hi = mid;
+            }
+            s_cur = hi;
+        }
+
+        Eigen::Vector3d c, ex, ey, ez;
+        interp_frame_3d(frames, s_cur, c, ex, ey, ez);
+        prev_whole = box_corners_3d(c, ex, ey, ez, kTileW, kTileL, kTileT);
+        has_prev = true;
+
+        auto made = make_tile_with_domain(c, ex, ey, ez, &dom, kTileW, kTileL, kTileT, 0.06, true);
+        for (auto& t : made) {
+            prior_grid.query_ball(t.center, t.radius + 0.13, near_idxs);
+            bool ok = true;
+            for (int ii : near_idxs) {
+                if (tile_distance_3d(t, prior_tiles[ii]) < kJointMin) {
+                    if (t.is_cut && bevel_trim_cut_tile_against_obstacle(t, prior_tiles[ii], 0.0056)) continue;
+                    ok = false;
+                    break;
+                }
+            }
+            if (!ok) continue;
+            for (int k = std::max(0, static_cast<int>(chain_tiles.size()) - 3); k < static_cast<int>(chain_tiles.size()); ++k) {
+                if (tile_distance_3d(t, chain_tiles[k]) < kJointMin) { ok = false; break; }
+            }
+            if (!ok) continue;
+            t.layer = 1;
+            t.group = gname;
+            chain_tiles.push_back(std::move(t));
+        }
+    }
+    return chain_tiles;
+}
+
+std::vector<TileCpp> tile_rib_chain_layer2_cpp(
+    const SmoothOffsetGridCpp& surf,
+    const Eigen::MatrixXd& xy_uni,
+    const Eigen::MatrixXd& tang_uni,
+    const std::vector<PolyWithHoles2D>& domain_polys,
+    const std::vector<TileCpp>& prior_tiles,
+    int chain_id
+) {
+    TriangulatedDomain2D dom(domain_polys);
+    SpatialGrid3D prior_grid(&prior_tiles, 0.16);
+    std::vector<int> near_idxs;
+
+    const double lat_mag = 0.5 * (kTileW + 0.0085);
+    const double lats[2] = {+lat_mag, -lat_mag};
+    const double shifts[2] = {0.0, 0.5 * (kTileL + kJoint)};
+    const std::string gname = "rib2_chain_" + std::to_string(chain_id);
+
+    std::vector<TileCpp> row_placed[2];
+    for (int r = 0; r < 2; ++r) {
+        Eigen::VectorXd lat_vec = Eigen::VectorXd::Constant(xy_uni.rows(), lats[r]);
+        CurveFrames3D frames = precompute_curve_frames_surf(surf, xy_uni, tang_uni, &lat_vec);
+        const double s_end = frames.s_3d[frames.s_3d.size() - 1];
+        double s_cur = 0.04 + shifts[r];
+        bool has_prev = false;
+        Eigen::MatrixXd prev_whole;
+
+        while (s_cur <= s_end - 0.03) {
+            if (has_prev) {
+                double lo = s_cur + kTileL + 0.0045;
+                double hi = std::min(s_cur + kTileL + 0.055, s_end);
+                if (lo >= s_end - 0.02) break;
+                for (int it = 0; it < 10; ++it) {
+                    double mid = 0.5 * (lo + hi);
+                    Eigen::Vector3d cm, exm, eym, ezm;
+                    interp_frame_3d(frames, mid, cm, exm, eym, ezm);
+                    Eigen::MatrixXd cand = box_corners_3d(cm, exm, eym, ezm, kTileL, kTileW, kTileT);
+                    if (gjk_distance_3d(prev_whole, cand) < kJoint) lo = mid;
+                    else hi = mid;
+                }
+                s_cur = hi;
+            }
+
+            Eigen::Vector3d c, ex, ey, ez;
+            interp_frame_3d(frames, s_cur, c, ex, ey, ez);
+            prev_whole = box_corners_3d(c, ex, ey, ez, kTileL, kTileW, kTileT);
+            has_prev = true;
+
+            if (r == 1 && !row_placed[0].empty()) {
+                double d_sib = std::numeric_limits<double>::infinity();
+                for (const auto& st : row_placed[0]) {
+                    if ((st.center - c).norm() < 0.21) {
+                        d_sib = std::min(d_sib, gjk_distance_3d(st.verts, prev_whole));
+                    }
+                }
+                if (d_sib < kJointMin + 0.0008) {
+                    double extra = (kJointMin + 0.0012) - d_sib;
+                    c -= extra * ey;
+                    prev_whole = box_corners_3d(c, ex, ey, ez, kTileL, kTileW, kTileT);
+                }
+            }
+
+            auto made = make_tile_with_domain(c, ex, ey, ez, &dom, kTileL, kTileW, kTileT, 0.06, true);
+            for (auto& t : made) {
+                prior_grid.query_ball(t.center, t.radius + 0.13, near_idxs);
+                bool ok = true;
+                for (int ii : near_idxs) {
+                    if (tile_distance_3d(t, prior_tiles[ii]) < kJointMin) {
+                        if (t.is_cut && bevel_trim_cut_tile_against_obstacle(t, prior_tiles[ii], 0.0056)) continue;
+                        ok = false;
+                        break;
+                    }
+                }
+                if (!ok) continue;
+                for (int k = std::max(0, static_cast<int>(row_placed[r].size()) - 3); k < static_cast<int>(row_placed[r].size()); ++k) {
+                    if (tile_distance_3d(t, row_placed[r][k]) < kJointMin) { ok = false; break; }
+                }
+                if (!ok) continue;
+                if (r == 1) {
+                    for (const auto& st : row_placed[0]) {
+                        if ((st.center - t.center).norm() < 0.21 && tile_distance_3d(t, st) < kJointMin) {
+                            if (t.is_cut && bevel_trim_cut_tile_against_obstacle(t, st, 0.0056)) continue;
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                if (!ok) continue;
+                t.layer = 2;
+                t.group = gname;
+                row_placed[r].push_back(std::move(t));
+            }
+        }
+    }
+
+    std::vector<TileCpp> out = std::move(row_placed[0]);
+    out.insert(out.end(), std::make_move_iterator(row_placed[1].begin()), std::make_move_iterator(row_placed[1].end()));
+    return out;
+}
+
+std::vector<TileCpp> tile_field_domain_cpp(
+    const SmoothOffsetGridCpp& surf,
+    const Eigen::MatrixXd& V_mesh,
+    const Eigen::MatrixXi& F_mesh,
+    const SignedHeatFieldCpp& field,
+    const std::vector<PolyWithHoles2D>& domain_polys,
+    const std::vector<TileCpp>& hard_obstacles,
+    int layer_id,
+    const std::string& group_name
+) {
+    TriangulatedDomain2D dom(domain_polys);
+    if (dom.tris.empty()) return {};
+
+    SpatialGrid3D obs_grid(&hard_obstacles, 0.16);
+    std::vector<int> near_idxs;
+
+    // Use 75th percentile of |grad phi| so baseline scalar band width is >= 71.5 mm almost everywhere
+    std::vector<double> gnorms(field.grad_norm.data(), field.grad_norm.data() + field.grad_norm.size());
+    std::sort(gnorms.begin(), gnorms.end());
+    const double gn_ref = gnorms.empty() ? 1.0 : gnorms[static_cast<size_t>(0.72 * (gnorms.size() - 1))];
+    const double gn_med = gnorms.empty() ? 1.0 : gnorms[gnorms.size() / 2];
+    const double pitch_phi = (kTileW + kJoint + 0.0010) * gn_ref;
+    const double phi_max = field.phi.maxCoeff();
+
+    Eigen::Vector2d g_mean2 = field.G.leftCols<2>().colwise().mean().transpose();
+
+    double c_cur = -1.6 * pitch_phi;
+    const double c_end = phi_max + 1.6 * pitch_phi;
+
+    std::vector<TileCpp> all_tiles;
+    all_tiles.reserve(1200);
+    std::vector<TileCpp> prev_course_tiles;
+    int course_idx = 0;
+
+    std::vector<Eigen::Vector2d> shift_pts;
+    std::vector<double> shift_vals;
+
+    auto extract_shifted_extremity = [&](double ref_lv, double target_mid) {
+        auto base_curves = extract_course_curves_cpp(V_mesh, F_mesh, field.phi, ref_lv, field.G, field.N_f);
+        double delta_s = (target_mid - ref_lv) / std::max(gn_med, 0.80);
+        std::vector<Eigen::MatrixXd> out_c;
+        for (const auto& bc : base_curves) {
+            const int m = bc.rows();
+            if (m < 3) continue;
+            Eigen::MatrixXd t2(m, 2);
+            for (int i = 0; i < m; ++i) {
+                int a = std::max(0, i - 1), b = std::min(m - 1, i + 1);
+                Eigen::Vector2d tg = (bc.row(b).head<2>() - bc.row(a).head<2>()).transpose();
+                t2.row(i) = (tg / std::max(tg.norm(), 1e-12)).transpose();
+            }
+            Eigen::MatrixXd n2_up(m, 2);
+            n2_up.col(0) = -t2.col(1);
+            n2_up.col(1) = t2.col(0);
+            if (n2_up.colwise().mean().dot(g_mean2) < 0.0) n2_up = -n2_up;
+
+            Eigen::MatrixXd shifted(m, 3);
+            shifted.leftCols<2>() = bc.leftCols<2>() + delta_s * n2_up;
+            shifted.col(2) = bc.col(2);
+            out_c.push_back(std::move(shifted));
+        }
+        return out_c;
+    };
+
+    while (c_cur < c_end) {
+        double c_lo = c_cur;
+        double c_hi = c_lo + pitch_phi;
+        double c_mid = 0.5 * (c_lo + c_hi);
+
+        std::vector<Eigen::MatrixXd> mu_raw, lo_raw, hi_raw;
+        if (c_mid < 0.02 * pitch_phi) {
+            mu_raw = extract_shifted_extremity(0.15 * pitch_phi, c_mid);
+        } else if (c_mid > phi_max - 0.02 * pitch_phi) {
+            mu_raw = extract_shifted_extremity(phi_max - 0.15 * pitch_phi, c_mid);
+        } else {
+            mu_raw = extract_course_curves_cpp(V_mesh, F_mesh, field.phi, c_mid, field.G, field.N_f);
+            lo_raw = extract_course_curves_cpp(V_mesh, F_mesh, field.phi, std::max(c_lo, 1e-4), field.G, field.N_f);
+            hi_raw = extract_course_curves_cpp(V_mesh, F_mesh, field.phi, std::min(c_hi, phi_max - 1e-4), field.G, field.N_f);
+        }
+
+        std::vector<TileCpp> accepted_course;
+        std::vector<Eigen::Vector2d> next_shift_pts;
+        std::vector<double> next_shift_vals;
+        SpatialGrid3D domain_grid(&all_tiles, 0.16);
+
+        for (const auto& br_pts : mu_raw) {
+            Eigen::VectorXd s_2d;
+            Eigen::MatrixXd xy_c, tang_c;
+            if (!resample_and_extend_polyline_2d(br_pts, 0.005, 0.24, 3.0, s_2d, xy_c, tang_c)) continue;
+            if (s_2d[s_2d.size() - 1] < 0.04) continue;
+            if (!lo_raw.empty() && !hi_raw.empty()) {
+                center_between_curves_2d(xy_c, tang_c, lo_raw, hi_raw);
+            }
+
+            CurveFrames3D init_fr = precompute_curve_frames_surf(surf, xy_c, tang_c, nullptr);
+            const int nS = init_fr.s_3d.size();
+            const double s_tot = init_fr.s_3d[nS - 1];
+
+            // Smoothly inherit positive seat from previous course (0.72 carry-over so zero snowballing!)
+            Eigen::VectorXd cur_shift = Eigen::VectorXd::Zero(nS);
+            if (!shift_pts.empty()) {
+                for (int i = 0; i < nS; ++i) {
+                    Eigen::Vector2d p = xy_c.row(i).transpose();
+                    double w_sum = 0.0, v_sum = 0.0;
+                    for (size_t j = 0; j < shift_pts.size(); ++j) {
+                        double d2 = (p - shift_pts[j]).squaredNorm();
+                        if (d2 < 0.35 * 0.35) {
+                            double w = std::exp(-0.5 * d2 / (0.16 * 0.16));
+                            w_sum += w;
+                            v_sum += w * shift_vals[j];
+                        }
+                    }
+                    if (w_sum > 1e-6) cur_shift[i] = 0.72 * (v_sum / w_sum);
+                }
+                cur_shift = gaussian_smooth_1d(cur_shift, 9.0);
+            }
+
+            std::vector<int> in_dom_idx;
+            for (int i = 0; i < nS; ++i) {
+                if (dom.contains_point(xy_c.row(i).transpose())) in_dom_idx.push_back(i);
+            }
+            int i_ref = in_dom_idx.empty() ? (nS / 2) : in_dom_idx[in_dom_idx.size() / 2];
+            double s_seed = init_fr.s_3d[i_ref] + ((course_idx % 2 == 1) ? (0.5 * (kTileL + kJoint)) : 0.0);
+
+            if (!prev_course_tiles.empty()) {
+                Eigen::Vector3d p_ref = init_fr.c.row(i_ref).transpose();
+                int best_pi = -1;
+                double best_d = 0.42;
+                for (size_t pi = 0; pi < prev_course_tiles.size(); ++pi) {
+                    if (!prev_course_tiles[pi].is_cut) {
+                        double d = (prev_course_tiles[pi].c - p_ref).norm();
+                        if (d < best_d) { best_d = d; best_pi = static_cast<int>(pi); }
+                    }
+                }
+                if (best_pi < 0) {
+                    for (size_t pi = 0; pi < prev_course_tiles.size(); ++pi) {
+                        double d = (prev_course_tiles[pi].c - p_ref).norm();
+                        if (d < best_d) { best_d = d; best_pi = static_cast<int>(pi); }
+                    }
+                }
+                if (best_pi >= 0) {
+                    int i_cl = 0;
+                    double d_cl = std::numeric_limits<double>::infinity();
+                    for (int i = 0; i < nS; ++i) {
+                        double d2 = (init_fr.c.row(i).transpose() - prev_course_tiles[best_pi].c).squaredNorm();
+                        if (d2 < d_cl) { d_cl = d2; i_cl = i; }
+                    }
+                    s_seed = std::clamp(init_fr.s_3d[i_cl] + 0.5 * (kTileL + kJoint), 0.02, s_tot - 0.02);
+                }
+            }
+
+            // Up to 6 passes of smooth local normal bed-joint seating along s_3d (never aborts a branch!)
+            std::vector<TileCpp> br_tiles;
+            for (int pass = 0; pass < 7; ++pass) {
+                br_tiles = march_branch_tiles_cpp(surf, xy_c, tang_c, s_seed, dom, &cur_shift);
+                if (br_tiles.empty() || all_tiles.empty() || pass == 6) break;
+
+                std::vector<double> ds_vec, dv_vec;
+                bool need_push = false;
+                for (const auto& bt : br_tiles) {
+                    // Only whole interior tiles drive course-band normal shift; border cuts bevel-trim locally!
+                    if (bt.is_cut) continue;
+                    domain_grid.query_ball(bt.center, bt.radius + 0.13, near_idxs);
+                    if (near_idxs.empty()) continue;
+                    double d_min = std::numeric_limits<double>::infinity();
+                    for (int ii : near_idxs) d_min = std::min(d_min, tile_distance_3d(bt, all_tiles[ii]));
+                    double dv = 0.0;
+                    if (d_min < 0.0056) {
+                        dv = 0.0061 - d_min;
+                        need_push = true;
+                    }
+                    ds_vec.push_back(bt.s_course);
+                    dv_vec.push_back(dv);
+                }
+                if (!need_push || ds_vec.empty()) break;
+
+                std::vector<size_t> ord(ds_vec.size());
+                std::iota(ord.begin(), ord.end(), 0);
+                std::sort(ord.begin(), ord.end(), [&](size_t a, size_t b) { return ds_vec[a] < ds_vec[b]; });
+                Eigen::VectorXd interp_dv(nS);
+                for (int i = 0; i < nS; ++i) {
+                    double sv = init_fr.s_3d[i];
+                    if (sv <= ds_vec[ord.front()]) interp_dv[i] = dv_vec[ord.front()];
+                    else if (sv >= ds_vec[ord.back()]) interp_dv[i] = dv_vec[ord.back()];
+                    else {
+                        size_t k = 0;
+                        while (k + 1 < ord.size() && ds_vec[ord[k + 1]] < sv) ++k;
+                        double span = ds_vec[ord[k + 1]] - ds_vec[ord[k]];
+                        double w = (span > 1e-12) ? ((sv - ds_vec[ord[k]]) / span) : 0.0;
+                        interp_dv[i] = (1.0 - w) * dv_vec[ord[k]] + w * dv_vec[ord[k + 1]];
+                    }
+                }
+                cur_shift += gaussian_smooth_1d(interp_dv, 6.0);
+            }
+
+            // Validate every tile on this branch
+            for (auto& bt : br_tiles) {
+                bt.layer = layer_id;
+                bt.group = group_name;
+                bt.course = course_idx;
+
+                // 1. Check against previous courses in this domain; if still < 5 mm, bisect individual normal nudge!
+                domain_grid.query_ball(bt.center, bt.radius + 0.13, near_idxs);
+                double d_prev = std::numeric_limits<double>::infinity();
+                for (int ii : near_idxs) d_prev = std::min(d_prev, tile_distance_3d(bt, all_tiles[ii]));
+                if (d_prev < kJointMin) {
+                    double lo_p = 0.0, hi_p = 0.025;
+                    bool found_nudge = false;
+                    TileCpp best_nudge;
+                    for (int it = 0; it < 9; ++it) {
+                        double mid_p = 0.5 * (lo_p + hi_p);
+                        Eigen::Vector2d xy_n = bt.c.head<2>() + mid_p * bt.ey.head<2>();
+                        Eigen::Vector3d cn, ezn;
+                        surf.eval_point_and_normal(xy_n.x(), xy_n.y(), cn, ezn);
+                        Eigen::Vector3d exn = (bt.ex - bt.ex.dot(ezn) * ezn).normalized();
+                        Eigen::Vector3d eyn = ezn.cross(exn).normalized();
+                        auto cands = make_tile_with_domain(cn, exn, eyn, ezn, &dom, kTileL, kTileW, kTileT, 0.06, true);
+                        if (cands.size() == 1) {
+                            domain_grid.query_ball(cands[0].center, cands[0].radius + 0.13, near_idxs);
+                            double dc = std::numeric_limits<double>::infinity();
+                            for (int ii : near_idxs) dc = std::min(dc, tile_distance_3d(cands[0], all_tiles[ii]));
+                            bool same_c_ok = true;
+                            for (const auto& ct : accepted_course) {
+                                if ((cands[0].center - ct.center).norm() <= cands[0].radius + ct.radius + 0.012 &&
+                                    tile_distance_3d(cands[0], ct) < kJointMin + 0.0002) {
+                                    same_c_ok = false; break;
+                                }
+                            }
+                            if (dc >= kJointMin + 0.0003 && same_c_ok) {
+                                best_nudge = std::move(cands[0]);
+                                found_nudge = true;
+                                hi_p = mid_p;
+                            } else {
+                                lo_p = mid_p;
+                            }
+                        } else {
+                            lo_p = mid_p;
+                        }
+                    }
+                    if (found_nudge) {
+                        best_nudge.layer = layer_id;
+                        best_nudge.group = group_name;
+                        best_nudge.course = course_idx;
+                        bt = std::move(best_nudge);
+                    } else if (bt.is_cut) {
+                        bool trimmed = true;
+                        for (int ii : near_idxs) {
+                            if (tile_distance_3d(bt, all_tiles[ii]) < kJointMin) {
+                                if (!bevel_trim_cut_tile_against_obstacle(bt, all_tiles[ii], 0.0056)) {
+                                    trimmed = false; break;
+                                }
+                            }
+                        }
+                        if (!trimmed) continue;
+                    } else {
+                        continue;
+                    }
+                }
+
+                // 2. Check against hard_obstacles (Layer 2 rib rows & adjacent foot patches): bevel-trim border cuts!
+                if (!hard_obstacles.empty()) {
+                    obs_grid.query_ball(bt.center, bt.radius + 0.13, near_idxs);
+                    bool obs_ok = true;
+                    for (int ii : near_idxs) {
+                        if (tile_distance_3d(bt, hard_obstacles[ii]) < kJointMin) {
+                            bt.is_cut = true;
+                            bt.outline_cut = true;
+                            if (!bevel_trim_cut_tile_against_obstacle(bt, hard_obstacles[ii], 0.0056)) {
+                                obs_ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if (!obs_ok) continue;
+                }
+
+                // 3. Check against already-accepted tiles of the SAME course (only at branch junctions)
+                bool same_ok = true;
+                for (const auto& ct : accepted_course) {
+                    if ((bt.center - ct.center).norm() <= bt.radius + ct.radius + 0.012) {
+                        if (tile_distance_3d(bt, ct) < kJointMin) {
+                            if (bt.is_cut && bevel_trim_cut_tile_against_obstacle(bt, ct, 0.0056)) continue;
+                            same_ok = false;
+                            break;
+                        }
+                    }
+                }
+                if (!same_ok) continue;
+
+                accepted_course.push_back(std::move(bt));
+            }
+
+            for (int i = 0; i < nS; i += 6) {
+                next_shift_pts.push_back(xy_c.row(i).transpose());
+                next_shift_vals.push_back(cur_shift[i]);
+            }
+        }
+
+        if (!accepted_course.empty()) {
+            prev_course_tiles = accepted_course;
+            all_tiles.insert(all_tiles.end(),
+                             std::make_move_iterator(accepted_course.begin()),
+                             std::make_move_iterator(accepted_course.end()));
+            if (!next_shift_pts.empty()) {
+                shift_pts = std::move(next_shift_pts);
+                shift_vals = std::move(next_shift_vals);
+            }
+            ++course_idx;
+        }
+        c_cur += pitch_phi;
+    }
+
+    return all_tiles;
+}
+
+std::vector<TileCpp> lay_naive_along_curves_cpp(
+    const SmoothShellCpp& shell,
+    double h_off,
+    const Eigen::MatrixXd& V_mesh,
+    const Eigen::MatrixXi& F_mesh,
+    const SignedHeatFieldCpp& field,
+    const std::vector<PolyWithHoles2D>& domain_polys,
+    const std::string& mode
+) {
+    TriangulatedDomain2D dom(domain_polys);
+    SmoothOffsetGridCpp surf(&shell, h_off);
+    const double pitch = kTileW + kJoint;
+    const double step_s = kTileL + kJoint;
+    const double phi_max = field.phi.maxCoeff();
+
+    std::vector<double> levels;
+    if (mode == "on_curve") {
+        levels.push_back(0.002);
+        for (double lv = pitch; lv <= phi_max + 0.001; lv += pitch) levels.push_back(lv);
+    } else {
+        for (double lv = 0.5 * pitch; lv < phi_max; lv += pitch) levels.push_back(lv);
+    }
+
+    std::vector<TileCpp> tiles;
+    for (size_t k_idx = 0; k_idx < levels.size(); ++k_idx) {
+        auto curves = extract_course_curves_cpp(V_mesh, F_mesh, field.phi, levels[k_idx], field.G, field.N_f);
+        for (const auto& br : curves) {
+            if (br.rows() < 2) continue;
+            Eigen::VectorXd s_2d;
+            Eigen::MatrixXd xy_c, tang_c;
+            if (!resample_and_extend_polyline_2d(br, 0.005, 0.18, 1.5, s_2d, xy_c, tang_c)) continue;
+            CurveFrames3D frames = precompute_curve_frames_surf(surf, xy_c, tang_c, nullptr);
+            double s_end = frames.s_3d[frames.s_3d.size() - 1];
+            double s_mid = 0.5 * s_end + ((k_idx % 2 == 1) ? (0.5 * step_s) : 0.0);
+
+            std::vector<double> stations;
+            for (double s = s_mid - step_s; s > 0.02; s -= step_s) stations.push_back(s);
+            std::reverse(stations.begin(), stations.end());
+            for (double s = s_mid; s < s_end - 0.02; s += step_s) stations.push_back(s);
+
+            for (double sv : stations) {
+                Eigen::Vector3d c, ex, ey, ez;
+                interp_frame_3d(frames, sv, c, ex, ey, ez);
+                auto made = make_tile_with_domain(c, ex, ey, ez, &dom, kTileL, kTileW, kTileT, 0.06, true);
+                for (auto& t : made) {
+                    t.course = static_cast<int>(k_idx);
+                    tiles.push_back(std::move(t));
+                }
+            }
+        }
+    }
+    return tiles;
+}
+
+std::vector<TileCpp> map_bff_grid_to_3d_cpp(
+    const SmoothShellCpp& shell,
+    double h_off,
+    const Eigen::MatrixXd& UV_aligned,
+    const Eigen::MatrixXi& F_mesh,
+    const Eigen::MatrixXd& V2_target,
+    const Eigen::MatrixXd& cand_uv,
+    const std::vector<PolyWithHoles2D>& domain_polys,
+    std::vector<int>& kept_cand_indices
+) {
+    TriangulatedDomain2D dom(domain_polys);
+    kept_cand_indices.clear();
+    const int nF = F_mesh.rows();
+    const int nC = cand_uv.rows();
+    if (nF == 0 || nC == 0) return {};
+
+    std::vector<Eigen::Vector2d> cen_uv(nF);
+    for (int f = 0; f < nF; ++f) {
+        cen_uv[f] = ((UV_aligned.row(F_mesh(f, 0)) + UV_aligned.row(F_mesh(f, 1)) + UV_aligned.row(F_mesh(f, 2))) / 3.0).transpose();
+    }
+
+    std::vector<TileCpp> tiles_3d;
+    for (int ic = 0; ic < nC; ++ic) {
+        Eigen::Vector2d pt = cand_uv.row(ic).transpose();
+
+        // Find best containing UV triangle (check top 16 closest centroids)
+        std::array<std::pair<double, int>, 16> best16;
+        for (auto& p : best16) p = {std::numeric_limits<double>::infinity(), 0};
+        for (int f = 0; f < nF; ++f) {
+            double d2 = (cen_uv[f] - pt).squaredNorm();
+            if (d2 < best16[15].first) {
+                best16[15] = {d2, f};
+                std::sort(best16.begin(), best16.end());
+            }
+        }
+
+        int best_fi = best16[0].second;
+        double best_min_bary = -std::numeric_limits<double>::infinity();
+        Eigen::Vector3d best_bary(1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0);
+        int n_chk = std::min(nF, 16);
+        for (int k = 0; k < n_chk; ++k) {
+            int fi = best16[k].second;
+            Eigen::Vector2d a = UV_aligned.row(F_mesh(fi, 0)).transpose();
+            Eigen::Vector2d b = UV_aligned.row(F_mesh(fi, 1)).transpose();
+            Eigen::Vector2d c = UV_aligned.row(F_mesh(fi, 2)).transpose();
+            Eigen::Matrix2d M;
+            M.col(0) = b - a;
+            M.col(1) = c - a;
+            double det = M.determinant();
+            if (std::abs(det) < 1e-18) continue;
+            Eigen::Vector2d uv_b = M.inverse() * (pt - a);
+            double w_b = 1.0 - uv_b.x() - uv_b.y();
+            double mn = std::min({w_b, uv_b.x(), uv_b.y()});
+            if (mn > best_min_bary) {
+                best_min_bary = mn;
+                best_fi = fi;
+                best_bary = Eigen::Vector3d(w_b, uv_b.x(), uv_b.y());
+                if (mn >= -1e-6) break;
+            }
+        }
+
+        Eigen::Vector2d q0 = UV_aligned.row(F_mesh(best_fi, 0)).transpose();
+        Eigen::Vector2d q1 = UV_aligned.row(F_mesh(best_fi, 1)).transpose();
+        Eigen::Vector2d q2 = UV_aligned.row(F_mesh(best_fi, 2)).transpose();
+        Eigen::Vector2d t0 = V2_target.row(F_mesh(best_fi, 0)).transpose();
+        Eigen::Vector2d t1 = V2_target.row(F_mesh(best_fi, 1)).transpose();
+        Eigen::Vector2d t2 = V2_target.row(F_mesh(best_fi, 2)).transpose();
+
+        Eigen::Vector2d xy = best_bary[0] * t0 + best_bary[1] * t1 + best_bary[2] * t2;
+        Eigen::Matrix2d M_uv, M_xy;
+        M_uv.col(0) = q1 - q0; M_uv.col(1) = q2 - q0;
+        M_xy.col(0) = t1 - t0; M_xy.col(1) = t2 - t0;
+        Eigen::Vector2d tang2 = M_xy * (M_uv.inverse() * Eigen::Vector2d(1.0, 0.0));
+        double n_t2 = tang2.norm();
+        if (n_t2 < 1e-12) continue;
+        tang2 /= n_t2;
+
+        Eigen::Vector3d c3, ez;
+        shell.offset_single(xy.x(), xy.y(), h_off, c3, ez);
+        Eigen::Vector3d ex(tang2.x(), tang2.y(), -(ez.x() * tang2.x() + ez.y() * tang2.y()) / std::max(ez.z(), 1e-6));
+        ex.normalize();
+        Eigen::Vector3d ey = ez.cross(ex).normalized();
+
+        auto made = make_tile_with_domain(c3, ex, ey, ez, &dom, kTileL, kTileW, kTileT, 0.06, true);
+        if (!made.empty()) {
+            bool any_cut = false;
+            for (auto& m : made) {
+                any_cut = any_cut || m.is_cut;
+                tiles_3d.push_back(std::move(m));
+            }
+            // Encode (ic << 1) | (any_cut ? 1 : 0)
+            kept_cand_indices.push_back((ic << 1) | (any_cut ? 1 : 0));
+        }
+    }
+    return tiles_3d;
+}
+
+TileEvalStatsCpp evaluate_tile_set_cpp(const std::vector<TileCpp>& tiles, double domain_area) {
+    TileEvalStatsCpp st;
+    const int n = static_cast<int>(tiles.size());
+    st.total = n;
+    if (n == 0) return st;
+
+    SpatialGrid3D grid(&tiles, 0.16);
+    std::vector<int> idxs;
+    std::vector<double> nearest;
+    nearest.reserve(n);
+    std::unordered_set<int> clashing;
+
+    double min_d = std::numeric_limits<double>::infinity();
+    double z_min = std::numeric_limits<double>::infinity();
+
+    for (int i = 0; i < n; ++i) {
+        const auto& ti = tiles[i];
+        if (!ti.is_cut) ++st.whole;
+        else ++st.cut;
+        if (ti.outline_cut && !ti.floor_cut) ++st.outline_cut;
+        if (ti.floor_cut) ++st.floor_cut;
+        z_min = std::min(z_min, ti.verts.col(2).minCoeff());
+
+        if (ti.course == 0 && ti.is_cut) {
+            Eigen::VectorXd pv = (ti.verts.rowwise() - ti.c.transpose()) * ti.ey;
+            if ((pv.maxCoeff() - pv.minCoeff()) < 0.042) ++st.starter_sliced;
+        }
+
+        grid.query_ball(ti.center, ti.radius + 0.14, idxs);
+        double d_best = std::numeric_limits<double>::infinity();
+        for (int j : idxs) {
+            if (j == i) continue;
+            double d = tile_distance_3d(ti, tiles[j]);
+            d_best = std::min(d_best, d);
+            if (d < kJointMin - 1e-4) {
+                clashing.insert(i);
+                clashing.insert(j);
+            }
+            if (j > i) {
+                min_d = std::min(min_d, d);
+                if (d < 1e-5) ++st.collisions;
+                if (d < kJointMin - 1e-4) ++st.below_5mm;
+            }
+        }
+        if (d_best < 0.040) nearest.push_back(d_best * 1000.0);
+    }
+
+    std::sort(nearest.begin(), nearest.end());
+    auto pct = [&](double q) {
+        if (nearest.empty()) return 0.0;
+        double idx = q * (nearest.size() - 1);
+        size_t lo = static_cast<size_t>(std::floor(idx));
+        size_t hi = std::min(lo + 1, nearest.size() - 1);
+        double w = idx - lo;
+        return (1.0 - w) * nearest[lo] + w * nearest[hi];
+    };
+
+    st.min_mm = std::isfinite(min_d) ? (min_d * 1000.0) : 0.0;
+    st.p10_mm = pct(0.10);
+    st.p50_mm = pct(0.50);
+    st.p90_mm = pct(0.90);
+    st.max_mm = nearest.empty() ? 0.0 : nearest.back();
+    st.z_min_mm = std::isfinite(z_min) ? (z_min * 1000.0) : 0.0;
+    st.clashing_indices.assign(clashing.begin(), clashing.end());
+    std::sort(st.clashing_indices.begin(), st.clashing_indices.end());
+    (void)domain_area;
+    return st;
+}
+
+InterLayerAuditCpp audit_inter_layer_cpp(
+    const std::vector<TileCpp>& l1,
+    const std::vector<TileCpp>& l2,
+    const std::vector<TileCpp>& l3
+) {
+    InterLayerAuditCpp out;
+    auto check_pair = [](const std::vector<TileCpp>& lo, const std::vector<TileCpp>& hi, double& min_bed, int& n_coll) {
+        min_bed = std::numeric_limits<double>::infinity();
+        n_coll = 0;
+        if (lo.empty() || hi.empty()) { min_bed = 0.0; return; }
+        SpatialGrid3D grid(&lo, 0.16);
+        std::vector<int> idxs;
+        for (const auto& ut : hi) {
+            grid.query_ball(ut.center, ut.radius + 0.13, idxs);
+            for (int ii : idxs) {
+                double d = tile_distance_3d(ut, lo[ii]);
+                min_bed = std::min(min_bed, d);
+                if (d < 1e-5) ++n_coll;
+            }
+        }
+        min_bed = std::isfinite(min_bed) ? (min_bed * 1000.0) : 0.0;
+    };
+    check_pair(l1, l2, out.min_bed_12_mm, out.collisions_12);
+    check_pair(l2, l3, out.min_bed_23_mm, out.collisions_23);
+    return out;
+}
+
+} // namespace mada
