@@ -5038,6 +5038,66 @@ def top_guides(R, gcuts, guides, log=print):
     return out + seam
 
 
+def falsework_under_tiles(M, tiles1, step=0.005, log=print):
+    """petras 2026-12-01: the falsework stands exactly below the bricks. The top edge of every masonite profile
+    (M['walls'], from develop_geometry.falsework on S) is moved to the underside of the layer 1 tiles above it: at each
+    sample along the profile (across its MASONITE thickness) the lowest tile underside over that point; under a joint
+    the height is interpolated between the tiles on either side. The studs are cut again to the new tops."""
+    from matplotlib.path import Path
+    U = []
+    for t in tiles1:
+        c = t.centre - 0.5 * TILE_T * t.n
+        for p in t.parts:
+            if len(p) >= 3 and abs(t.n[2]) > 0.05:
+                P3 = c + p[:, :1] * t.t + p[:, 1:2] * t.g
+                U.append((Path(P3[:, :2]), t.n, c))
+    if not U:
+        return
+    tree = cKDTree(np.array([u[0].vertices.mean(0) for u in U]))
+
+    def under(xy):
+        z = None
+        for i in tree.query_ball_point(xy, 0.5 * TILE_L + 0.02):
+            path, n, c = U[i]
+            if path.contains_point(xy):
+                zi = c[2] - (n[0] * (xy[0] - c[0]) + n[1] * (xy[1] - c[1])) / n[2]
+                z = zi if z is None else min(z, zi)
+        return z
+    moved, cover = [], []
+    for w in M['walls']:
+        for nm, p in w['profiles'].items():
+            if p is None:
+                continue
+            sg = 1 if nm == 'L' else -1
+            u = np.unique(np.concatenate([p['u'], np.arange(p['u'][0], p['u'][-1], step)]))
+            z0 = np.interp(u, p['u'], p['z'])
+            dz, at = [], []
+            for x in u:
+                zs = [under(w['A'] + x * w['d'] + (sg * dg.E_PROFILE + o) * w['n'])
+                      for o in (-0.5 * dg.MASONITE, 0.0, 0.5 * dg.MASONITE)]
+                zs = [v for v in zs if v is not None]
+                if zs:
+                    at.append(x); dz.append(min(zs) - np.interp(x, p['u'], p['z']))
+            cover.append(len(at) / len(u))
+            if len(at) < 2:
+                continue
+            d = np.interp(u, at, dz)
+            z = np.maximum(0.0, z0 + d)
+            moved.append(np.abs(d))
+            p['u'], p['z'], p['zb'] = u, z, np.maximum(0.0, z - dg.PROFILE_DEPTH)
+        P_ok = [p for p in w['profiles'].values() if p is not None]
+        for st in w['studs']:
+            xs = np.linspace(st['u'] - dg.STUD_T / 2, st['u'] + dg.STUD_T / 2, 5)
+            top = min(np.interp(xs, p['u'], p['z']).min() for p in P_ok)
+            st['length'] = float(np.floor((top - dg.TOP_CLEAR) * 1000) / 1000)
+        w['studs'] = [st for st in w['studs'] if st['length'] >= dg.MIN_STUD]
+    if moved and log:
+        m = np.concatenate(moved) * 1000
+        log(f'falsework: profile tops moved to the layer 1 tile undersides by p50 {np.median(m):.1f}, p95'
+            f' {np.percentile(m, 95):.1f}, max {m.max():.1f} mm; {100 * np.mean(cover):.0f} % of the profile length'
+            f' under a tile, {sum(len(w["studs"]) for w in M["walls"])} studs')
+
+
 def lay_tiles(F, log=print):
     M, gcuts, regions, top = F['M'], F['gcuts'], F['regions'], F['top']
     t0 = time.time()
@@ -5106,6 +5166,8 @@ def lay_tiles(F, log=print):
                  rounds=history, bed_spread={L: dict(p50=float(np.median(b)), p90=float(np.percentile(b, 90)),
                                                      p99=float(np.percentile(b, 99)), max=float(b.max())) for L, b in beds.items()})
     F.update(tiles={L: [t for t in tiles if t.layer == L] for L in (1, 2, 3)}, rib_info=rib_info, tiling_stats=stats)
+    if M.get('walls'):
+        falsework_under_tiles(M, F['tiles'][1], log=log)
     return F
 
 

@@ -262,6 +262,20 @@ def picture_plans(F, beds, path):
     plt.tight_layout(); plt.savefig(path, dpi=55); plt.close(fig)
 
 
+# ---------------------------------------------------------------------------------------------- falsework
+def falsework_exports(M, out):
+    """The falsework as it stands under this tiling run's layer 1 (tiling.falsework_under_tiles): the profile tops on
+    the tile undersides. Same files as develop_geometry's export (3D OBJ, 1:1 plan and profile sheets, stud and wall
+    lists), so the viewer and the cutting sheets never lag the tiles."""
+    import export_fabrication as ef
+    os.makedirs(out, exist_ok=True)
+    ef.obj(M, os.path.join(out, 'mada_fabrication.obj'))
+    ef.dxf_plan(M, os.path.join(out, 'falsework_plan_1to1.dxf'))
+    ef.dxf_profiles(M, os.path.join(out, 'falsework_profiles_1to1.dxf'))
+    ef.tables(M, out)
+    return out
+
+
 # ---------------------------------------------------------------------------------------------- all
 def export_all(F, out):
     os.makedirs(out, exist_ok=True)
@@ -290,9 +304,10 @@ def export_all(F, out):
     with open(os.path.join(out, 'mada_tiling.json'), 'w') as f:
         json.dump(summary, f, indent=1, default=lambda o: o.tolist() if hasattr(o, 'tolist') else str(o))
     print(f'exports in {out}: NURBS fit rms {nurbs["fit_rms_mm"]:.2f} mm, max {nurbs["fit_max_mm"]:.1f} mm')
+    fw = falsework_exports(F['M'], os.path.join(out, 'falsework'))
     try:                                              # the laika web viewer's scene, rewritten with every tiling run
         from export_viewer import export_viewer
-        export_viewer(out)
+        export_viewer(out, fabrication_out=fw)
     except Exception as error:
         print(f'viewer scene not written: {error!r}')
     return summary
