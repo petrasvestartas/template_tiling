@@ -80,7 +80,9 @@ TOP_FIT = True           # petras 2026-12-01: the top layer on one fitted smooth
 TOP_FIT_KNOT = 0.10      # knot spacing of the fitted top surface (m)
 TOP_FIT_SMOOTH = 1.0     # weight of its thin plate energy against the fit to the network
 TOP_BAND = (0.004, 0.040)   # the fitted surface stays this far below / above the network (along the normal)
-TOP_COURSES = 'offsets'   # petras 2026-12-01: on the fitted top surface, true offsets (geodesic parallels) of the line through
+TOP_SIMPLE = True        # petras 2026-12-01: top courses joined, divided at the tile pitch, tiles on chord + normal, cut
+TOP_EDGE_RAMP = 0.0     # ... the band closing to zero over this distance towards the outline (clean border cuts)
+TOP_COURSES = 'sections'   # petras 2026-12-01: on the fitted top surface, true offsets (geodesic parallels) of the line through
                          # the middle of the wall, both ways, at the course pitch; 'sections': least-squares section arc
                          # length on the network (petras 23:33 CET, before the fitted surface)
 KNOTS = True             # petras: every node a knot, a few tiles mortared together, cut to the node polygon
@@ -840,6 +842,7 @@ class Region:
         self.groups, self.cell = None, None
         self.free_ribs = set()
         self.hole_paths = []
+        self.plan_cuts = layer == 3 and TOP_SIMPLE        # petras: the top layer cut vertically by the borders
 
     def set_boundary(self, M, surf, loops, step=0.01):
         """Cut planes along the outline loops [(points, kinds, owners)]: rib seams and strip edges are cut square to the
@@ -881,8 +884,8 @@ class Region:
                     b = unit(np.column_stack([np.interp(u, r['u'], r['b'][:, c]) for c in range(3)]))
                     sgn = 1.0 if b[:, :2].mean(0) @ left > 0 else -1.0
                     nm = sgn * b
-                elif kind == 'edge' and M.get('net') is not None:   # a free edge of the 3-point scheme: cut square
-                    Sx = M['S']                                     # to the shell (the plane through the edge and the
+                elif kind == 'edge' and M.get('net') is not None and not (self.layer == 3 and TOP_SIMPLE):   # a free edge: cut square
+                    Sx = net_surface(M)                             # to the network (the plane through the edge and the
                     g = Sx.grad(Q2); dxy = (q - p) / L              # normal of S), so every layer ends on the edge line
                     t3 = np.column_stack([np.tile(dxy, (m, 1)), g @ dxy])
                     nm = unit(np.cross(Sx.normal(Q2), t3))
@@ -919,15 +922,22 @@ class Region:
             self.clip_seam(tile)
         r = 0.5 * np.hypot(TILE_L, TILE_W) + 0.04
         c0 = tile.C - OFFSET[tile.layer] * tile.n          # the tile's foot on S: the outline samples are on S
-        idx = self.btree.query_ball_point(c0, r)
+        if self.plan_cuts:                                 # vertical cuts on the plan outline: found in plan
+            if getattr(self, 'btree2', None) is None:
+                self.btree2 = cKDTree(self.BP[:, :2])
+            c0 = np.r_[tile.C[:2], c0[2]]
+            idx = self.btree2.query_ball_point(tile.C[:2], r)
+        else:
+            idx = self.btree.query_ball_point(c0, r)
         if not idx:
             self.drop_over_opening(tile)
             return tile
         idx = np.array(idx)
-        D = self.BP[idx] - c0
-        x, y, z = D @ tile.t, D @ tile.g, D @ tile.n
-        near = (np.abs(x) <= TILE_L / 2 + 0.02) & (np.abs(y) <= TILE_W / 2 + 0.02) & (np.abs(z) <= 0.12)
-        idx = idx[near]
+        if not self.plan_cuts:
+            D = self.BP[idx] - c0
+            x, y, z = D @ tile.t, D @ tile.g, D @ tile.n
+            near = (np.abs(x) <= TILE_L / 2 + 0.02) & (np.abs(y) <= TILE_W / 2 + 0.02) & (np.abs(z) <= 0.12)
+            idx = idx[near]
         corner = None
         if self.rtree is not None and len(idx):
             jj = self.rtree.query_ball_point(c0[:2], 0.5 * np.hypot(TILE_L, TILE_W) + 0.01)
@@ -979,7 +989,7 @@ class Region:
         for p in tile.parts:
             if len(p) < 3:
                 continue
-            c = (tile.C - OFFSET[tile.layer] * tile.n + p.mean(0) @ np.array([tile.t, tile.g]))[:2]   # on S
+            c = (tile.C - (0.0 if self.plan_cuts else OFFSET[tile.layer]) * tile.n + p.mean(0) @ np.array([tile.t, tile.g]))[:2]
             if any(h.contains_point(c) for h in paths):
                 continue
             if outer is not None and not outer.contains_point(c, radius=-1e-9) and not outer.contains_point(c, radius=1e-9):
@@ -1466,6 +1476,9 @@ def shell_region(M, strips, surf, h=None, layer=3):
     holes = [L[0] for L in dense[1:]]
     fill = FILL_OPENINGS and TOP_SOURCE != 'edges'
     V2, T = mesh_region(dense[0][0], [] if fill else holes, curves, h)
+    if M.get('net') is not None:                          # heights from the network itself (the node faces too)
+        NSz = net_surface(M)
+        surf = type('NetZ', (), {'z': staticmethod(lambda xy: NSz.point(np.asarray(xy)[:, :2])[:, 2])})()
     Z = surf.z(V2)
     if fill:                                              # the courses run on over the openings as if they were closed:
         Z = membrane_fill(V2, T, Z, holes)               # a membrane spans each opening, the tiles there are cut away
@@ -1513,7 +1526,7 @@ def shell_region(M, strips, surf, h=None, layer=3):
         groups = None
         wall = np.vstack([L_ for L_ in lines]) if lines else np.array([[dg.WALL_X, -3.3]])
         yc = float(0.5 * (wall[:, 1].min() + wall[:, 1].max()))
-        VS, T, src = split_on_line(VS, T, yc, surf)
+        VS, T, src = split_on_line(VS, T, yc, surf, snap=0.35 * h)
         V2 = VS[:, :2]
         meta = dict(cross_y=yc)
     else:
@@ -1611,9 +1624,15 @@ def ray_length(C, u, loops):
     return max(best - 0.5 * JOINT, 0.0)
 
 
-def split_on_line(VS, T, yc, surf, tol=1e-9):
-    """Insert the plan line y = yc into the triangle mesh exactly: every edge it crosses is split there (height on S),
-    every crossed triangle re-triangulated. Returns the mesh and the vertices on the line (the course source)."""
+def split_on_line(VS, T, yc, surf, tol=1e-9, snap=0.0):
+    """Insert the plan line y = yc into the triangle mesh exactly: vertices closer than `snap` are first moved onto it
+    (no slivers along the line), then every edge it still crosses is split there (height on S), every crossed triangle
+    re-triangulated. Returns the mesh and the vertices on the line (the course source)."""
+    VS = VS.copy()
+    if snap > 0:
+        near = np.abs(VS[:, 1] - yc) < snap
+        VS[near, 1] = yc
+        VS[near, 2] = surf.z(VS[near, :2])
     V = [p for p in VS]
     side = np.sign(VS[:, 1] - yc); side[np.abs(VS[:, 1] - yc) < tol] = 0
     newv = {}
@@ -1840,7 +1859,12 @@ def fit_top_surface(R, log=print):
     E = sp.kron(Gu[2], Gv[0]) + 2 * sp.kron(Gu[1], Gv[1]) + sp.kron(Gu[0], Gv[2])
     B = _bspline_design(X, ku, kv)
     w = np.where(holes, 0.0, 1.0) * nz ** 2
-    lo = np.where(holes, -1e9, z0 - TOP_BAND[0] / nz); hi = np.where(holes, 1e9, z0 + TOP_BAND[1] / nz)
+    E2 = np.vstack([R.T[:, [0, 1]], R.T[:, [1, 2]], R.T[:, [2, 0]]]); key = np.sort(E2, 1)
+    _, inv, cnt = np.unique(key, axis=0, return_inverse=True, return_counts=True)
+    bnd = np.unique(E2[cnt[inv.ravel()] == 1])         # on the outline the surface is the network itself (the
+    db = cKDTree(X[bnd]).query(X)[0]                   # border cuts are made on it), the band opening up inwards
+    ramp = np.clip(db / TOP_EDGE_RAMP, 0.0, 1.0) if TOP_EDGE_RAMP > 0 else np.ones(len(X))
+    lo = np.where(holes, -1e9, z0 - ramp * TOP_BAND[0] / nz); hi = np.where(holes, 1e9, z0 + ramp * TOP_BAND[1] / nz)
     c = _box_qp((B.T @ sp.diags(w) @ B + TOP_FIT_SMOOTH * E).tocsc(), -(B.T @ (w * z0)), B, lo, hi)
     surf = SplineSurf(ku, kv, c.reshape(nu, nv))
     z = surf.z(X)
@@ -2207,6 +2231,65 @@ def tile_courses_one(R, gcuts, prio_base=()):
         prev = np.array(joints) if joints else None
         k += 1
     R.n_courses, R.n_kinks = k, n_kinks
+    return tiles
+
+
+def join_lines(lines, tol=0.03):
+    """Join level-set pieces into whole polylines: a piece whose start lies within tol of another's end is appended
+    to it (the level set is traced triangle by triangle, a sliver or a fold can break it). Returns [(P, N)]."""
+    lines = [(P.copy(), N.copy()) for P, N in lines]
+    out = []
+    while lines:
+        P, N = lines.pop(0)
+        grown = True
+        while grown:
+            grown = False
+            for k, (Q, M_) in enumerate(lines):
+                if np.linalg.norm(Q[0] - P[-1]) < tol:
+                    P, N = np.vstack([P, Q[1:]]), np.vstack([N, M_[1:]]); lines.pop(k); grown = True; break
+                if np.linalg.norm(Q[-1] - P[0]) < tol:
+                    P, N = np.vstack([Q[:-1], P]), np.vstack([M_[:-1], N]); lines.pop(k); grown = True; break
+        out.append((P, N))
+    return out
+
+
+def tile_courses_simple(R, gcuts, prio_base=()):
+    """petras 2026-12-01: the top layer in four plain steps. (1) Every course line (the level set of the course field
+    at the course centre) joined into one polyline. (2) Divided by arc length at the tile pitch (tile length + joint),
+    every other course shifted half a tile (running bond), counted from the wall so neighbouring courses stagger.
+    (3) A whole tile at every division: its plane from the course direction (the chord over the tile) and the mesh
+    normal, bedded on the surface under it. (4) Run on past both ends and cut by the borders (Region.clip)."""
+    d = R.d; dmax, dmin = d.max(), d.min()
+    pitch = TILE_L + JOINT
+    tiles, k = [], 0
+    while R.o0 + k * PITCH < dmax:
+        v = R.o0 + k * PITCH + TILE_W / 2
+        if v <= dmin:
+            k += 1; continue
+        lines = join_lines(isolines(R.V, R.T, R.N, d, v))
+        for li, (P, Nn) in enumerate(lines):
+            if P[-1, 0] < P[0, 0]:                         # every course run from the wall side
+                P, Nn = P[::-1], Nn[::-1]
+            s = arclen(P)
+            if s[-1] < 0.02:
+                continue
+            j0 = min(len(s) - 1, int(np.searchsorted(s, 0.05)))
+            dxds = max((P[j0, 0] - P[0, 0]) / max(s[j0], 1e-9), 0.2)
+            ext = (P[0, 0] - dg.WALL_X) / dxds                 # the course's arc length from the wall
+            phase = 0.5 * pitch * (k % 2) - ext + 0.5 * JOINT
+            i0 = int(np.floor((-TILE_L - phase) / pitch))
+            i1 = int(np.ceil((s[-1] - phase) / pitch))
+            for i in range(i0, i1 + 1):
+                a = phase + i * pitch
+                if a + TILE_L <= 0 or a >= s[-1]:
+                    continue
+                tl = make_tile(R, P, s, Nn, a, k, i, 0.0, prio_base + (k, li, i))
+                R.clip(tl)
+                apply_global(tl, gcuts)
+                if tl.ok_size():
+                    tiles.append(tl)
+        k += 1
+    R.n_courses = k
     return tiles
 
 
@@ -3338,7 +3421,7 @@ def lay_tiles(F, log=print):
         tl = tile_courses(R, gcuts, prio_base=(1000 + f,))   # the rib tiles win a clash
         tiles2 += tl
     log(f'fills: {sum(t.layer == 1 for t in tiles2)} tiles in layer 1, {sum(t.layer == 2 for t in tiles2)} in layer 2')
-    tiles3 = tile_courses(top, gcuts)
+    tiles3 = tile_courses_simple(top, gcuts) if TOP_SIMPLE else tile_courses(top, gcuts)
     log(f'layer 3: {len(tiles3)} tiles ({time.time() - t0:.1f} s)')
     NS = net_surface(M)
     if NS is not None:                                 # a last check against the network itself: a tile turned off
@@ -3350,7 +3433,7 @@ def lay_tiles(F, log=print):
         tiles3 = split_on_creases(M, tiles3, 3, log=log)
     log('collision check (GJK on every pair of neighbouring tiles):')
     tiles, history = check_and_repair(tiles1 + tiles2 + tiles3, log=log)
-    extra = fill_holes(M, tiles, 2, top, gcuts, log=log) + fill_holes(M, tiles, 3, top, gcuts, log=log)
+    extra = fill_holes(M, tiles, 2, top, gcuts, log=log) + ([] if TOP_SIMPLE else fill_holes(M, tiles, 3, top, gcuts, log=log))
     if extra:                                          # the new tiles are trimmed against the laid ones (lowest priority)
         tiles, h2 = check_and_repair(tiles + extra, log=log)
         history += h2
