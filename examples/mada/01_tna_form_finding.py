@@ -100,7 +100,11 @@ if SHOW:
     scale = force.attributes["scale"]
     forces = [scale * force.edge_length(edge) for edge in force_edges]
     low, high = min(forces), max(forces)
-    colors = [Color.from_i((h - low) / (high - low)) for h in forces]
+    def ramp(i):
+        """compas Color.from_i, blue low to red high, its bright yellow darkened a little so it reads on white."""
+        return Color.from_i(i).darkened(30 * max(0.0, 1.0 - abs(i - 0.75) / 0.2))
+
+    colors = [ramp((h - low) / (high - low)) for h in forces]
     print(f"horizontal forces from {low:.3f} (blue) to {high:.3f} (red), self-weight density 1")
 
     box = form.aabb()
@@ -126,7 +130,7 @@ if SHOW:
     x0, y0, width = box.xmax + 1.0, box.ymin - 0.8, 0.6 * box.xsize
     for i in range(20):
         start, end = x0 + width * i / 20, x0 + width * (i + 1) / 20
-        legend.add(Line([start, y0, 0.0], [end, y0, 0.0]), linecolor=Color.from_i(i / 19), linewidth=8)
+        legend.add(Line([start, y0, 0.0], [end, y0, 0.0]), linecolor=ramp(i / 19), linewidth=8)
     legend.add(Tag(f"{low:.3f}", [x0 - 1.0, y0, 0.0]))
     legend.add(Tag(f"{high:.3f}", [x0 + width + 0.1, y0, 0.0]))
     viewer.show()
