@@ -155,6 +155,9 @@ FILL_SIMPLE = True       # petras 2026-12-01 "the bottom layers have the same mi
 FOOT_GROUND = True       # petras 2026-12-01 ("tiles at the bottom are broken, they should be cut by the horizontal plane
 FOOT_RUN = 0.35          # at the support that touches the ground"): at a closing line or leg foot on the floor every layer
 GROUND_Z = 0.2           # runs on FOOT_RUN past it (plan) and is cut there by the floor plane only, not by the outline
+FOOT_TIP = 0.22          # petras 2026-12-01 ("very bad tiling" at the leg feet): a top course ending within this of a foot
+                         # on the floor is cut back to it and run on straight down to the floor (the isoline bends round
+                         # the foot there, and its last tiles turned up to 35 deg off the course)
 PATCH_COURSES = 'short'  # petras 2026-12-01 (markup on the fills): every patch tiled along its shortest edge, the courses
                          # parallel to it and stepping along the two long edges, the first course on it. Before:
                          # layer 2: 'low' = as built (construction video): every patch is filled from its lowest side up,
@@ -350,6 +353,24 @@ def subtract_plan(tile, polys):
     if sum(poly_area(p) for p in parts) < tile.area() - 1e-10:
         tile.cut = True
     tile.parts = parts or [np.zeros((0, 2))]
+
+
+NEAR_CONVEX = 1.5e-4     # petras 2026-12-01 ("broken tile"): a tile cut into convex pieces whose hull is at most this much
+                         # larger (m2, ~1.6 % of a tile: a border bent by a few degrees under it) is one tile, its hull
+
+
+def join_near_convex(tile, tol=NEAR_CONVEX):
+    """A tile cut into several convex pieces along a nearly straight border (a slightly concave outline under it)
+    drawn with a line through it as if broken: the pieces replaced by their convex hull when that adds at most tol
+    (the hull reaches a millimetre or two into the joint; the collision check runs after). True if joined."""
+    parts = [p for p in tile.parts if len(p) >= 3]
+    if len(parts) < 2:
+        return False
+    H = convex_hull_2d(np.vstack(parts))
+    if abs(poly_area(H)) - sum(abs(poly_area(p)) for p in parts) > tol:
+        return False
+    tile.parts = [H if poly_area(H) > 0 else H[::-1]]
+    return True
 
 
 def merge_convex(pieces, tol=1e-9):
@@ -4957,6 +4978,27 @@ def top_guides(R, gcuts, guides, log=print):
     pitch = TILE_L + JOINT
     tiles, st = [], dict(cent=np.zeros((0, 3)), li=0)
     course_tiles, ctrees = {}, {}
+    zt = R.V[vt2.query(P0[:, :2])[1], 2]
+    FP = P0[[i_ for i_ in range(len(P0)) if kinds[i_] == 'support' and zt[i_] < GROUND_Z], :2] if FOOT_GROUND else np.zeros((0, 2))
+    ftree = cKDTree(FP) if len(FP) else None
+
+    def cut_tips(P, Nn):
+        """A course ending at a foot on the floor: cut back to FOOT_TIP from the foot (there it still runs straight
+        down the leg), to be run on straight to the floor. Returns P, Nn and which ends were cut."""
+        tip = [False, False]
+        if ftree is None:
+            return P, Nn, tip
+        dd = ftree.query(P[:, :2])[0]
+        keep = np.ones(len(P), bool)
+        if dd[0] < FOOT_TIP:
+            j = np.argmax(dd >= FOOT_TIP) if (dd >= FOOT_TIP).any() else len(P)
+            keep[:j] = False; tip[0] = True
+        if dd[-1] < FOOT_TIP:
+            j = len(P) - 1 - np.argmax(dd[::-1] >= FOOT_TIP) if (dd >= FOOT_TIP).any() else -1
+            keep[j + 1:] = False; tip[1] = True
+        if keep.sum() < 3 or arclen(P[keep])[-1] < 0.1:
+            return P, Nn, [False, False]
+        return P[keep], Nn[keep], tip
 
     def bed_on(tl, gi, k):                             # the tiles of the course before (same family) beside tl
         key = (gi, k - 1)
@@ -4979,16 +5021,19 @@ def top_guides(R, gcuts, guides, log=print):
                     vj = vt2.query(L[j_])[1]
                     oth = int(np.argmin(np.where(np.arange(len(guides)) == gi, np.inf, D[:, vj])))
                     end_in[e_] = 'half' if oth > gi else False
+        P, Nn, tip = cut_tips(P, Nn)
+        s = arclen(P)
+        EXT = TILE_L + (FOOT_TIP + FOOT_RUN if any(tip) else 0.0)
         a0 = 0.0
         if len(cent):                                  # the bond: a head joint under the middle of the tiles beside
             near = np.where(cKDTree(P).query(cent)[0] < 0.11)[0]
             if len(near):
                 xc = s[cKDTree(P).query(cent[near])[1]]
                 a0 = np.angle(np.mean(np.exp(2j * np.pi * (xc - TILE_L - JOINT / 2) / pitch))) / (2 * np.pi) * pitch
-        Pe, Ne = extend_line(P, Nn, TILE_L)
+        Pe, Ne = extend_line(P, Nn, EXT, base=0.12 if any(tip) else 0.03)
         se = arclen(Pe)
-        lo = 0.0 if end_in[0] else -TILE_L
-        hi = s[-1] if end_in[1] else s[-1] + TILE_L
+        lo = -EXT + TILE_L / 2 if tip[0] else 0.0 if end_in[0] else -TILE_L
+        hi = s[-1] + EXT - TILE_L / 2 if tip[1] else s[-1] if end_in[1] else s[-1] + TILE_L
         prev, push, n0 = None, 0.0, len(tiles)
         i = int(np.floor((lo - TILE_L - a0) / pitch)) - 1
         while True:
@@ -4998,7 +5043,7 @@ def top_guides(R, gcuts, guides, log=print):
             if a + TILE_L < lo or (end_in[0] and a + (0.5 if end_in[0] == 'half' else 0.0) * TILE_L < lo - 0.01):
                 i += 1
                 continue
-            tl = make_tile(R, Pe, se, Ne, a + TILE_L, li, i, 0.0, (gi, k, li, i))
+            tl = make_tile(R, Pe, se, Ne, a + EXT, li, i, 0.0, (gi, k, li, i))
             for _ in range(6):
                 if prev is None:
                     break
@@ -5006,7 +5051,7 @@ def top_guides(R, gcuts, guides, log=print):
                 if g_ >= JOINT - 0.0005:
                     break
                 push += (JOINT - g_) + 0.0005
-                tl = make_tile(R, Pe, se, Ne, a0 + i * pitch + push + TILE_L, li, i, 0.0, (gi, k, li, i))
+                tl = make_tile(R, Pe, se, Ne, a0 + i * pitch + push + EXT, li, i, 0.0, (gi, k, li, i))
             below = bed_on(tl, gi, k)
             if below:                                  # bedded on the course before: a straight tile on a bent course
                 sh = 0.0                               # comes closer to it at its ends, so it is moved off by the
@@ -5016,7 +5061,7 @@ def top_guides(R, gcuts, guides, log=print):
                         break
                     sg = 1.0 if (tl.C - nb.C) @ tl.g >= 0 else -1.0
                     sh = float(np.clip(sh + sg * (JOINT_MIN + 0.0008 - g_), -TOP_BED_PUSH, TOP_BED_PUSH))
-                    tl = make_tile(R, Pe, se, Ne, a0 + i * pitch + push + TILE_L, li, i, sh, (gi, k, li, i))
+                    tl = make_tile(R, Pe, se, Ne, a0 + i * pitch + push + EXT, li, i, sh, (gi, k, li, i))
             prev = tl
             tiles.append(tl)
             course_tiles.setdefault((gi, k), []).append(tl)
@@ -5284,6 +5329,8 @@ def lay_tiles(F, log=print):
     log('collision check (GJK on every pair of neighbouring tiles):')
     for t in tiles1 + tiles2 + tiles3:                  # (no outline edge shorter than SLIVER_EDGE: the cuts leave
         t.drop_slivers()                               # near-duplicate corners, drawn as tiny sharp faces)
+    nj = sum(join_near_convex(t) for t in tiles1 + tiles2 + tiles3)
+    log(f'tiles cut into two convex pieces on a nearly straight border joined back into one: {nj}')
     tiles, history = check_and_repair(tiles1 + tiles2 + tiles3, log=log)
     for t in tiles:                                    # (and none left by the clash cuts)
         t.drop_slivers()
