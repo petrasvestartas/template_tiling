@@ -4,7 +4,8 @@ layer, and its manifest, mada_vault.yaml.
     tna        form_diagram (the plan, z = 0), thrust_network (the same edges at their heights), force_diagram (beside the
                plan, scaled to its depth)
     falsework  profiles (the masonite boards), studs
-    tiling     layer_1_ribs, layer_2_fills, layer_3_top: one mesh per tile, named as in mada_tiles.obj
+    tiling     layer_1, layer_2, layer_3, each split by kind (ribs, knots, fills, top): one mesh per tile,
+               named as in mada_tiles.obj
 
 Millimetres, z up, as every laika scene. It reads only what the pipeline has written (the TNA JSONs, the fabrication OBJ,
 mada_tiles.obj), so export_tiling.export_all calls it at the end of every tiling run and the scene never lags the tiles.
@@ -35,7 +36,8 @@ WELD = 0.003                                  # metres: tile corners closer than
 TNA_COLOUR = {'form_diagram': Color(0.20, 0.20, 0.20), 'thrust_network': Color(0.10, 0.35, 0.75),
               'force_diagram': Color(0.75, 0.15, 0.15)}
 FALSEWORK_COLOUR = {'profile': Color(0.86, 0.78, 0.62), 'stud': Color(0.62, 0.45, 0.28)}
-LAYER_GROUP = {'L1': 'layer_1_ribs', 'L2': 'layer_2_fills', 'L3': 'layer_3_top'}
+KIND_GROUP = {'R': 'ribs', 'K': 'knots', 'F': 'fills', 't': 'top'}  # by the tile name: L1_R..., L2_F..., L3_top...
+LAYER_GROUP = {'L1': 'layer_1', 'L2': 'layer_2', 'L3': 'layer_3'}
 TILE_COLOUR = {'L1': Color(0.80, 0.45, 0.33), 'L2': Color(0.88, 0.66, 0.46), 'L3': Color(0.93, 0.80, 0.62),
                'L1_F': Color(0.91, 0.63, 0.48), 'L1_K': Color(0.55, 0.27, 0.20), 'L2_K': Color(0.66, 0.42, 0.27)}
 
@@ -160,13 +162,16 @@ def add_falsework(session, fabrication_obj):
 def add_tiling(session, tiles_obj):
     tiling = session.add_group('tiling')
     groups = {layer: session.add_group(name, tiling) for layer, name in LAYER_GROUP.items()}
+    kinds = {}
     counts = dict.fromkeys(LAYER_GROUP, 0)
     for name, (vertices, faces) in read_obj(tiles_obj).items():
         layer = name[:2]
         if layer in groups:
             kind = name[:4]
+            if kind not in kinds:                    # a sub-layer per kind: ribs, knots, fills
+                kinds[kind] = session.add_group(KIND_GROUP.get(kind[3], kind[3]), groups[layer])
             vertices, faces = welded(vertices, faces)
-            add_mesh(session, groups[layer], name, vertices, faces, TILE_COLOUR.get(kind, TILE_COLOUR[layer]))
+            add_mesh(session, kinds[kind], name, vertices, faces, TILE_COLOUR.get(kind, TILE_COLOUR[layer]))
             counts[layer] += 1
     return counts
 
@@ -174,8 +179,8 @@ def add_tiling(session, tiles_obj):
 def write_manifest(path, pb_name):
     with open(path, 'w') as f:
         f.write('# The MADA ribbed tile vault, written by template_tiling/tools/tiling/mada/export_viewer.py on every\n'
-                '# tiling run. One scene; its groups tna, falsework and tiling (layer_1_ribs, layer_2_fills,\n'
-                '# layer_3_top) are the layers to switch in the viewer. Millimetres.\n'
+                '# tiling run. One scene; its groups tna, falsework and tiling (layer_1, layer_2,\n'
+                '# layer_3, each split into ribs, knots, fills, top) are the layers to switch in the viewer. Millimetres.\n'
                 'name: "MADA ribbed tile vault"\n\n'
                 'items:\n'
                 f'  - file: "pb/{pb_name}"\n'
