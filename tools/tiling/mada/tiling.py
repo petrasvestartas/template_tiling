@@ -152,6 +152,9 @@ FILL_ITERS = 1           # ... rounds towards unit spacing (each lets the course
 FILL_SIMPLE = True       # petras 2026-12-01 "the bottom layers have the same mistakes": the fills laid like the top
                          # layer (joined course lines run past the ends, divided at the pitch, each course laid on the one
                          # before, whole tiles inside, cut exactly to the zone: a 2D cut in the plan of the surface)
+FOOT_GROUND = True       # petras 2026-12-01 ("tiles at the bottom are broken, they should be cut by the horizontal plane
+FOOT_RUN = 0.35          # at the support that touches the ground"): at a closing line or leg foot on the floor every layer
+GROUND_Z = 0.2           # runs on FOOT_RUN past it (plan) and is cut there by the floor plane only, not by the outline
 PATCH_COURSES = 'short'  # petras 2026-12-01 (markup on the fills): every patch tiled along its shortest edge, the courses
                          # parallel to it and stepping along the two long edges, the first course on it. Before:
                          # layer 2: 'low' = as built (construction video): every patch is filled from its lowest side up,
@@ -1204,6 +1207,10 @@ class Region:
             idx = self.btree2.query_ball_point(tile.C[:2], r)
         else:
             idx = self.btree.query_ball_point(c0, r)
+        if idx and FOOT_GROUND:                            # closing lines on the floor: the floor cuts there (gcuts)
+            if getattr(self, 'bground', None) is None:
+                self.bground = (np.array(self.bwhy, object) == 'support') & (self.BP[:, 2] < GROUND_Z + 0.1)
+            idx = [i for i in idx if not self.bground[i]]
         if not idx:
             self.drop_over_opening(tile)
             return tile
@@ -1276,6 +1283,36 @@ class Region:
                 slope[i] = gx * left[i, 0] + gy * left[i, 1]
             loops[0] = inset_clean(P, mask, FILL_SETBACK / np.sqrt(1 + slope ** 2))
         self.ptri, self.pbox = plan_triangles(loops[0], loops[1:])
+        ext = self.ground_ext()
+        if ext:
+            tri = np.array([[E[0], E[i], E[i + 1]] for E in ext for i in range(1, len(E) - 1)])
+            self.ptri = np.vstack([self.ptri, tri]); self.pbox = np.vstack([self.pbox, np.c_[tri.min(1), tri.max(1)]])
+
+    def ground_ext(self):
+        """The plan strips outside the outline's closing lines on the floor (FOOT_GROUND), FOOT_RUN wide, with a wedge at
+        each convex corner between two of them (CCW polygons). Tiles run on into them and only the floor cuts them."""
+        if getattr(self, '_gext', None) is not None:
+            return self._gext
+        self._gext = []
+        if not FOOT_GROUND:
+            return self._gext
+        P, kinds, _ = self.loops[0]
+        P = np.asarray(P, float)[:, :2]; kinds = list(kinds)
+        if poly_area(P) < 0:
+            P, kinds = P[::-1], list(np.roll(np.array(kinds[::-1], object), -1))
+        z = self.S[cKDTree(self.S[:, :2]).query(P)[1], 2]
+        n = len(P); out = [None] * n
+        for i in range(n):
+            p, q = P[i], P[(i + 1) % n]; e = q - p; L = np.linalg.norm(e)
+            if kinds[i] == 'support' and z[i] < GROUND_Z and z[(i + 1) % n] < GROUND_Z and L > 1e-9:
+                out[i] = np.array([e[1], -e[0]]) / L          # outward: right of the CCW edge
+                self._gext.append(np.array([p, p + FOOT_RUN * out[i], q + FOOT_RUN * out[i], q]))
+        for i in range(n):                                 # convex corners between two floor lines: the wedge
+            a, b = out[i - 1], out[i]
+            if a is not None and b is not None and a[0] * b[1] - a[1] * b[0] > 1e-6:
+                self._gext.append(np.array([P[i], P[i] + FOOT_RUN * a, P[i] + FOOT_RUN * b]))
+        self.ext_paths = [Path(np.vstack([E, E[:1]]), closed=True) for E in self._gext]
+        return self._gext
 
     def clip_plan(self, tile, dom=None):
         """petras 2026-12-01: cut a top tile vertically by the borders, exactly. The tile plane maps affinely onto the
@@ -1337,7 +1374,8 @@ class Region:
             c = (tile.C - (0.0 if self.plan_cuts else OFFSET[tile.layer]) * tile.n + p.mean(0) @ np.array([tile.t, tile.g]))[:2]
             if any(h.contains_point(c) for h in paths):
                 continue
-            if outer is not None and not outer.contains_point(c, radius=-1e-9) and not outer.contains_point(c, radius=1e-9):
+            if outer is not None and not outer.contains_point(c, radius=-1e-9) and not outer.contains_point(c, radius=1e-9) \
+                    and not any(E.contains_point(c) for E in (self.ground_ext() and self.ext_paths)):
                 continue
             keep.append(p)
         tile.parts = keep or [np.zeros((0, 2))]
@@ -4253,6 +4291,7 @@ def skeleton_rib_layer(M, gcuts, layer=1):
     joint at its ends. The node faces and leg feet are filled by carrying the tiles of the ribs that end there on into
     them, one rib after the other (at a node the rib whose chain runs on through it first, then by length); each
     later rib butts against the bands of the earlier ones, a joint off their edge."""
+    import copy
     S, sk, strips, segs = M['S'], M['skeleton'], M['scheme_strips'], M['segs']
     if M.get('net') is not None:                       # petras: the tiles on the network surfaces themselves (the ribs'
         S = net_surface(M)                             # ruled quads, the patches), not on a height field refitted to them
@@ -4344,6 +4383,14 @@ def skeleton_rib_layer(M, gcuts, layer=1):
             P = dedupe2(np.asarray(P, float), tol=1e-4)
             for _, k, end in face_ins(key, P):
                 node_end[(k, end)] = key
+    foot_end, ground_feet = set(), set()                # (rib, end) at a leg foot on the floor (FOOT_GROUND)
+    if FOOT_GROUND:
+        for key, P in sk['faces'].items():
+            P = dedupe2(np.asarray(P, float), tol=1e-4)
+            if key[0] == 'foot' and S.point(P)[:, 2].max() < GROUND_Z:
+                ground_feet.add(key)
+                for _, k, end in face_ins(key, P):
+                    foot_end.add((k, end))
     ROW = 0.5 * (TILE_W + JOINT) / (2 * scheme_half())          # the row axes, as a fraction of the width off the centre
     for k, q in sk['quads'].items():
         rul, n, r = q['rulings'], q['n'], M['ribs'][k]
@@ -4352,8 +4399,9 @@ def skeleton_rib_layer(M, gcuts, layer=1):
             sq = 0                                     # whole cells: the tile square to the rib, as one rigid piece
             for i, kind in enumerate(q['cells']):
                 cell = [rul[i][0], rul[i + 1][0], rul[i + 1][-1], rul[i][-1]]
-                if kind == 'wedge' and (k, 0 if i == 0 else 1) in node_end:
-                    continue                           # (at a node the rib is carried on by node_through)
+                if kind == 'wedge' and ((k, 0 if i == 0 else 1) in node_end or (k, 0 if i == 0 else 1) in foot_end):
+                    continue                           # (at a node the rib is carried on by node_through, at a foot
+                                                       # on the floor by whole tiles down to the floor)
                 if kind == 'tile':
                     pr, pl = S.point(np.array([rul[i][0] * 0.5 + rul[i + 1][0] * 0.5, rul[i][-1] * 0.5 + rul[i + 1][-1] * 0.5]))
                     xy = np.mean(cell, axis=0)
@@ -4786,6 +4834,9 @@ def skeleton_rib_layer(M, gcuts, layer=1):
                             tl.notes.append('knot'); keep(tl, tiles)
             continue
         reach = np.linalg.norm(P - cen, axis=1).max() * 2
+        on_floor = key in ground_feet                  # whole tiles on down past the foot, cut by the floor only
+        if on_floor:
+            reach += FOOT_RUN
         placed = []
         region = f'{key[0][0].upper()}{key[1]}'
         for rank, (_, k, end) in enumerate(ins):
@@ -4804,7 +4855,11 @@ def skeleton_rib_layer(M, gcuts, layer=1):
                         r['d'], (j, sd)) for j in range(int(np.ceil(reach / (TILE_L + JOINT))) + 1) for sd in (-1, 1)]
             for xy, dp, j in gen:
                 tl = tile(xy, dp, region, 1, j if layer == 1 else j[0], (0, -1, rank, j if layer == 1 else j[0]))
-                if not cut_to_face(tl, Q3):
+                if on_floor:                           # past the face only down to the floor (a tile off the face
+                    t2 = copy.deepcopy(tl)             # that does not reach the floor runs up the far side)
+                    if not cut_to_face(t2, Q3) and tl.vertices()[:, 2].min() > 0.03:
+                        continue
+                elif not cut_to_face(tl, Q3):
                     continue
                 for kk, _ in placed:
                     band_cut(tl, kk, mid)
