@@ -161,6 +161,46 @@ def poly_area(P):
     return 0.5 * float(np.sum(P[:, 0] * np.roll(P[:, 1], -1) - np.roll(P[:, 0], -1) * P[:, 1]))
 
 
+def convex_hull_2d(P):
+    """Andrew's monotone chain, counter-clockwise."""
+    P = np.unique(np.round(np.asarray(P, float), 12), axis=0)
+    if len(P) < 3:
+        return P
+    def half(Q):
+        h = []
+        for p in Q:
+            while len(h) >= 2 and (h[-1][0] - h[-2][0]) * (p[1] - h[-2][1]) - (h[-1][1] - h[-2][1]) * (p[0] - h[-2][0]) <= 1e-15:
+                h.pop()
+            h.append(p)
+        return h
+    lo, up = half(P), half(P[::-1])
+    return np.array(lo[:-1] + up[:-1])
+
+
+def merge_convex(pieces, tol=1e-9):
+    """Merge convex pieces (a tile cut triangle by triangle) into few convex parts: two pieces are joined when their
+    convex hull has no more area than the two together (Hertel-Mehlhorn style, greedy)."""
+    P = [np.asarray(p, float) for p in pieces if len(p) >= 3]
+    A = [poly_area(p) for p in P]
+    merged = True
+    while merged and len(P) > 1:
+        merged = False
+        for i in range(len(P)):
+            for j in range(i + 1, len(P)):
+                lo = np.maximum(P[i].min(0), P[j].min(0)); hi = np.minimum(P[i].max(0), P[j].max(0))
+                if (lo > hi + 1e-9).any():
+                    continue
+                H = convex_hull_2d(np.vstack([P[i], P[j]]))
+                if len(H) >= 3 and poly_area(H) <= A[i] + A[j] + tol:
+                    P[i], A[i] = H, A[i] + A[j]
+                    del P[j], A[j]
+                    merged = True
+                    break
+            if merged:
+                break
+    return P
+
+
 def poly_min_width(P):
     """Smallest width of a convex polygon (over its edge directions)."""
     if len(P) < 3:
@@ -920,6 +960,8 @@ class Region:
         convex parts (an L), one on each side of the corner, so no corner is lost. Returns the tile (or None)."""
         if self.cell is not None:
             self.clip_seam(tile)
+        if self.plan_cuts and self.clip_plan(tile):
+            return tile
         r = 0.5 * np.hypot(TILE_L, TILE_W) + 0.04
         c0 = tile.C - OFFSET[tile.layer] * tile.n          # the tile's foot on S: the outline samples are on S
         if self.plan_cuts:                                 # vertical cuts on the plan outline: found in plan
@@ -979,6 +1021,79 @@ class Region:
             tile.notes.append('corner')
         self.drop_over_opening(tile)
         return tile
+
+    def plan_domain(self):
+        """The plan of the region (outer loop less the openings) as a constrained Delaunay triangulation (CGAL): the
+        exact domain the top tiles are cut to, triangle by triangle."""
+        from compas_cgal import _triangulation, _types_std
+        loops = [np.asarray(L[0], float)[:, :2] for L in self.loops]
+        holes = _types_std.VectorRowMatrixXd()
+        for H in loops[1:]:
+            holes.append(np.ascontiguousarray(np.c_[H, np.zeros(len(H))]))
+        V, T = _triangulation.constrained_delaunay_triangulation(
+            np.ascontiguousarray(np.c_[loops[0], np.zeros(len(loops[0]))]), np.zeros((0, 3)), holes,
+            _types_std.VectorRowMatrixXd(), False)
+        V = np.asarray(V, float)[:, :2]; T = np.asarray(T, int)
+        tri = V[T]
+        a = 0.5 * ((tri[:, 1, 0] - tri[:, 0, 0]) * (tri[:, 2, 1] - tri[:, 0, 1]) - (tri[:, 2, 0] - tri[:, 0, 0]) * (tri[:, 1, 1] - tri[:, 0, 1]))
+        tri[a < 0] = tri[a < 0][:, ::-1]                   # counter-clockwise
+        keep = np.abs(a) > 1e-14
+        inside = [Path(np.vstack([P, P[:1]]), closed=True) for P in loops]
+        c = tri.mean(1)                                    # (only triangles of the domain: in the outer loop, in no opening)
+        keep &= inside[0].contains_points(c)
+        for h in inside[1:]:
+            keep &= ~h.contains_points(c)
+        self.ptri = tri[keep]
+        self.pbox = np.c_[self.ptri.min(1), self.ptri.max(1)]
+        area = np.abs(a[keep]).sum()
+        want = poly_area(loops[0]) - sum(abs(poly_area(H)) for H in loops[1:])
+        assert abs(area - abs(want)) < 1e-6 * max(1.0, abs(want)), (area, want)
+
+    def clip_plan(self, tile):
+        """petras 2026-12-01: cut a top tile vertically by the borders, exactly. The tile plane maps affinely onto the
+        plan (vertical projection), so a vertical cut is a 2D cut: the tile's plan outline is intersected with the plan
+        domain (Sutherland-Hodgman, tile against every domain triangle under it), the pieces merged into convex parts
+        and mapped back into the tile plane. Every piece is kept. False for a tile too steep to project (> 87 deg)."""
+        if getattr(self, 'ptri', None) is None:
+            self.plan_domain()
+        A = np.array([tile.t[:2], tile.g[:2]]).T           # plan = C2 + A @ (x, y)
+        det = float(np.linalg.det(A))
+        if abs(det) < 0.05:
+            return False
+        C2 = tile.C[:2]; Ai = np.linalg.inv(A)
+        out, cut = [], False
+        for part in tile.parts:
+            if len(part) < 3:
+                continue
+            W = C2 + part @ A.T
+            if poly_area(W) < 0:
+                W = W[::-1]
+            lo, hi = W.min(0), W.max(0)
+            j = np.where((self.pbox[:, 0] <= hi[0]) & (self.pbox[:, 2] >= lo[0]) & (self.pbox[:, 1] <= hi[1]) & (self.pbox[:, 3] >= lo[1]))[0]
+            pieces = []
+            for tri in self.ptri[j]:
+                Q = tri
+                for i in range(len(W)):
+                    p, q = W[i], W[(i + 1) % len(W)]
+                    nrm = np.array([p[1] - q[1], q[0] - p[0]])  # inward (left of a CCW edge)
+                    Q = clip_halfplane(Q, nrm[0], nrm[1], nrm @ p)
+                    if len(Q) < 3:
+                        break
+                if len(Q) >= 3 and poly_area(Q) > 1e-12:
+                    pieces.append(Q)
+            aw = poly_area(W)
+            if sum(poly_area(Q) for Q in pieces) >= aw * (1 - 1e-7):
+                out.append(part); continue
+            cut = True
+            for Q in merge_convex(pieces):
+                P = (Q - C2) @ Ai.T
+                out.append(P if poly_area(P) > 0 else P[::-1])
+        tile.parts = out or [np.zeros((0, 2))]
+        if cut:
+            tile.cut = True
+            if 'edge' not in tile.notes:
+                tile.notes.append('edge')
+        return True
 
     def drop_over_opening(self, tile):
         """Parts of a tile lying over an opening or outside the outline (a course run on past the border into the
