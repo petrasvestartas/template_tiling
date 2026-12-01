@@ -86,8 +86,9 @@ TOP_SIMPLE = True        # petras 2026-12-01: top courses joined, divided at the
 TOP_EDGE_RAMP = 0.0     # ... the band closing to zero over this distance towards the outline (clean border cuts)
 TOP_FANS = []   # [(7.10, -2.52)] (in work) petras 2026-12-01: where the vault touches the floor inside the plan (node 91, the right
 FAN_RADIUS = 0.45            # opening's corner) the courses run in rings round the foot (a fan), out to this geodesic
-FAN_CAP = 0.15               # (inside FAN_CAP the rings are too tight for a tile: a cap of straight courses)
+FAN_CAP = 0.3                # (inside FAN_CAP the rings are too tight for a tile: a cap of straight courses)
                              # radius, mitred to the main courses with a joint
+TOP_STACK = 'drop'           # petras 2026-12-01 "interior tiles must not be cut": each course laid on the one before
 TOP_COURSES = 'sections'   # petras 2026-12-01: on the fitted top surface, true offsets (geodesic parallels) of the line through
                          # the middle of the wall, both ways, at the course pitch; 'sections': least-squares section arc
                          # length on the network (petras 23:33 CET, before the fitted surface)
@@ -2450,15 +2451,26 @@ def extend_line(P, Nn, ext, base=0.03):
 
 
 def ring_polygon(R, df, level, F2):
-    """The plan polygon inside the level set df = level round a fan's foot F2 (the ring closes over the membrane that
-    spans the opening; an open ring is closed through the foot)."""
-    lines = join_lines(isolines(R.V, R.T, R.N, df, level))
-    P = max(lines, key=lambda L: len(L[0]))[0][:, :2]
-    if np.linalg.norm(P[0] - P[-1]) < 1e-6:
-        P = P[:-1]
-    else:
-        P = np.vstack([P, F2])
-    return P if poly_area(P) > 0 else P[::-1]
+    """The plan polygon inside the level set df = level round a fan's foot F2: the pieces of the ring (it closes over
+    the membrane that spans the opening, and breaks where it leaves the outline) ordered by their angle round the
+    foot and joined; a join runs outside the vault, where the plan cut takes over."""
+    pieces = []
+    for P, _ in join_lines(isolines(R.V, R.T, R.N, df, level)):
+        Q = P[:, :2]
+        if len(Q) < 2:
+            continue
+        if np.linalg.norm(Q[0] - Q[-1]) < 1e-6 and len(Q) > 3:
+            Q = Q[:-1]
+            return Q if poly_area(Q) > 0 else Q[::-1]
+        ang = np.unwrap(np.arctan2(Q[:, 1] - F2[1], Q[:, 0] - F2[0]))
+        if ang[-1] < ang[0]:
+            Q, ang = Q[::-1], ang[::-1]
+        pieces.append((np.arctan2(Q[0, 1] - F2[1], Q[0, 0] - F2[0]), Q))
+    pieces.sort(key=lambda p: p[0])
+    Q = np.vstack([q for _, q in pieces])
+    if len(pieces) == 1 and abs(np.unwrap(np.arctan2(Q[:, 1] - F2[1], Q[:, 0] - F2[0]))[[0, -1]] @ [-1, 1]) < np.pi:
+        Q = np.vstack([Q, F2])                         # an arc short of half a turn: closed through the foot
+    return Q if poly_area(Q) > 0 else Q[::-1]
 
 
 def make_fan(R, xy):
@@ -2557,7 +2569,24 @@ def tile_courses_simple(R, gcuts, prio_base=()):
     R.fans = [make_fan(R, xy) for xy in TOP_FANS]
     tiles, k = [], 0
 
-    def lay(P, Nn, k, li, shift, keep=None, away=None):
+    placed = {}                                        # course -> (centres tree, tiles): the courses laid so far
+    Gd = tri_grad(R.V, R.T, d)                         # (which way is up the field: away from the source line)
+    gtree = cKDTree(R.V[R.T].mean(1))
+    gap = JOINT_MIN + 0.001
+
+    def clearance(tl, others):
+        """The smallest gap from tl to the tiles `others` near it, and the nearest offender."""
+        best, who = np.inf, None
+        Vt = tl.vertices()
+        for o in others:
+            if np.linalg.norm(o.C - tl.C) > 0.25:
+                continue
+            dd = gjk(Vt, o.vertices())[0]
+            if dd < best:
+                best, who = dd, o
+        return best, who
+
+    def lay(P, Nn, k, li, shift, keep=None, away=None, below=None, up=1.0):
         if P[-1, 0] < P[0, 0]:                             # every course run from the wall side
             P, Nn, shift = P[::-1], Nn[::-1], -shift       # (reversed: its left side, higher d, is now on the right)
         s = arclen(P)
@@ -2569,29 +2598,66 @@ def tile_courses_simple(R, gcuts, prio_base=()):
         phase = 0.5 * pitch * (k % 2) - ext + 0.5 * JOINT
         Pe, Ne = extend_line(P, Nn, TILE_L)
         se = arclen(Pe)                                    # arc positions on the extended line: + TILE_L
-        for i in range(int(np.floor((-2 * TILE_L - phase) / pitch)), int(np.ceil((s[-1] + TILE_L - phase) / pitch)) + 1):
-            a = phase + i * pitch
-            if a + TILE_L <= -TILE_L or a >= s[-1] + TILE_L:
+        i = int(np.floor((-2 * TILE_L - phase) / pitch))
+        a = phase + i * pitch
+        prev = None
+        while a < s[-1] + TILE_L:
+            if a + TILE_L <= -TILE_L or (keep is not None and not keep(a)):
+                a += pitch; i += 1; prev = None
                 continue
-            if keep is not None and not keep(a):
-                continue
-            tl = make_tile(R, Pe, se, Ne, a + TILE_L, k, i, shift, prio_base + (k, li, i))
+            sh = shift
+            tl = make_tile(R, Pe, se, Ne, a + TILE_L, k, i, sh, prio_base + (k, li, i))
+            if below is not None:                          # petras: whole tiles inside, so each course is laid on the
+                for _ in range(16):                        # one before it, like a mason: a tile that would come closer
+                    moved = False                          # than the minimum joint is moved, never cut: along the course
+                    if prev is not None:                   # away from the last tile, across it away from the course below
+                        dd = gjk(prev.vertices(), tl.vertices())[0]
+                        if dd < gap:
+                            a += 1.5 * (gap - dd) + 0.001; moved = True
+                    dd, who = clearance(tl, below)
+                    if dd < gap and TOP_STACK == 'drop':      # a dropped course: where the course below has come
+                        tl = None                            # too close, this one ends (the gap gets cut pieces)
+                        break
+                    if dd < gap:
+                        sg = up * (1.0 if Gd[gtree.query(tl.C)[1]] @ tl.g >= 0 else -1.0)
+                        sh += sg * (1.5 * (gap - dd) + 0.001); moved = True
+                    if not moved:
+                        break
+                    tl = make_tile(R, Pe, se, Ne, a + TILE_L, k, i, sh, prio_base + (k, li, i))
+                else:
+                    tl.notes.append('unresolved %.1f' % (1000 * clearance(tl, below)[0]))
+                if tl is None:
+                    a += pitch; i += 1; prev = None
+                    continue
             R.clip(tl)
             apply_global(tl, gcuts)
             if away:
                 subtract_plan(tl, away)                    # an edge tile fills only what the course left open
             if tl.ok_size():
                 tiles.append(tl)
+                prev = tl
+            else:
+                prev = None
+            a += pitch; i += 1
 
-    ks = []                                            # pass 1: every course on its centre line
-    while R.o0 + k * PITCH < dmax:
-        v = R.o0 + k * PITCH + TILE_W / 2
-        if v + TILE_W / 2 > dmin:
+    ks = []                                            # pass 1: every course on its centre line, outwards from the
+    while R.o0 + k * PITCH < dmax:                     # source line both ways (each course laid on the one before)
+        if R.o0 + k * PITCH + TILE_W > dmin:
             ks.append(k)
-            if dmin < v < dmax:
-                for li, (P, Nn) in enumerate(join_lines(isolines(R.V, R.T, R.N, d, v))):
-                    lay(P, Nn, k, li, 0.0)
         k += 1
+    d0 = float(np.mean(d[np.asarray(R.src)]))
+    k0 = min(ks, key=lambda q: abs(R.o0 + q * PITCH + TILE_W / 2 - d0))
+    order = [q for q in ks if q >= k0] + [q for q in ks if q < k0][::-1]
+    for q in order:
+        v = R.o0 + q * PITCH + TILE_W / 2
+        n0 = len(tiles)
+        if dmin < v < dmax:
+            sgn = 1 if q > k0 else -1                      # (the two courses before: where one is missing, the next one
+            below = (placed.get(q - sgn, []) + placed.get(q - 2 * sgn, [])) if q != k0 else None   # sits on the other)
+            for li, (P, Nn) in enumerate(join_lines(isolines(R.V, R.T, R.N, d, v))):
+                lay(P, Nn, q, li, 0.0, below=below if below is not None else ([] if TOP_STACK else None),
+                    up=1.0 if q >= k0 else -1.0)
+        placed[q] = tiles[n0:] if TOP_STACK else []
     plan = {}                                          # the plan of the laid tiles per course: enlarged a little (the
     for tl in tiles:                                   # coverage test) and by a joint (cut away from the edge tiles)
         for part in tl.parts:
@@ -2606,7 +2672,7 @@ def tile_courses_simple(R, gcuts, prio_base=()):
                 plan.setdefault(tl.course, []).append((cov, B if poly_area(B) > 0 else B[::-1]))
     for k in ks:                                       # pass 2: what the strip of a course reaches past its tiles
         v = R.o0 + k * PITCH + TILE_W / 2
-        near = [(c[1], b) for c, b in plan.get(k - 1, []) + plan.get(k + 1, [])] + [(c[0], b) for c, b in plan.get(k, [])]
+        near = [(c[1], b) for c, b in plan.get(k - 2, []) + plan.get(k - 1, []) + plan.get(k + 1, []) + plan.get(k + 2, [])] + [(c[0], b) for c, b in plan.get(k, [])]
         away = [b for _, b in near]
         for side, ve in ((-1, v - TILE_W / 2 + eps), (1, v + TILE_W / 2 - eps)):
             if not dmin < ve < dmax:
@@ -3118,12 +3184,16 @@ def check_and_repair(tiles, max_rounds=8, log=print):
             elif A.layer == Bt.layer:
                 keep, cut = (A, Bt) if A.prio <= Bt.prio else (Bt, A)
                 repair_in_layer(keep, cut, keep.vertices(), cut.vertices())
+                if 'by same layer' not in cut.notes:
+                    cut.notes.append('by same layer')
                 touched.add(i if cut is A else j)
             else:
                 lo, up = (A, Bt) if A.layer < Bt.layer else (Bt, A)
                 dz = min_lift(lo, up)
                 if up.lift + dz > LIFT_MAX:            # a bed this thick is not mortar any more: cut the tile instead
                     repair_in_layer(lo, up, lo.vertices(), up.vertices())
+                    if 'by layer below' not in up.notes:
+                        up.notes.append('by layer below')
                 else:
                     up.lift += dz + 2e-4
                     if 'lifted' not in up.notes:
