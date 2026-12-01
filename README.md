@@ -41,5 +41,5 @@ The house style, the class constructor pattern and the floor pattern every templ
 
 ## MADA steps in Python
 
-The MADA ribbed tile vault step by step, each step shown in compas_viewer: [`tools/mada_steps`](tools/mada_steps)
-(`00_tna_basics.py`, `01_tna_form_finding.py`, `02_formwork.py`). `pip install compas compas_tna compas_viewer numpy scipy matplotlib`.
+The MADA ribbed tile vault step by step, one plain script per step in [`examples/mada`](examples/mada), each shown in
+compas_viewer (`00_tna_basics.py` to `04_tiling.py`); the library code they call is in `tools/tiling/mada`.
