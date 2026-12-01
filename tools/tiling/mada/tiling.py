@@ -88,7 +88,10 @@ TOP_FANS = []                # petras 2026-12-01 "complete bad": no fan. Was [(7
 FAN_RADIUS = 0.9             # opening's corner) the courses run in rings round the foot (a fan), out to this geodesic
 FAN_CAP = 0.3                # (inside FAN_CAP the rings are too tight for a tile: a cap of straight courses)
                              # radius, mitred to the main courses with a joint
-TOP_STACK = 'drop'           # petras 2026-12-01 "interior tiles must not be cut": each course laid on the one before
+STRIPE_GRAD = (0.95, 1.05)   # course spacing PITCH / |grad d| kept within 71-79 mm (joints 6-14 mm)
+TOP_STRIPES = False       # petras 2026-12-01 (node 91, after the fan): the top course lines from a stripe pattern
+                         # (Knoeppel et al. 2015) on the course field: the pitch kept, courses ending at forks
+TOP_STACK = 'stack'   # petras 2026-12-01: each course laid on the one below with a JOINT bed joint (Guastavino), cut only at the outline; where it is pushed past half a course off its line it tapers out as a seam (STACK_SEAM). 'drop', 'push': before
 TOP_COURSES = 'sections'   # petras 2026-12-01: on the fitted top surface, true offsets (geodesic parallels) of the line through
                          # the middle of the wall, both ways, at the course pitch; 'sections': least-squares section arc
                          # length on the network (petras 23:33 CET, before the fitted surface)
@@ -114,6 +117,11 @@ BORDER_ALONG = True      # as built: on the border ribs (shell edge, openings) l
 FILL_SETBACK = 0.5 * (JOINT + JOINT_MIN)   # the fill cut this far off the rib tiles' edge; its first course a whole
                          # joint off (the course line bends a little under a straight tile)
 FILL_FIELD = 'parallel'  # ... its courses parallels of the lowest side (see parallel_field), not geodesic offsets
+STACK_REACH = PITCH + 0.02   # 'stack': a tile below nearer than this is the one this tile is bedded against,
+STACK_PUSH = 0.5 * PITCH     # pushed off its line up to half a course (more: the course ends there), pulled down up
+STACK_PULL = 1.0 * PITCH     # to a whole course (into the strip a course ended in)
+STACK_SEAM = True            # petras 2026-12-01 (the South Africa vault): where a course runs out its last tiles are
+STACK_SEAM_MIN = 0.02        # cut to the width left (a tapering seam course); narrower than this: mortar
 FILL_STACK = 'push'      # ... a fill course too close to the one below moved up (the courses are near parallels:
                          # it moves by a few mm; the last course, at the far side, takes it up in its cut)
 FILL_DIRECTION = {5: 82, 9: 61, 17: 61, 22: 59, 27: 58, 35: 72, 39: 84, 45: 84, 52: 33, 61: 40, 62: 139, 75: 0, 76: 144,
@@ -2068,7 +2076,6 @@ def stripe_field(V, T, N, X, nu, iters=60):
     instead of the spacing being spread out of true. Returns psi and the edges with their omega."""
     E = np.unique(np.sort(np.vstack([T[:, [0, 1]], T[:, [1, 2]], T[:, [2, 0]]]), axis=1), axis=0)
     n = len(V)
-    cot = {}
     W = np.zeros(len(E))
     key = {(int(a), int(b)): i for i, (a, b) in enumerate(E)}
     area = np.zeros(n)
@@ -2131,12 +2138,9 @@ def stripe_lines(V, T, N, psi, E, om, level):
         if abs(sum(s * dj[e] for e, s in zip(es, sg))) > np.pi:
             continue                                  # a zero of psi inside: no stripe through it
         a0 = ph[int(tri[0])] - level                  # crossings in the triangle's own unwrapped phase
-        ends = []
-        acc = 0.0
-        pts = []
-        for k, (e, s) in enumerate(zip(es, sg)):
+        for e in es:
             for m, t in crossings(e):
-                pts.append(node(e, m, t))
+                node(e, m, t)
         # pair the crossings of equal level: in the triangle the phase is linear, so each level crosses two edges;
         # the levels are matched through the unwrapped phase at the crossing (start vertex + path along the edges)
         ph_tri = [a0, a0 + sg[0] * dj[es[0]], a0 + sg[0] * dj[es[0]] + sg[1] * dj[es[1]]]
@@ -2184,6 +2188,29 @@ def stripe_lines(V, T, N, psi, E, om, level):
         P = np.array([cache[c][0] for c in ch]); Nn = np.array([unit(cache[c][1]) for c in ch])
         res.append((P, Nn))
     return res
+
+
+def stripe_pattern(R):
+    """petras 2026-12-01: the top courses as a stripe pattern on the course field: its unit gradient (the smoothed
+    course direction) at the course pitch, the phase turned so that phase 0 is the course centre line of the field at
+    the source line. Away from node 91 the lines are the field's offsets; there the courses keep the pitch and end at
+    a few forks instead of squeezing."""
+    g = tri_grad(R.V, R.T, R.d)
+    gv = np.zeros((len(R.V), 3)); cnt = np.zeros(len(R.V))
+    for i in range(3):
+        np.add.at(gv, R.T[:, i], g); np.add.at(cnt, R.T[:, i], 1.0)
+    gv = gv / np.maximum(cnt, 1)[:, None]
+    gv -= np.einsum('ij,ij->i', gv, R.N)[:, None] * R.N
+    lo, hi = STRIPE_GRAD                               # the mason's slack: the joint between courses may run from 5 to
+    X = unit(gv) * np.clip(np.linalg.norm(gv, axis=1), lo, hi)[:, None]   # 15 mm, so the courses follow the field's
+    nu = 2 * np.pi / PITCH                             # offsets as long as its spacing stays in that range; only where it
+                                                       # does not (node 91) does the pattern need forks
+    psi, E, om = stripe_field(R.V, R.T, R.N, X, nu)
+    src = np.asarray(R.src)
+    c = R.o0 + TILE_W / 2
+    rot = np.angle(np.sum(np.exp(1j * nu * (R.d[src] - c)) * np.conj(psi[src]) / np.abs(psi[src])))
+    R.stripes = (psi * np.exp(1j * rot), E, om)
+    return R.stripes
 
 
 def section_field(R):
@@ -2860,6 +2887,32 @@ def tile_courses_simple(R, gcuts, prio_base=()):
         x_ref = float((R.V[:, :2] @ u_ref).min())
     tiles, k = [], 0
 
+    stripes = getattr(R, 'stripes', None)             # (psi, edges, omega): course lines from a stripe pattern
+    bt = cKDTree(R.BP[:, :2]) if getattr(R, 'BP', None) is not None else None
+    vt = cKDTree(R.V) if stripes is not None else None
+    lcache = {}
+
+    def course_lines(k, off):
+        """The centre line(s) of course k moved off across it: a level set of d, or with a stripe pattern its phase
+        line, each piece given to the course of its median d (a line through a fork belongs to one course)."""
+        v = R.o0 + k * PITCH + TILE_W / 2 + off
+        if stripes is None:
+            return join_lines(isolines(R.V, R.T, R.N, d, v)) if dmin < v < dmax else []
+        if off not in lcache:
+            by = {}
+            for P, Nn in stripe_lines(R.V, R.T, R.N, stripes[0], stripes[1], stripes[2], 2 * np.pi * off / PITCH):
+                if arclen(P)[-1] < 0.02:
+                    continue
+                kk = int(np.round((np.median(d[vt.query(P)[1]]) - off - R.o0 - TILE_W / 2) / PITCH))
+                j = len(P) // 2                         # oriented as a level set: higher d on its left
+                tg_ = P[min(j + 1, len(P) - 1)] - P[max(j - 1, 0)]
+                lf = unit(np.cross(Nn[j], tg_))
+                if d[vt.query(P[j] + 0.03 * lf)[1]] < d[vt.query(P[j] - 0.03 * lf)[1]]:
+                    P, Nn = P[::-1], Nn[::-1]
+                by.setdefault(kk, []).append((P, Nn))
+            lcache[off] = by
+        return lcache[off].get(k, [])
+
     placed = {}                                        # course -> (centres tree, tiles): the courses laid so far
     Gd = tri_grad(R.V, R.T, d)                         # (which way is up the field: away from the source line)
     gtree = cKDTree(R.V[R.T].mean(1))
@@ -2890,16 +2943,58 @@ def tile_courses_simple(R, gcuts, prio_base=()):
         phase = 0.5 * pitch * (k % 2) - ext + 0.5 * JOINT
         Pe, Ne = extend_line(P, Nn, TILE_L)
         se = arclen(Pe)                                    # arc positions on the extended line: + TILE_L
+        lo_a, hi_a = -2 * TILE_L, s[-1] + TILE_L
+        if stripes is not None and bt is not None:         # a stripe line ending inside (at a fork) is not run on
+            if bt.query(P[0, :2])[0] > 0.1:
+                lo_a = -0.5 * TILE_L
+            if bt.query(P[-1, :2])[0] > 0.1:
+                hi_a = s[-1] - 0.5 * TILE_L
         i = int(np.floor((-2 * TILE_L - phase) / pitch))
         a = phase + i * pitch
-        prev = None
+        prev, prev_sh = None, shift
         while a < s[-1] + TILE_L:
-            if a + TILE_L <= -TILE_L or (keep is not None and not keep(a)):
+            if a + TILE_L <= -TILE_L or a < lo_a or a > hi_a or (keep is not None and not keep(a)):
                 a += pitch; i += 1; prev = None
                 continue
             sh = shift
+            if stack == 'stack' and below and prev is not None:   # (from where the last tile of the course sat)
+                sh = prev_sh
             tl = make_tile(R, Pe, se, Ne, a + TILE_L, k, i, sh, prio_base + (k, li, i))
-            if below is not None:                          # petras: whole tiles inside, so each course is laid on the
+            if below is not None and stack == 'stack' and below:   # petras: laid on the course below like a mason:
+                for _ in range(12):                                # the bed joint to the tile below brought to JOINT,
+                    moved = False                                  # pulled down into a strip where a course ended,
+                    if prev is not None:                           # pushed up where the courses converge; a tile
+                        dd = tile_gap(prev, tl)                    # pushed more than half a course off its line
+                        if dd < gap:                               # ends the course there
+                            a += 1.5 * (gap - dd) + 0.001; moved = True
+                    dd, who = clearance(tl, below)
+                    sg = up * (1.0 if Gd[gtree.query(tl.C)[1]] @ tl.g >= 0 else -1.0)
+                    if dd < STACK_REACH and abs(dd - JOINT) > 0.0015:
+                        sh += sg * (JOINT - dd) * (1.0 if dd < JOINT else 0.9); moved = True
+                        sh = shift + float(np.clip(sh - shift, -STACK_PULL, np.inf))
+                    if sg * (sh - shift) > STACK_PUSH:     # the course runs out here (pushed past half a course off
+                        if STACK_SEAM:                        # its line): a seam tile, laid on the course below and cut
+                            vt = -(sh - shift) + sg * TILE_W / 2  # on its upper side to its own strip, so the course
+                            tl = make_tile(R, Pe, se, Ne, a + TILE_L, k, i, sh, prio_base + (k, li, i))
+                            subtract_tiles(tl, [o for o in below if np.linalg.norm(o.C - tl.C) < 0.3], JOINT_MIN + 0.001)
+                            tl.parts = [q for q in (clip_halfplane(p_, 0.0, -sg, -sg * vt) for p_ in tl.parts) if len(q) >= 3] or [np.zeros((0, 2))]
+                            tl.cut = True                     # above starts on its own line again (the course tapers
+                            tl.notes.append('seam')           # out as where the masonry from two sides meets)
+                            if tl.area() < STACK_SEAM_MIN * TILE_L:
+                                tl = None
+                        else:
+                            tl = None
+                        break
+                    if not moved:
+                        break
+                    tl = make_tile(R, Pe, se, Ne, a + TILE_L, k, i, sh, prio_base + (k, li, i))
+                if tl is not None and 'seam' not in tl.notes and clearance(tl, below)[0] < gap:
+                    tl = None
+                if tl is None:
+                    a += pitch; i += 1; prev = None
+                    continue
+                prev_sh = sh
+            elif below is not None:                          # petras: whole tiles inside, so each course is laid on the
                 for _ in range(16):                        # one before it, like a mason: a tile that would come closer
                     moved = False                          # than the minimum joint is moved, never cut: along the course
                     if prev is not None:                   # away from the last tile, across it away from the course below
@@ -2923,8 +3018,32 @@ def tile_courses_simple(R, gcuts, prio_base=()):
                     continue
             R.clip(tl)
             apply_global(tl, gcuts)
-            if away:                                       # an edge tile fills only what the course left open
-                subtract_tiles(tl, [o for o in away if np.linalg.norm(o.C - tl.C) < 0.3], JOINT)
+            if away:                                       # petras: "tiles must not be cut, fit at least inside the
+                def fits(t_):                              # boundaries": an edge tile is only ever cut by the outline;
+                    near_ = [o for o in away if np.linalg.norm(o.C - t_.C) < 0.3]   # where it would come closer than a
+                    saved, was = [p.copy() for p in t_.parts], t_.cut               # joint to a laid tile it slides
+                    hit = subtract_tiles(t_, near_, JOINT_MIN + 0.001)              # along its line (up to half a
+                    t_.parts, t_.cut = saved, was                                   # pitch) to a spot where it fits
+                    return not hit                                                  # whole, else it is left out
+                if tl.cut:                                 # (one the outline cuts anyway is cut off its neighbours
+                    subtract_tiles(tl, [o for o in away if np.linalg.norm(o.C - tl.C) < 0.3], JOINT)   # too)
+                got = tl if (tl.ok_size() and (tl.cut or fits(tl))) else None
+                for dlt in ([] if got is not None else [sg * x for x in np.arange(0.01, 0.5 * pitch, 0.01) for sg in (1, -1)]):
+                    t_ = make_tile(R, Pe, se, Ne, a + dlt + TILE_L, k, i, sh, prio_base + (k, li, i))
+                    R.clip(t_)
+                    apply_global(t_, gcuts)
+                    if t_.ok_size() and fits(t_):
+                        got = t_
+                        break
+                if got is None and STACK_SEAM:   # (petras 2026-12-01, the seam: a hole no whole tile
+                    subtract_tiles(tl, [o for o in away if np.linalg.norm(o.C - tl.C) < 0.3], JOINT)   # fits is
+                    if tl.ok_size() and tl.area() >= STACK_SEAM_MIN * TILE_L:   # filled with a tile cut to it)
+                        tl.notes.append('seam')
+                        got = tl
+                if got is None:
+                    a += pitch; i += 1; prev = None
+                    continue
+                tl = got
             if tl.ok_size():
                 tiles.append(tl)
                 prev = tl
@@ -2948,7 +3067,7 @@ def tile_courses_simple(R, gcuts, prio_base=()):
         if dmin < v < dmax:
             sgn = 1 if q > k0 else -1                      # (the two courses before: where one is missing, the next one
             below = (placed.get(q - sgn, []) + placed.get(q - 2 * sgn, [])) if q != k0 else None   # sits on the other)
-            for li, (P, Nn) in enumerate(join_lines(isolines(R.V, R.T, R.N, d, v))):
+            for li, (P, Nn) in enumerate(course_lines(q, 0.0)):
                 lay(P, Nn, q, li, 0.0, below=below if below is not None else ([] if TOP_STACK else None),
                     up=1.0 if q >= k0 else -1.0)
         placed[q] = tiles[n0:] if TOP_STACK else []
@@ -2972,7 +3091,7 @@ def tile_courses_simple(R, gcuts, prio_base=()):
         for side, ve in ((-1, v - TILE_W / 2 + eps), (1, v + TILE_W / 2 - eps)):
             if not dmin < ve < dmax:
                 continue
-            for lj, (P, Nn) in enumerate(join_lines(isolines(R.V, R.T, R.N, d, ve))):
+            for lj, (P, Nn) in enumerate(course_lines(k, ve - v)):
                 far = np.ones(len(P), bool)                # edge points under none of the tiles of this or the next courses
                 for (lo_, hi_, path), _ in near:
                     m = far & (P[:, 0] >= lo_[0]) & (P[:, 0] <= hi_[0]) & (P[:, 1] >= lo_[1]) & (P[:, 1] <= hi_[1])
@@ -3711,6 +3830,8 @@ def build_fields(log=print):
     if TOP_FIT:
         fit_top_surface(top, log)
     heat_field(top)
+    if TOP_STRIPES:
+        stripe_pattern(top)
     rep = field_report(top, H_MESH_TOP)
     log(f'  top: {len(top.V)} vertices, courses {top.how}; |grad d| median {rep["median"]:.3f}, within 2 %: {rep["within_2pc"]:.0%}')
     net = geodesic_network(M, strips, surf, log=log) if (RIB_ALONG == 'all' and not USE_SCHEME) else None
