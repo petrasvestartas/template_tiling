@@ -122,6 +122,8 @@ STACK_PUSH = 0.5 * PITCH     # pushed off its line up to half a course (more: th
 STACK_PULL = 1.0 * PITCH     # to a whole course (into the strip a course ended in)
 STACK_SEAM = True            # petras 2026-12-01 (the South Africa vault): where a course runs out its last tiles are
 STACK_SEAM_MIN = 0.02        # cut to the width left (a tapering seam course); narrower than this: mortar
+FILL_SEAM = True         # petras's colleague 2026-12-01: each fill from both long sides inwards, one seam course of
+                         # varying width down the middle (fill_seam)
 FILL_STACK = 'push'      # ... a fill course too close to the one below moved up (the courses are near parallels:
                          # it moves by a few mm; the last course, at the far side, takes it up in its cut)
 FILL_DIRECTION = {5: 82, 9: 61, 17: 61, 22: 59, 27: 58, 35: 72, 39: 84, 45: 84, 52: 33, 61: 40, 62: 139, 75: 0, 76: 144,
@@ -2863,6 +2865,73 @@ def tile_fan(R, fan, gcuts, prio_base=()):
     return tiles
 
 
+def fill_seam(R, gcuts, prio_base=(), f=None, log=None):
+    """petras's colleague, 2026-12-01 (the South Africa vault): a fill laid from both of its long sides inwards, each
+    course a geodesic parallel of its side at the course pitch with constant bed joints, and the geometric problem
+    solved once, where the masonry from the two sides meets: a seam course down the middle (where the distances to
+    the two sides are equal), its tiles cut lengthwise to the width left between the last whole courses, which
+    varies along it. The long sides are the two most nearly along the course direction petras drew (FILL_DIRECTION)."""
+    sides = [sd for sd in R.sides if len(sd['source']) >= 2]
+    a = np.radians(FILL_DIRECTION.get(f, 0.0)) if f in FILL_DIRECTION else None
+    def par(sd):
+        c = sd['source'][-1, :2] - sd['source'][0, :2]
+        if a is None:
+            return np.linalg.norm(c)
+        return abs(c @ np.array([np.cos(a), np.sin(a)])) / max(np.linalg.norm(c), 1e-12)
+    order = sorted(range(len(sides)), key=lambda i: -par(sides[i]))
+    if len(order) < 2:
+        return tile_courses_simple(R, gcuts, prio_base)
+    A, B = sides[order[0]], sides[order[1]]
+    V2 = R.S[:, :2]
+    D = []
+    for sd in (A, B):
+        src = on_polyline(V2, sd['source'][:, :2], tol=1e-6)
+        D.append(geodesic.heat_idt_far(R.V, R.T, src, log=None)[0] if len(src) else None)
+    if D[0] is None or D[1] is None:
+        return tile_courses_simple(R, gcuts, prio_base)
+    m = D[0] - D[1]                                    # < 0 on side A's half, > 0 on side B's
+    vt = cKDTree(V2)
+    save = (R.d, R.src, R.o0, getattr(R, 'n2', None), R.how)
+    laid = []
+    for side, (sd, d) in enumerate(zip((A, B), D)):
+        R.d, R.n2 = d, None
+        R.src = on_polyline(V2, sd['source'][:, :2], tol=1e-6)
+        R.o0 = FILL_SETBACK if sd['kind'] == 'rib' else 0.0
+        R.ptri = None
+        laid.append(tile_courses_simple(R, gcuts, prio_base + (side,)))
+    R.d, R.src, R.o0, R.n2, R.how = save
+    R.ptri = None
+    R.plan_domain()
+    def mvals(t):
+        Q = np.vstack([(t.centre + np.outer(p_[:, 0], t.t) + np.outer(p_[:, 1], t.g))[:, :2] for p_ in t.parts if len(p_) >= 3])
+        return m[vt.query(Q)[1]]
+    def clear_of(t, others, e):
+        saved, was = [q.copy() for q in t.parts], t.cut
+        hit = subtract_tiles(t, [o for o in others if np.linalg.norm(o.C - t.C) < 0.3], e)
+        t.parts, t.cut = saved, was
+        return not hit
+    near_seam = lambda t: np.abs(mvals(t)).min() < 2 * PITCH
+    keepA = [t for t in laid[0] if mvals(t).max() <= -JOINT]          # side A: its whole tiles on its half
+    kt = cKDTree(np.array([t.C for t in keepA])) if keepA else None
+    nearA = lambda t: [keepA[j] for j in kt.query_ball_point(t.C, 0.3)] if kt is not None else []
+    keepB = [t for t in laid[1] if mvals(t).min() >= JOINT              # side B: its half, and on past the middle
+             or (near_seam(t) and clear_of(t, nearA(t), JOINT_MIN + 0.001))]   # where a tile still fits
+    kept = keepA + keepB
+    seam = []                                          # the seam course: side A's next course, each tile cut lengthwise
+    for t in laid[0] + laid[1]:                        # to the strip left between the last whole courses (then side B's
+        if any(t is k_ for k_ in kept) or not near_seam(t):   # for what is still open)
+            continue
+        others = [o for o in kept + seam if np.linalg.norm(o.C - t.C) < 0.3]
+        subtract_tiles(t, others, JOINT)
+        if t.ok_size() and t.area() >= STACK_SEAM_MIN * TILE_L:
+            t.cut = True
+            t.notes.append('seam')
+            seam.append(t)
+    if log:
+        log(f'   F{f}: {len(kept)} whole tiles from rib/side {A.get("seg")} and {B.get("seg")}, {len(seam)} seam tiles')
+    return kept + seam
+
+
 def tile_courses_simple(R, gcuts, prio_base=()):
     """petras 2026-12-01: the top layer in four plain steps. (1) Every course line (the level set of the course field
     at the course centre) joined into one polyline and run on straight past both ends by a tile length, so a course
@@ -3628,16 +3697,36 @@ def check_and_repair(tiles, max_rounds=8, log=print):
     return [t for t in tiles if t.ok_size()], history
 
 
+TOP_CREASES = [                # petras 2026-12-01 "for these sharp creases it makes sense to have a seam": the creases of
+    ((7.00, -2.535), (7.31, -2.483), (7.60, -2.460)),   # the top surface (normals turning more than 10 deg within 6 cm),
+    ((4.772, -2.12), (4.755, -2.27), (4.745, -2.42)),   # from the node 91 foot up the arm and from the foot at the waist;
+]                              # each a parabola through 3 points (plan). The top tiles are cut on them, a joint apart.
 CREASE_SPLIT_DEG = 8.0   # a top tile over a network seam kinked more than this is split on the seam, each half bedded
 
 
-def split_on_creases(M, tiles, layer, log=print):
-    """Top tiles over a kinked seam of the network (a rib edge where patch and rib quad meet at an angle): each is cut
-    on the seam (half a joint off it on each side) and every piece bedded on its own side (best-fit plane of the
-    layer's level surface under it), instead of one flat tile bridging the kink."""
-    NS = net_surface(M)
+def crease_segments(lines, step=0.02):
+    """The plan segments (about step long) of the crease lines, each one parabola through its three points."""
+    segs = []
+    for A, B, C in lines:
+        A, B, C = (np.asarray(x, float) for x in (A, B, C))
+        Bc = 2 * B - 0.5 * (A + C)                     # (the control point that puts the parabola through B)
+        L = np.linalg.norm(B - A) + np.linalg.norm(C - B)
+        t = np.linspace(0, 1, max(int(L / step), 2) + 1)
+        E = bern2t_local(t) @ np.array([A, Bc, C])
+        segs += [(E[i], E[i + 1]) for i in range(len(E) - 1)]
+    return segs
+
+
+def split_on_creases(M, tiles, layer, log=print, segs=None, NS=None):
+    """Top tiles over a kinked seam of the network (a rib edge where patch and rib quad meet at an angle), or over a
+    crease line of the top surface (segs, with the surface NS): each is cut on the seam (half a joint off it on each
+    side) and every piece bedded on its own side (best-fit plane of the layer's level surface under it), instead of
+    one flat tile bridging the kink."""
+    NS = NS if NS is not None else net_surface(M)
     if NS is None:
         return tiles
+    if segs is not None:
+        return split_tiles_on(NS, tiles, layer, segs, 'crease seam', log)
     segs = []                                          # (a, b, kink deg) of the seam pieces, in plan
     t = np.linspace(0, 1, 41)
     for (kind, k), CV in M['net']['CV'].items():
@@ -3652,6 +3741,12 @@ def split_on_creases(M, tiles, layer, log=print):
             for i in range(len(E) - 1):
                 if max(ang[i], ang[i + 1]) > CREASE_SPLIT_DEG:
                     segs.append((E[i], E[i + 1]))
+    return split_tiles_on(NS, tiles, layer, segs, f'kinked seams (over {CREASE_SPLIT_DEG:.0f} deg)', log)
+
+
+def split_tiles_on(NS, tiles, layer, segs, what, log=print):
+    """Every tile of the layer that a seam segment (plan) runs through cut on it, half a joint off it on each side,
+    and each piece bedded on its own side."""
     if not segs:
         return tiles
     mids = cKDTree(np.array([0.5 * (a + b) for a, b in segs]))
@@ -3693,7 +3788,7 @@ def split_on_creases(M, tiles, layer, log=print):
             if nt.ok_size():
                 out_tiles.append(nt)
         n_split += 1
-    log(f'layer {layer}: {n_split} tiles split on kinked seams (over {CREASE_SPLIT_DEG:.0f} deg), each half bedded')
+    log(f'layer {layer}: {n_split} tiles split on {what}, each piece bedded on its side')
     return out_tiles
 
 
@@ -4295,7 +4390,10 @@ def lay_tiles(F, log=print):
     for f, R in regions.items():
         if FILL_SIMPLE:
             R.obstacles = obs
-        tl = (tile_courses_simple if FILL_SIMPLE else tile_courses)(R, gcuts, prio_base=(1000 + f,))   # the rib tiles win a clash
+        if FILL_SEAM and FILL_SIMPLE:                  # petras's colleague: from both long sides, a seam in the middle
+            tl = fill_seam(R, gcuts, prio_base=(1000 + f,), f=f, log=log)
+        else:
+            tl = (tile_courses_simple if FILL_SIMPLE else tile_courses)(R, gcuts, prio_base=(1000 + f,))   # the rib tiles win a clash
         tiles2 += tl
     log(f'fills: {sum(t.layer == 1 for t in tiles2)} tiles in layer 1, {sum(t.layer == 2 for t in tiles2)} in layer 2')
     tiles3 = tile_courses_simple(top, gcuts) if TOP_SIMPLE else tile_courses(top, gcuts)
@@ -4306,8 +4404,10 @@ def lay_tiles(F, log=print):
         keep3 = [t for t in tiles3 if on_network(getattr(top, 'fit_surf', None) or NS, t)]   # off its level (50 mm): a stray
         log(f'strays left out: {len(tiles2) - len(keep2)} in layer 2, {len(tiles3) - len(keep3)} in layer 3')
         tiles2, tiles3 = keep2, keep3
-    if getattr(top, 'fit_surf', None) is None:        # (the fitted top surface has no creases)
+    if getattr(top, 'fit_surf', None) is None:        # (the fitted top surface has no creases from the network seams)
         tiles3 = split_on_creases(M, tiles3, 3, log=log)
+    elif TOP_CREASES:                                  # petras 2026-12-01: a seam on the sharp creases of the top surface
+        tiles3 = split_on_creases(M, tiles3, 3, log=log, segs=crease_segments(TOP_CREASES), NS=top.fit_surf)
     log('collision check (GJK on every pair of neighbouring tiles):')
     tiles, history = check_and_repair(tiles1 + tiles2 + tiles3, log=log)
     extra = ([] if FILL_SIMPLE else fill_holes(M, tiles, 2, top, gcuts, log=log)) + ([] if TOP_SIMPLE else fill_holes(M, tiles, 3, top, gcuts, log=log))
