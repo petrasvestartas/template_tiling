@@ -9,9 +9,11 @@ Python, run from this folder. Inputs are read from `data/templates/mada/`, resul
 
 ```bash
 pip install compas compas_tna compas_cgal numpy scipy matplotlib ezdxf
+pip install git+https://github.com/petrasvestartas/laika_py.git   # the viewer scene
 python formfind_mada.py        # 1. thrust network            -> data/templates/mada/mada_thrust_network.json
 python develop_geometry.py     # 2. ribs, shell, falsework     -> build/mada/fabrication/ (DXF, OBJ, CSV, JSON, PNG)
 python tiling.py               # 3. the three tile layers      -> build/mada/tiling/ (DXF, OBJ, CSV, IGES, JSON, PNG)
+                               #    and the viewer scene       -> build/mada/tiling/viewer/ (mada_vault.pb, .yaml)
 ```
 
 | File | What it does |
@@ -21,6 +23,7 @@ python tiling.py               # 3. the three tile layers      -> build/mada/til
 | `export_fabrication.py`, `pictures.py` | The fabrication exports and pictures of step 2 |
 | `tiling.py` | The three tile layers of the paper and Fig. 2b: rib layer (one tile across each rib, on the falsework), fill layer (each patch from its lowest side, two rows along the border ribs), top layer (one running bond along the free edges, seams where they meet). Tiles 140 x 65 x 20 mm, 10 mm joints and beds, every tile pair checked for collisions |
 | `export_tiling.py`, `iges.py` | The tiling exports: tiles as 3D DXF (layers TILES_RIB/PATCH/TOP, cut tiles on *_CUT) and OBJ, the tile list with every cut outline (CSV), the faired surface as a bicubic NURBS (IGES, with its outline and openings as trim polylines), the exploded view and the layer plans |
+| `export_viewer.py` | The scene for the laika web viewer, written at the end of every tiling run: `mada_vault.pb` with the groups `tna` (form diagram, thrust network, force diagram), `falsework` (profiles, studs) and `tiling` (`layer_1_ribs`, `layer_2_fills`, `layer_3_top`, one mesh per tile), in millimetres, and its manifest `mada_vault.yaml`. With the `[r2]` profile in `~/.aws/credentials` and the laika checkout beside this repository (or `LAIKA=<dir>`), it is published as the viewer's live scene by `laika/bash/view_live.sh`; `MADA_VIEWER_PUBLISH=0` keeps it local. `python export_viewer.py [tiling_out]` rewrites it from the last run's files |
 | `geodesic.py` | Geodesic distance for the courses: the heat method on the intrinsic Delaunay triangulation (CGAL's robust mode), and a Steiner-graph shortest-path solver that checks it |
 | `fig2b/` | Measurements of the tile layers on Fig. 2b of the paper (tile size, rib pitch, course directions). They read the page-25 vector drawing, extracted from the paper with pdfplumber; the paper is not part of this repository |
 | `trace/` | The scripts used while tracing the form and force diagrams from the published figures, kept as run (they read pictures and intermediate files that are not part of this repository) |

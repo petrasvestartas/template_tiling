@@ -290,4 +290,9 @@ def export_all(F, out):
     with open(os.path.join(out, 'mada_tiling.json'), 'w') as f:
         json.dump(summary, f, indent=1, default=lambda o: o.tolist() if hasattr(o, 'tolist') else str(o))
     print(f'exports in {out}: NURBS fit rms {nurbs["fit_rms_mm"]:.2f} mm, max {nurbs["fit_max_mm"]:.1f} mm')
+    try:                                              # the laika web viewer's scene, rewritten with every tiling run
+        from export_viewer import export_viewer
+        export_viewer(out)
+    except Exception as error:
+        print(f'viewer scene not written: {error!r}')
     return summary
