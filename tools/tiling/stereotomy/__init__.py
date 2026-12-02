@@ -48,6 +48,11 @@ from .exporters import (
     export_limit_analysis,
     export_robotic_json,
 )
+from .guastavino_stairs import (
+    GuastavinoStairModel,
+    StairPart,
+    build_all_guastavino_stairs,
+)
 
 __all__ = [
     "NURBSSurface",
