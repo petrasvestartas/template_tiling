@@ -106,6 +106,23 @@ std::vector<TileCpp> tile_nurbs_spine_rib_cpp(
     const std::string& group_name = "nurbs_rib"
 );
 
+// Build exact 3D clipped masonry blocks (horizontal treads, vertical risers, curved-soffit spandrel bricks)
+// with exact 3D GJK collision clearance against prior same-layer blocks and lower vault layers
+std::vector<TileCpp> build_clipped_masonry_blocks_cpp(
+    const Eigen::MatrixXd& centers,
+    const Eigen::MatrixXd& exs,
+    const Eigen::MatrixXd& eys,
+    const Eigen::MatrixXd& ezs,
+    const Eigen::MatrixXd& dims,
+    const std::vector<Eigen::MatrixXd>& block_planes,
+    const std::vector<TileCpp>& prior_tiles = {},
+    const std::vector<TileCpp>& lower_tiles = {},
+    double joint_min = 0.005,
+    double min_bed = 0.005,
+    int layer_id = 3,
+    const std::string& group_name = "stair_masonry"
+);
+
 // Audit arbitrary multi-layer tile lists via exact 3D GJK
 std::vector<std::pair<double, int>> audit_multi_layers_cpp(
     const std::vector<std::vector<TileCpp>>& layers

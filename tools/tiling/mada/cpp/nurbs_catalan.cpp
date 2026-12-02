@@ -523,34 +523,37 @@ bool bevel_trim_against_tile(TileCpp& t, const TileCpp& obs, double gap, double 
     auto nf = t.faces;
     bool did = false;
     if (!clip_poly3d_halfspace(nv, nf, n_sep, cut_off, did)) return false;
-    if (polyhedron_volume(nv, nf) < 0.07 * full_vol) return false;
+    if (polyhedron_volume(nv, nf) < 0.008 * full_vol) return false;
 
     std::vector<Eigen::MatrixXd> nparts;
-    for (const auto& pv : t.parts) {
-        Eigen::VectorXd vals = (pv * n_sep).array() - cut_off;
-        if (vals.maxCoeff() <= 1e-9) continue;
-        if (vals.minCoeff() >= -1e-9) {
-            nparts.push_back(pv);
-        } else {
-            // Keep surviving + intersection points as convex hull point cloud
-            std::vector<Eigen::Vector3d> pts;
-            for (int i = 0; i < pv.rows(); ++i) {
-                if (vals[i] >= -1e-10) pts.push_back(pv.row(i).transpose());
-                for (int j = i + 1; j < pv.rows(); ++j) {
-                    if ((vals[i] >= 0.0) != (vals[j] >= 0.0)) {
-                        double s = std::clamp(vals[i] / (vals[i] - vals[j]), 0.0, 1.0);
-                        pts.push_back((pv.row(i) + s * (pv.row(j) - pv.row(i))).transpose());
+    if (t.parts.size() <= 1) {
+        nparts.push_back(nv);
+    } else {
+        for (const auto& pv : t.parts) {
+            Eigen::VectorXd vals = (pv * n_sep).array() - cut_off;
+            if (vals.maxCoeff() <= 1e-9) continue;
+            if (vals.minCoeff() >= -1e-9) {
+                nparts.push_back(pv);
+            } else {
+                std::vector<Eigen::Vector3d> pts;
+                for (int i = 0; i < pv.rows(); ++i) {
+                    if (vals[i] >= -1e-10) pts.push_back(pv.row(i).transpose());
+                    for (int j = i + 1; j < pv.rows(); ++j) {
+                        if ((vals[i] >= 0.0) != (vals[j] >= 0.0)) {
+                            double s = std::clamp(vals[i] / (vals[i] - vals[j]), 0.0, 1.0);
+                            pts.push_back((pv.row(i) + s * (pv.row(j) - pv.row(i))).transpose());
+                        }
                     }
                 }
-            }
-            if (pts.size() >= 4) {
-                Eigen::MatrixXd pm(pts.size(), 3);
-                for (size_t k = 0; k < pts.size(); ++k) pm.row(k) = pts[k].transpose();
-                nparts.push_back(std::move(pm));
+                if (pts.size() >= 4) {
+                    Eigen::MatrixXd pm(pts.size(), 3);
+                    for (size_t k = 0; k < pts.size(); ++k) pm.row(k) = pts[k].transpose();
+                    nparts.push_back(std::move(pm));
+                }
             }
         }
+        if (nparts.empty()) nparts.push_back(nv);
     }
-    if (nparts.empty()) nparts.push_back(nv);
 
     t.verts = std::move(nv);
     t.faces = std::move(nf);
@@ -1130,7 +1133,7 @@ std::vector<TileCpp> tile_nurbs_courses_cpp(
                 RawPiece rp;
                 for (const auto& puv : cp.outer_uv) rp.outer_loc.push_back(M_uv_to_loc * (puv - uv0));
                 if (signed_area_ring_2d(rp.outer_loc) < 0.0) std::reverse(rp.outer_loc.begin(), rp.outer_loc.end());
-                if (signed_area_ring_2d(rp.outer_loc) < 0.025 * tile_L * tile_W) continue;
+                if (signed_area_ring_2d(rp.outer_loc) < 0.006 * tile_L * tile_W) continue;
                 for (const auto& cv : cp.convex_uv) {
                     std::vector<Eigen::Vector2d> cloc;
                     for (const auto& puv : cv) cloc.push_back(M_uv_to_loc * (puv - uv0));
@@ -1182,7 +1185,7 @@ std::vector<TileCpp> tile_nurbs_courses_cpp(
                 }
             }
             if (!survived) continue;
-            if (polyhedron_volume(verts, faces) < 0.025 * full_vol) continue;
+            if (polyhedron_volume(verts, faces) < 0.006 * full_vol) continue;
 
             std::vector<Eigen::MatrixXd> parts3d;
             if (!rp.uv_cut || rp.parts_loc.size() <= 1) {
@@ -1259,8 +1262,8 @@ std::vector<TileCpp> tile_nurbs_courses_cpp(
     const double phi_min = field.phi.minCoeff();
     const double phi_max = field.phi.maxCoeff();
 
-    double c_cur = phi_min - (1.45 - course_phase) * pitch_phi;
-    const double c_end = phi_max + 1.45 * pitch_phi;
+    double c_cur = phi_min - (1.0 + course_phase) * pitch_phi;
+    const double c_end = phi_max + 1.65 * pitch_phi;
 
     std::vector<TileCpp> all_tiles;
     all_tiles.reserve(2400);
@@ -1274,18 +1277,18 @@ std::vector<TileCpp> tile_nurbs_courses_cpp(
         double c_mid = c_cur + 0.5 * pitch_phi;
         std::vector<NurbsContourBranch> branches;
 
-        if (c_mid > phi_min + 0.05 * pitch_phi && c_mid < phi_max - 0.05 * pitch_phi) {
+        if (c_mid > phi_min + 0.02 * pitch_phi && c_mid < phi_max - 0.02 * pitch_phi) {
             branches = extract_nurbs_contours(V_mesh, UV_mesh, F_mesh, field.phi, c_mid, field.G, field.N_f);
         } else {
             // Shift nearest interior contour along intrinsic surface uphill normal in UV
-            double ref_lv = (c_mid <= phi_min + 0.05 * pitch_phi)
-                                ? std::min(phi_min + 0.22 * pitch_phi, 0.5 * (phi_min + phi_max))
-                                : std::max(phi_max - 0.22 * pitch_phi, 0.5 * (phi_min + phi_max));
+            double ref_lv = (c_mid <= phi_min + 0.02 * pitch_phi)
+                                ? std::min(phi_min + 0.18 * pitch_phi, 0.5 * (phi_min + phi_max))
+                                : std::max(phi_max - 0.18 * pitch_phi, 0.5 * (phi_min + phi_max));
             double delta_3d = (c_mid - ref_lv) / std::max(gn_ref, 0.75);
             auto ref_brs = extract_nurbs_contours(V_mesh, UV_mesh, F_mesh, field.phi, ref_lv, field.G, field.N_f);
             for (auto& rb : ref_brs) {
                 int m = rb.UV.rows();
-                if (m < 3) continue;
+                if (m < 2) continue;
                 NurbsContourBranch sb;
                 sb.UV.resize(m, 2);
                 sb.P3.resize(m, 3);
@@ -1318,15 +1321,15 @@ std::vector<TileCpp> tile_nurbs_courses_cpp(
         std::vector<double> next_shift_d;
 
         for (const auto& br : branches) {
-            if (br.P3.rows() < 3) continue;
+            if (br.P3.rows() < 2) continue;
 
-            // Resample to uniform 5 mm 3D arc-length along offset surface (extending open ends by 1.2 * L_along)
+            // Resample to uniform 5 mm 3D arc-length along offset surface (extending open ends by 1.35 * L_along)
             Eigen::MatrixXd raw_uv = br.UV;
             Eigen::MatrixXd raw_p3 = surf.eval_offset_points(raw_uv, h_off);
-            const bool closed = br.is_closed && ((raw_p3.row(0) - raw_p3.row(raw_p3.rows() - 1)).norm() < 0.04);
+            const bool closed = br.is_closed && (raw_p3.rows() >= 3) && ((raw_p3.row(0) - raw_p3.row(raw_p3.rows() - 1)).norm() < 0.04);
 
             if (!closed) {
-                const double ext_len = 1.25 * L_along;
+                const double ext_len = 1.35 * L_along;
                 int m0 = raw_uv.rows();
                 // Pick nearest point at least 2 cm away along the branch (or fallback to adjacent vertex) for stable tangent
                 int ks = 1;
@@ -1624,7 +1627,7 @@ std::vector<TileCpp> tile_nurbs_courses_cpp(
                                         alive_c = false; break;
                                     }
                                 }
-                                if (alive_c && polyhedron_volume(cand.verts, cand.faces) >= 0.025 * full_vol) {
+                                if (alive_c && polyhedron_volume(cand.verts, cand.faces) >= 0.006 * full_vol) {
                                     cand.parts = {cand.verts};
                                     update_tile_bounds(cand);
                                     ok_c = true;
@@ -1927,7 +1930,7 @@ std::vector<TileCpp> tile_nurbs_spine_rib_cpp(
                 ring_loc.clear();
                 for (const auto& puv : cl[0].outer_uv) ring_loc.push_back(M_u2l * (puv - uvo));
                 if (signed_area_ring_2d(ring_loc) < 0.0) std::reverse(ring_loc.begin(), ring_loc.end());
-                if (signed_area_ring_2d(ring_loc) < 0.08 * tile_along * tile_across) return false;
+                if (signed_area_ring_2d(ring_loc) < 0.008 * tile_along * tile_across) return false;
                 uv_cut = true;
             }
         }
@@ -1959,7 +1962,7 @@ std::vector<TileCpp> tile_nurbs_spine_rib_cpp(
                 else outline_cut = true;
             }
         }
-        if (polyhedron_volume(verts, faces) < 0.08 * full_vol) return false;
+        if (polyhedron_volume(verts, faces) < 0.008 * full_vol) return false;
 
         t_out.c = c3; t_out.ex = ex; t_out.ey = ey; t_out.ez = ez;
         t_out.verts = verts;
@@ -1975,15 +1978,15 @@ std::vector<TileCpp> tile_nurbs_spine_rib_cpp(
     };
 
     std::vector<TileCpp> out;
-    double sc = 0.5 * tile_along + phase_shift;
+    double sc = std::max(0.0, 0.5 * tile_along + phase_shift);
     bool has_prev = false;
     Eigen::MatrixXd prev_box;
 
-    while (sc <= S_end - 0.15 * tile_along) {
+    while (sc <= S_end + 0.45 * tile_along) {
         if (has_prev) {
             double lo = sc + tile_along + joint_min;
-            double hi = std::min(sc + tile_along + 0.065, S_end);
-            if (lo > S_end - 0.10 * tile_along) break;
+            double hi = std::min(sc + tile_along + 0.065, S_end + 0.5 * tile_along);
+            if (lo > S_end + 0.45 * tile_along) break;
             for (int it = 0; it < 10; ++it) {
                 double mid = 0.5 * (lo + hi);
                 Eigen::Vector2d uvm; Eigen::Vector3d tgm;
@@ -2041,10 +2044,147 @@ std::vector<TileCpp> tile_nurbs_spine_rib_cpp(
             }
         }
         if (!ok_p) continue;
-        for (int k = std::max(0, static_cast<int>(out.size()) - 2); k < static_cast<int>(out.size()); ++k) {
-            if (tile_distance_3d(t, out[k]) < joint_min) { ok_p = false; break; }
+        for (size_t k = 0; k < out.size(); ++k) {
+            if ((out[k].center - t.center).squaredNorm() <= std::pow(out[k].radius + t.radius + 0.03, 2) &&
+                tile_distance_3d(t, out[k]) < joint_min) {
+                if (!bevel_trim_against_tile(t, out[k], joint_min + 0.0005, full_vol)) { ok_p = false; break; }
+            }
         }
         if (!ok_p) continue;
+
+        out.push_back(std::move(t));
+    }
+    return out;
+}
+
+std::vector<TileCpp> build_clipped_masonry_blocks_cpp(
+    const Eigen::MatrixXd& centers,
+    const Eigen::MatrixXd& exs,
+    const Eigen::MatrixXd& eys,
+    const Eigen::MatrixXd& ezs,
+    const Eigen::MatrixXd& dims,
+    const std::vector<Eigen::MatrixXd>& block_planes,
+    const std::vector<TileCpp>& prior_tiles,
+    const std::vector<TileCpp>& lower_tiles,
+    double joint_min,
+    double min_bed,
+    int layer_id,
+    const std::string& group_name
+) {
+    const int nB = static_cast<int>(centers.rows());
+    std::vector<TileCpp> out;
+    out.reserve(nB);
+
+    for (int bi = 0; bi < nB; ++bi) {
+        Eigen::Vector3d c = centers.row(bi).transpose();
+        Eigen::Vector3d ex = exs.row(bi).transpose().normalized();
+        Eigen::Vector3d ey = eys.row(bi).transpose().normalized();
+        Eigen::Vector3d ez = ezs.row(bi).transpose().normalized();
+        double L = dims(bi, 0), W = dims(bi, 1), T = dims(bi, 2);
+        double full_vol = L * W * T;
+        if (full_vol <= 1e-9) continue;
+
+        double hx = 0.5 * L, hy = 0.5 * W, hz = 0.5 * T;
+        Eigen::MatrixXd verts(8, 3);
+        const double sx[4] = {-hx, hx, hx, -hx};
+        const double sy[4] = {-hy, -hy, hy, hy};
+        for (int i = 0; i < 4; ++i) {
+            Eigen::Vector3d mid = c + sx[i] * ex + sy[i] * ey;
+            verts.row(i)     = (mid - hz * ez).transpose();
+            verts.row(i + 4) = (mid + hz * ez).transpose();
+        }
+        std::vector<std::vector<int>> faces = {
+            {3, 2, 1, 0}, {4, 5, 6, 7},
+            {0, 1, 5, 4}, {1, 2, 6, 5}, {2, 3, 7, 6}, {3, 0, 4, 7}
+        };
+
+        bool outline_cut = false, floor_cut = false, alive = true;
+        if (bi < static_cast<int>(block_planes.size())) {
+            const auto& pls = block_planes[bi];
+            for (int pi = 0; pi < pls.rows(); ++pi) {
+                Eigen::Vector3d pn = pls.row(pi).head<3>().transpose();
+                double pd = pls(pi, 3);
+                double nrm = pn.norm();
+                if (nrm < 1e-12) continue;
+                pn /= nrm; pd /= nrm;
+                bool did = false;
+                if (!clip_poly3d_halfspace(verts, faces, pn, pd, did)) { alive = false; break; }
+                if (did) {
+                    if (pn.z() > 0.94 && std::abs(pd) < 0.02) floor_cut = true;
+                    else outline_cut = true;
+                }
+            }
+        }
+        if (!alive) continue;
+        if (polyhedron_volume(verts, faces) < 0.006 * full_vol) continue;
+
+        TileCpp t;
+        t.c = c; t.ex = ex; t.ey = ey; t.ez = ez;
+        t.verts = std::move(verts);
+        t.faces = std::move(faces);
+        t.parts = {t.verts};
+        t.outline_cut = outline_cut;
+        t.floor_cut = floor_cut;
+        t.is_cut = outline_cut || floor_cut;
+        t.layer = layer_id;
+        t.group = group_name;
+        update_tile_bounds(t);
+
+        // Trim cleanly against any colliding lower-layer vault tiles (e.g. curved extrados of L2) along their surface normal +ez!
+        bool ok = true;
+        for (int pass = 0; pass < 3 && ok; ++pass) {
+            bool trimmed_any = false;
+            for (const auto& lt : lower_tiles) {
+                if ((lt.center - t.center).squaredNorm() > std::pow(lt.radius + t.radius + 0.04, 2)) continue;
+                if (tile_distance_3d(t, lt) < min_bed) {
+                    Eigen::Vector3d n_up = lt.ez.normalized();
+                    if (n_up.z() < 0.0) n_up = -n_up;
+                    double sup = (lt.verts * n_up).maxCoeff() + min_bed + 0.0005;
+                    bool did = false;
+                    if (!clip_poly3d_halfspace(t.verts, t.faces, n_up, sup, did)) { ok = false; break; }
+                    if (polyhedron_volume(t.verts, t.faces) < 0.008 * full_vol) { ok = false; break; }
+                    t.parts = {t.verts};
+                    t.is_cut = true;
+                    t.outline_cut = true;
+                    update_tile_bounds(t);
+                    trimmed_any = true;
+                }
+            }
+            if (!trimmed_any) break;
+        }
+        if (!ok) continue;
+
+        // Verify final clearance against all lower_tiles
+        for (const auto& lt : lower_tiles) {
+            if ((lt.center - t.center).squaredNorm() > std::pow(lt.radius + t.radius + 0.04, 2)) continue;
+            if (tile_distance_3d(t, lt) < min_bed - 0.0004) { ok = false; break; }
+        }
+        if (!ok) continue;
+
+        // Check & bevel-trim against prior_tiles and already-placed blocks in this layer
+        auto check_obs = [&](const std::vector<TileCpp>& list) {
+            for (const auto& pt : list) {
+                if ((pt.center - t.center).squaredNorm() > std::pow(pt.radius + t.radius + 0.04, 2)) continue;
+                if (tile_distance_3d(t, pt) < joint_min) {
+                    if (!bevel_trim_against_tile(t, pt, joint_min + 0.0005, full_vol)) { ok = false; break; }
+                }
+            }
+        };
+        check_obs(prior_tiles);
+        if (!ok) continue;
+        check_obs(out);
+        if (!ok) continue;
+
+        // Final sanity verify
+        for (const auto& pt : prior_tiles) {
+            if ((pt.center - t.center).squaredNorm() <= std::pow(pt.radius + t.radius + 0.03, 2) &&
+                tile_distance_3d(t, pt) < joint_min - 0.0004) { ok = false; break; }
+        }
+        for (const auto& pt : out) {
+            if ((pt.center - t.center).squaredNorm() <= std::pow(pt.radius + t.radius + 0.03, 2) &&
+                tile_distance_3d(t, pt) < joint_min - 0.0004) { ok = false; break; }
+        }
+        if (!ok) continue;
 
         out.push_back(std::move(t));
     }

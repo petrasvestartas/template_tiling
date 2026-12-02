@@ -20,7 +20,7 @@ python 04_tiling.py                  # Signed Heat course fields, stripes, and c
 python 05_offset_centering_test.py   # plain geodesic offsets vs Signed Heat courses, and curve-centering comparison
 python 05_sdf_vs_bff.py              # the patches tiled two ways, course field (SDF) and Boundary First Flattening (BFF), measured
 python 06_bff_comparison.py          # Boundary First Flattening (Sawhney & Crane 2017) 2D-to-3D tiling comparison
-python 07_catalan_vault_gallery.py   # 15 historical & contemporary 3D NURBS Catalan / Guastavino vaults (0 collisions)
+python 07_catalan_vault_gallery.py   # 17 historical & contemporary 3D NURBS Catalan / Guastavino vaults & stairs (0 collisions)
 ```
 
 | example | takes | leaves | what it shows |
@@ -33,4 +33,4 @@ python 07_catalan_vault_gallery.py   # 15 historical & contemporary 3D NURBS Cat
 | `05_offset_centering_test.py` | step 3 | `study`, `tiles_plain`, `tiles_on`, `tiles_between` | side-by-side test of plain geodesic offset curves vs Signed Heat courses, and tiles centred ON a course curve vs centred BETWEEN neighbouring curves |
 | `05_sdf_vs_bff.py` | step 3 | `results`, `tiles` | every shell patch filled with 140 x 65 mm tiles in running bond, 6 mm joints, courses parallel to its lowest side, two ways: SDF and BFF (`tools/tiling/mada/bff.py`), measured by `compare_tiling.measure` |
 | `06_bff_comparison.py` | step 3 | `bff_patches`, `bff_tiles_all`, `shm_tiles_all` | Boundary First Flattening (Sawhney & Crane 2017) of all 16 infill patches, 2D running-bond grid in UV space, pullback mapping to 3D rigid tiles, and quantitative comparison of joint spread, cut count, distortion, and 3D collisions |
-| `07_catalan_vault_gallery.py` | | `vaults`, `total_tiles`, `total_cols` | Generalized 3D rational/bicubic NURBS Catalan & Guastavino vaulting gallery across 15 typologies (barrel, dome w/ oculus, IW Lab catenary sail w/ arch lips, pendentive Byzantine dome, cross/groin, cloister, Gaudí conoid, helicoidal stair, Brick-topia tripod, Gothic quadripartite ribbed vault, banded herringbone dome, ETH 2011 funicular prototype, Medellín WUF7 funnel vault, Muncunill/Dieste Gaussian vault, corner-supported floor w/ lunettes), 0 collisions |
+| `07_catalan_vault_gallery.py` | | `vaults`, `total_tiles`, `total_cols` | Generalized 3D rational/bicubic NURBS Catalan & Guastavino vaulting gallery across 17 typologies including 3 authentic Catalan stair topologies (helicoidal Union Club stair, Guastavino 1886 Patent parabolic arch stair, and St. Paul's Chapel 180-deg U-turn stair with horizontal treads, vertical brick risers, and curved-soffit spandrel masonry), tight 5.8 mm groin/hip mitre seams, border-aligned straight courses, 16,295 tiles, 0 collisions |

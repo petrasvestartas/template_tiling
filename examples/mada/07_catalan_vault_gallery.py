@@ -19,6 +19,8 @@ in authentic architectural scale, rise-to-span ratio, and terracotta / rasilla t
   13. Medellin WUF7 Funnel-Column Vault    (Lopez Lopez et al. IASS 2014, vimeo/111505778; central funnel column)
   14. Muncunill / Dieste Gaussian Vault    (Terrassa 1907 & Lopez Lopez SAHC 2016; catenary clerestory S-vault)
   15. Vaulted Floor with Edge Lunettes     (Lopez Lopez et al. IASS 2014, vimeo/193874177; 4 corner piers + lunettes)
+  16. Guastavino Parabolic Stair Vault     (US Patent No. 336,047 (1886) / Cassinello Fig. 21; parabolic arch + steps)
+  17. Guastavino U-Turn Vaulted Staircase  (St. Paul's Chapel / Carnegie Tech, Ochsendorf Figs. 7.1-7.6; 180 deg turn)
 
     python 07_catalan_vault_gallery.py
 """
@@ -34,7 +36,7 @@ SHOW = globals().get("SHOW", True)
 
 import catalan_nurbs as cn
 
-print("7. Catalan & Guastavino 3D NURBS vaulting gallery (15 typologies, C++20 3D GJK verified):")
+print("7. Catalan & Guastavino 3D NURBS vaulting gallery (17 typologies, C++20 3D GJK verified):")
 vaults = cn.build_all_catalan_vaults(log=print)
 
 total_tiles = sum(sum(v["audit"][lid]["total"] for lid in v["layers"]) for v in vaults)
@@ -54,11 +56,11 @@ if SHOW:
 
     viewer = Viewer()
     viewer.renderer.camera.fov = 28
-    viewer.renderer.camera.target = [0.0, 0.0, 0.6]
-    viewer.renderer.camera.position = [0.0, -45.0, 32.0]
+    viewer.renderer.camera.target = [0.0, 0.0, 0.8]
+    viewer.renderer.camera.position = [0.0, -52.0, 36.0]
 
-    pitch_x = 6.5
-    pitch_y = 6.2
+    pitch_x = 6.8
+    pitch_y = 7.8
 
     c_surf = Color(0.84, 0.88, 0.92)
     palette = {
@@ -67,14 +69,14 @@ if SHOW:
         "l1_c": Color(0.76, 0.36, 0.24),
         "l2_w": Color(0.80, 0.46, 0.29),
         "l2_c": Color(0.68, 0.22, 0.16),
-        "l3_w": Color(0.84, 0.78, 0.68),
-        "l3_c": Color(0.76, 0.66, 0.54),
+        "l3_w": Color(0.86, 0.81, 0.72),   # limestone horizontal treads
+        "l3_c": Color(0.70, 0.35, 0.22),   # brick risers & spandrel courses
     }
 
     for idx, v in enumerate(vaults):
-        col = idx % 5
-        row = idx // 5
-        shift = np.array([(col - 2) * pitch_x, (1 - row) * pitch_y, 0.0])
+        col = idx % 6
+        row = idx // 6
+        shift = np.array([(col - 2.5) * pitch_x, (1 - row) * pitch_y, 0.0])
 
         grp = viewer.scene.add_group(name=v["key"])
         s_grp = viewer.scene.add_group(name=f"{v['key']}_nurbs")
@@ -87,8 +89,11 @@ if SHOW:
             l_grp = viewer.scene.add_group(name=f"{v['key']}_layer{lid}")
             buckets = {"rib": ([], []), f"l{lid}_w": ([], []), f"l{lid}_c": ([], [])}
             for t in v["layers"][lid]:
-                is_rib = ("rib" in t["group"]) or ("meridian" in t["group"]) or ("lip_" in t["group"])
-                bkey = "rib" if (is_rib and not t["is_cut"]) else (f"l{lid}_c" if t["is_cut"] else f"l{lid}_w")
+                is_rib = ("rib" in t["group"]) or ("meridian" in t["group"]) or ("lip_" in t["group"]) or ("border_ring" in t["group"])
+                if lid == 3:
+                    bkey = "l3_w" if ("tread" in t["group"]) else "l3_c"
+                else:
+                    bkey = "rib" if (is_rib and not t["is_cut"]) else (f"l{lid}_c" if t["is_cut"] else f"l{lid}_w")
                 bv, bf = buckets[bkey]
                 base = len(bv)
                 bv.extend((t["verts"] + shift).tolist())

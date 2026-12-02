@@ -251,5 +251,12 @@ NB_MODULE(_mada_cpp, m) {
           "lower_tiles"_a = std::vector<mada::TileCpp>{},
           "min_bed"_a = 0.005, "layer_id"_a = 1, "group_name"_a = "nurbs_rib");
 
+    m.def("build_clipped_masonry_blocks_cpp", &mada::build_clipped_masonry_blocks_cpp,
+          "centers"_a, "exs"_a, "eys"_a, "ezs"_a, "dims"_a, "block_planes"_a,
+          "prior_tiles"_a = std::vector<mada::TileCpp>{},
+          "lower_tiles"_a = std::vector<mada::TileCpp>{},
+          "joint_min"_a = 0.005, "min_bed"_a = 0.005,
+          "layer_id"_a = 3, "group_name"_a = "stair_masonry");
+
     m.def("audit_multi_layers_cpp", &mada::audit_multi_layers_cpp, "layers"_a);
 }
