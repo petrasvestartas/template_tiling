@@ -71,7 +71,7 @@ for wall in M["walls"]:
 if SHOW:
     from compas_viewer import Viewer
 
-    COLORS = {1: "#b44632", 2: "#d2875a", 3: "#e6c39b"}
+    COLORS = {1: "#b44632", 2: "#b44632", 3: "#b44632"}         # one tile colour for the three layers
     viewer = Viewer()
     viewer.renderer.camera.target = camera["target"]
     viewer.renderer.camera.position = camera["position"]
