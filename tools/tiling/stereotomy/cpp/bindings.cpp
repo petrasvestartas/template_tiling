@@ -373,7 +373,26 @@ nb::dict run_polibrick_on_patches(
         }
     }
 
+    const bool is_curv_mode = (curve_mode == "principal_1" || curve_mode == "principal_2" ||
+                               curve_mode == "asymptotic_1" || curve_mode == "asymptotic_2");
+    const bool use_curv_strips = is_curv_mode && dict_get_bool(curve_params, "strip_stereotomy", true);
+
     for (const auto& patch : patches) {
+        if (use_curv_strips) {
+            const auto& b0 = lib.begin()->second;
+            const double sp = dict_get_double(curve_params, "spacing", b0.v + b0.mortar);
+            for (const auto& ls : layers) {
+                auto [sb, scrvs, srep] = tile_curvature_strips(
+                    patch, curve_mode, {b0.u, b0.v, b0.w}, b0.mortar, sp, ls.layer, ls.z_offset, z_centered, border_inset
+                );
+                (void)srep;
+                all_bricks.insert(all_bricks.end(), sb.begin(), sb.end());
+                if (ls.layer == layers.front().layer) {
+                    all_curves.insert(all_curves.end(), scrvs.begin(), scrvs.end());
+                }
+            }
+            continue;
+        }
         auto curves = generate_curves_for_patch(patch, curve_mode, curve_params);
         std::vector<BrickSolid> patch_bricks;
         for (const auto& ls : layers) {
@@ -527,7 +546,7 @@ nb::dict run_brick_pattern_on_patch(
     }
 
     if (!patch.boundary_planes.empty()) {
-        bricks = Cutter::cut_borders(bricks, patch.boundary_planes, border_inset, std::min(min_vol_ratio, 0.02));
+        bricks = Cutter::cut_borders(bricks, patch.boundary_planes, border_inset, std::min(min_vol_ratio, 0.09));
         rep.placed = static_cast<int>(bricks.size());
         rep.remaining_collisions = count_collisions_rtree(bricks, true);
     }

@@ -39,7 +39,10 @@ The paths are wood's, so a header is included the same way in both builds (`#inc
 The house style, the class constructor pattern and the floor pattern every template follows are wood's
 [CLAUDE.md](https://github.com/petrasvestartas/wood/blob/main/CLAUDE.md).
 
-## MADA steps in Python
+## MADA steps & curved-surface stereotomy in Python / C++
 
 The MADA ribbed tile vault step by step, one plain script per step in [`examples/mada`](examples/mada), each shown in
-compas_viewer (`00_tna_basics.py` to `04_tiling.py`); the library code they call is in `tools/tiling/mada`.
+compas_viewer (`00_tna_basics.py` to `07_catalan_vault_gallery.py`); the library code they call is in `tools/tiling/mada`,
+`tools/tiling/stereotomy` (C++23 Laika stereotomy family), and `tools/tiling/chayou_pattern` (MILP optimal brick-pairing).
+Detailed geometric, stereotomy, and visualization findings are documented in
+[`docs/CURVED_SURFACE_TILING_FINDINGS.md`](docs/CURVED_SURFACE_TILING_FINDINGS.md).

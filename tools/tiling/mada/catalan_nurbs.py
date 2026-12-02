@@ -254,8 +254,8 @@ def build_dome_ochsendorf():
 
 def build_sail_vault_iwlab():
     """3. Catenary Sail Vault on 4 Corner Piers (Al Asali / IW Lab 2021 & Catalan Boveda Vaida):
-    4.20 x 3.30 m rectangular plan, edge arch rise 0.42 m, crown 0.63 m | 4 border-parallel Catalan quadrants
-    starting straight along each perimeter arch + 4 corner-mitred 2-layer catenary arch lips."""
+    4.20 x 3.30 m rectangular plan, edge arch rise 0.42 m, crown 0.63 m | Razor-flush 45-deg mitred
+    perimeter arch border bands + 4 border-parallel Catalan quadrants meeting at tight diagonal mitres."""
     Lx, Ly, edge_r, crown_r, a_cat = 4.20, 3.30, 0.42, 0.63, 1.6
     hx, hy = 0.5 * Lx, 0.5 * Ly
     ug = np.linspace(-1.12, 1.12, 45)
@@ -271,49 +271,93 @@ def build_sail_vault_iwlab():
     fields_all = []
     layers_all = [[], []]
 
-    # 4 authentic Catalan border-parallel quadrants meeting at exact diagonal mitre planes (y/hy = +-x/hx)!
-    # Each quadrant starts with 100% straight border-oriented tiles along its perimeter edge arch!
-    diag_n = float(np.hypot(Lx, Ly))
+    # 1. Flush 2-layer perimeter arch border ring INSIDE [-hx, +hx] x [-hy, +hy], mitred at exact 45 deg at all 4 corners!
+    inv_s2 = 1.0 / np.sqrt(2.0)
+    b_w = 0.140
+    b_in = b_w + 0.007  # inner boundary for quadrant webs (140 mm arch band + 7 mm mortar)
+    uv_full = [(np.array([[-1.08, -1.08], [1.08, -1.08], [1.08, 1.08], [-1.08, 1.08]]), [])]
+    ts_b = np.linspace(-1.04, 1.04, 84)
+
+    border_specs = [
+        ("south", np.column_stack([ts_b, np.full_like(ts_b, -(hy - 0.5 * b_w) / hy)]), np.array([
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, 1.0, 0.0, -hy],
+            [ inv_s2, -inv_s2, 0.0, (hy - hx) * inv_s2 + 0.003],  # SW 45-deg mitre
+            [-inv_s2, -inv_s2, 0.0, (hy - hx) * inv_s2 + 0.003],  # SE 45-deg mitre
+        ])),
+        ("north", np.column_stack([ts_b[::-1], np.full_like(ts_b, +(hy - 0.5 * b_w) / hy)]), np.array([
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, -1.0, 0.0, -hy],
+            [ inv_s2,  inv_s2, 0.0, (hy - hx) * inv_s2 + 0.003],  # NW 45-deg mitre
+            [-inv_s2,  inv_s2, 0.0, (hy - hx) * inv_s2 + 0.003],  # NE 45-deg mitre
+        ])),
+        ("east", np.column_stack([np.full_like(ts_b, +(hx - 0.5 * b_w) / hx), ts_b]), np.array([
+            [0.0, 0.0, 1.0, 0.0],
+            [-1.0, 0.0, 0.0, -hx],
+            [ inv_s2,  inv_s2, 0.0, (hx - hy) * inv_s2 + 0.003],  # SE 45-deg mitre
+            [ inv_s2, -inv_s2, 0.0, (hx - hy) * inv_s2 + 0.003],  # NE 45-deg mitre
+        ])),
+        ("west", np.column_stack([np.full_like(ts_b, -(hx - 0.5 * b_w) / hx), ts_b[::-1]]), np.array([
+            [0.0, 0.0, 1.0, 0.0],
+            [1.0, 0.0, 0.0, -hx],
+            [-inv_s2,  inv_s2, 0.0, (hx - hy) * inv_s2 + 0.003],  # SW 45-deg mitre
+            [-inv_s2, -inv_s2, 0.0, (hx - hy) * inv_s2 + 0.003],  # NW 45-deg mitre
+        ])),
+    ]
+    for lid in (1, 2):
+        h_l = (lid - 0.5) * 0.015 + (lid - 1) * 0.011
+        low_l = layers_all[0] if lid == 2 else []
+        ph = 0.140 if lid == 2 else 0.0
+        for s_name, sp_uv, pl_b in border_specs:
+            cts = _mada_cpp.tile_nurbs_spine_rib_cpp(
+                surf, float(h_l), sp_uv, uv_full, pl_b,
+                0.280, b_w, 0.015, 0.007, 0.005, float(ph), 0.0,
+                layers_all[lid - 1], low_l, 0.005, lid, f"lip_{s_name}_L{lid}",
+            )
+            layers_all[lid - 1].extend(cts)
+
+    # 2. 4 interior Catalan border-parallel quadrants tucked cleanly inside the mitred perimeter arch frame!
+    hx_in, hy_in = hx - b_in, hy - b_in
+    diag_n = float(np.hypot(hx_in, hy_in))
     g_off = 0.0029
-    # Diagonal unit normals: d1 = (Ly, -Lx)/diag_n (x/hx - y/hy = 0), d2 = (Ly, +Lx)/diag_n (x/hx + y/hy = 0)
+    nx_d, ny_d = hy_in / diag_n, hx_in / diag_n
     quad_defs = [
-        # (name, outer_uv extended past diagonals & outer edge, clip_planes, phi_fn)
         ("south",
-         np.array([[-1.08, -1.06], [1.08, -1.06], [0.0, 0.14]]),
+         np.array([[-1.02, -1.02], [1.02, -1.02], [0.0, 0.14]]),
          np.array([
              [0.0, 0.0, 1.0, 0.0],
-             [0.0, 1.0, 0.0, -hy],
-             [-Ly / diag_n, -Lx / diag_n, 0.0, g_off],   # -x/hx - y/hy >= 0 -> y/hy <= -x/hx
-             [ Ly / diag_n, -Lx / diag_n, 0.0, g_off],   # +x/hx - y/hy >= 0 -> y/hy <= +x/hx
+             [0.0, 1.0, 0.0, -hy_in],
+             [-nx_d, -ny_d, 0.0, g_off],
+             [ nx_d, -ny_d, 0.0, g_off],
          ]),
-         lambda V: hy + V[:, 1]),
+         lambda V: hy_in + V[:, 1]),
         ("north",
-         np.array([[1.08, 1.06], [-1.08, 1.06], [0.0, -0.14]]),
+         np.array([[1.02, 1.02], [-1.02, 1.02], [0.0, -0.14]]),
          np.array([
              [0.0, 0.0, 1.0, 0.0],
-             [0.0, -1.0, 0.0, -hy],
-             [ Ly / diag_n,  Lx / diag_n, 0.0, g_off],
-             [-Ly / diag_n,  Lx / diag_n, 0.0, g_off],
+             [0.0, -1.0, 0.0, -hy_in],
+             [ nx_d,  ny_d, 0.0, g_off],
+             [-nx_d,  ny_d, 0.0, g_off],
          ]),
-         lambda V: hy - V[:, 1]),
+         lambda V: hy_in - V[:, 1]),
         ("east",
-         np.array([[1.06, -1.08], [1.06, 1.08], [-0.14, 0.0]]),
+         np.array([[1.02, -1.02], [1.02, 1.02], [-0.14, 0.0]]),
          np.array([
              [0.0, 0.0, 1.0, 0.0],
-             [-1.0, 0.0, 0.0, -hx],
-             [ Ly / diag_n, -Lx / diag_n, 0.0, g_off],
-             [ Ly / diag_n,  Lx / diag_n, 0.0, g_off],
+             [-1.0, 0.0, 0.0, -hx_in],
+             [ nx_d, -ny_d, 0.0, g_off],
+             [ nx_d,  ny_d, 0.0, g_off],
          ]),
-         lambda V: hx - V[:, 0]),
+         lambda V: hx_in - V[:, 0]),
         ("west",
-         np.array([[-1.06, 1.08], [-1.06, -1.08], [0.14, 0.0]]),
+         np.array([[-1.02, 1.02], [-1.02, -1.02], [0.14, 0.0]]),
          np.array([
              [0.0, 0.0, 1.0, 0.0],
-             [1.0, 0.0, 0.0, -hx],
-             [-Ly / diag_n,  Lx / diag_n, 0.0, g_off],
-             [-Ly / diag_n, -Lx / diag_n, 0.0, g_off],
+             [1.0, 0.0, 0.0, -hx_in],
+             [-nx_d,  ny_d, 0.0, g_off],
+             [-nx_d, -ny_d, 0.0, g_off],
          ]),
-         lambda V: hx + V[:, 0]),
+         lambda V: hx_in + V[:, 0]),
     ]
 
     for q_name, q_uv, q_planes, q_phi in quad_defs:
@@ -330,84 +374,22 @@ def build_sail_vault_iwlab():
         out_q = _tile_patch_layers(
             surf, q_uv, [], make_src(q_phi),
             tile_L=0.280, tile_W=0.140, tile_T=0.015, joint_nom=0.007, bed=0.011,
-            n_layers=2, l2_cross=False, clip_planes=q_planes, h_uv=0.048, h_edge_uv=0.032,
+            n_layers=2, l2_cross=False, clip_planes=q_planes, h_uv=0.044, h_edge_uv=0.028,
             prior_layer_obstacles=layers_all, name=f"sail_{q_name}",
         )
         fields_all.append(out_q["field"])
         for lid in range(2):
             layers_all[lid].extend(out_q["layers_cpp"][lid])
 
-    # Clean exact-bay display mesh (never pokes past perimeter)
+    # Clean exact-bay display mesh & full-bay course visualization mesh
     meshes_all.append(_mada_cpp.mesh_nurbs_uv_cgal(
         surf, np.array([[-1.0, -1.0], [1.0, -1.0], [1.0, 1.0], [-1.0, 1.0]]), [], 0.0, 0.06, 0.04,
     ))
 
-    # Extruded 2-layer catenary edge-arch lips on all 4 sides, mitred cleanly at the 4 corners (0 corner notches!)
-    lip_out = 0.304
-    u_lip = np.linspace(-1.22, 1.22, 49)
-    c_lip = (np.cosh(a_cat) - np.cosh(a_cat * np.clip(u_lip, -1.0, 1.0))) / (np.cosh(a_cat) - 1.0)
-    z_lip = edge_r * c_lip
-
-    inv_s2 = 1.0 / np.sqrt(2.0)
-    lip_specs = [
-        ("south", 0.0, -hy,  hx, 0.0,  0.0, -1.0, np.array([
-            [0.0, 0.0, 1.0, 0.0],
-            [0.0, -1.0, 0.0, hy + 0.006],                      # y <= -hy - 6mm (clear of bay)
-            [ inv_s2, -inv_s2, 0.0, (hy - hx) * inv_s2 + 0.003],  # mitre at SW corner (-hx, -hy)
-            [-inv_s2, -inv_s2, 0.0, (hy - hx) * inv_s2 + 0.003],  # mitre at SE corner (+hx, -hy)
-        ])),
-        ("north", 0.0,  hy, -hx, 0.0,  0.0,  1.0, np.array([
-            [0.0, 0.0, 1.0, 0.0],
-            [0.0,  1.0, 0.0, hy + 0.006],                      # y >= +hy + 6mm
-            [ inv_s2,  inv_s2, 0.0, (hy - hx) * inv_s2 + 0.003],  # mitre at NW corner (-hx, +hy)
-            [-inv_s2,  inv_s2, 0.0, (hy - hx) * inv_s2 + 0.003],  # mitre at NE corner (+hx, +hy)
-        ])),
-        ("east",   hx, 0.0, 0.0,  hy,  1.0,  0.0, np.array([
-            [0.0, 0.0, 1.0, 0.0],
-            [ 1.0, 0.0, 0.0, hx + 0.006],                      # x >= +hx + 6mm
-            [ inv_s2,  inv_s2, 0.0, (hx - hy) * inv_s2 + 0.003],  # mitre at SE corner
-            [ inv_s2, -inv_s2, 0.0, (hx - hy) * inv_s2 + 0.003],  # mitre at NE corner
-        ])),
-        ("west",  -hx, 0.0, 0.0, -hy, -1.0,  0.0, np.array([
-            [0.0, 0.0, 1.0, 0.0],
-            [-1.0, 0.0, 0.0, hx + 0.006],                      # x <= -hx - 6mm
-            [-inv_s2,  inv_s2, 0.0, (hx - hy) * inv_s2 + 0.003],  # mitre at SW corner
-            [-inv_s2, -inv_s2, 0.0, (hx - hy) * inv_s2 + 0.003],  # mitre at NW corner
-        ])),
-    ]
-    for s_name, sx0, sy0, dx, dy, ox, oy, pl_lip in lip_specs:
-        v_lip = np.array([0.008, lip_out])
-        U_l, V_l = np.meshgrid(u_lip, v_lip, indexing="ij")
-        Xl = sx0 + dx * U_l + ox * V_l
-        Yl = sy0 + dy * U_l + oy * V_l
-        if dx * oy - dy * ox < 0:
-            Xl = Xl[:, ::-1]; Yl = Yl[:, ::-1]
-        lip_surf = fit_bicubic_nurbs_3d(
-            u_lip, np.linspace(0.0, 1.0, 8),
-            np.repeat(Xl[:, :1], 8, axis=1) + (Xl[:, 1:2] - Xl[:, :1]) * np.linspace(0, 1, 8)[None, :],
-            np.repeat(Yl[:, :1], 8, axis=1) + (Yl[:, 1:2] - Yl[:, :1]) * np.linspace(0, 1, 8)[None, :],
-            np.repeat(z_lip[:, None], 8, axis=1), nu=18, nv=6,
-        )
-        uv_l_dom = [(np.array([[-1.20, 0.0], [1.20, 0.0], [1.20, 1.0], [-1.20, 1.0]]), [])]
-        surfs_all.append(lip_surf)
-        for lid in (1, 2):
-            h_l = (lid - 0.5) * 0.015 + (lid - 1) * 0.011
-            low_l = layers_all[0] if lid == 2 else []
-            # Row centers at v = 0.24 & 0.76 -> 0.52 * 0.296 = 154 mm apart (exact 14 mm / 7+ mm clear gap, zero sawtooth!)
-            for row_i, v_pos in enumerate((0.24, 0.76)):
-                sp_uv = np.column_stack([np.linspace(-1.18, 1.18, 72), np.full(72, v_pos)])
-                ph = 0.140 if ((lid + row_i) % 2 == 1) else 0.0
-                cts = _mada_cpp.tile_nurbs_spine_rib_cpp(
-                    lip_surf, float(h_l), sp_uv, uv_l_dom, pl_lip,
-                    0.280, 0.140, 0.015, 0.007, 0.005, float(ph), 0.0,
-                    layers_all[lid - 1], low_l, 0.005, lid, f"lip_{s_name}_L{lid}",
-                )
-                layers_all[lid - 1].extend(cts)
-
     return _pack_vault_result(
         "03_sail_vault_iwlab",
         "Catenary Sail Vault with Arch Lips (IW Lab / Al Asali 2021)",
-        "Bay 4.20 x 3.30 m, 4 border-parallel Catalan quadrants + mitred arch lips | 280x140x15 mm",
+        "Bay 4.20 x 3.30 m, 4 border-parallel Catalan quadrants + mitred arch border | 280x140x15 mm",
         surfs_all, meshes_all, fields_all, layers_all,
     )
 
@@ -880,14 +862,13 @@ def build_funicular_pavilion():
 
 def build_gothic_ribbed_catalan():
     """10. Gothic Quadripartite Ribbed Catalan Vault (1382 Jofre Chapel Valencia, Ochsendorf 2010 Ch. 1):
-    4.40 x 4.40 m bay, Rise 1.30 m | Protruding intrados diagonal + arched perimeter wall ribs +
-    4 extended NURBS barrel webs with tight 6 mm seams and zero rib-edge gaps."""
+    4.40 x 4.40 m bay, Rise 1.30 m | Razor-flush perimeter wall ribs + diagonal groin ribs +
+    4 NURBS barrel webs tucked cleanly inside the wall ribs (zero ragged outer-arch slivers!)."""
     span, rise = 4.40, 1.30
     half = 0.5 * span
     R = (0.25 * span ** 2 + rise ** 2) / (2.0 * rise)
     theta = float(np.arcsin(half / R))
 
-    # Smooth reference canopy matching both diagonal groins & 4 arched perimeter wall ribs!
     ug_r = np.linspace(-1.06, 1.06, 45)
     Ur, Vr = np.meshgrid(ug_r, ug_r, indexing="ij")
     X_m, Y_m = half * Ur, half * Vr
@@ -895,31 +876,47 @@ def build_gothic_ribbed_catalan():
     Z_m = np.sqrt(np.clip(R ** 2 - rho ** 2, 0.05, R ** 2)) - (R - rise)
     rib_surf = fit_bicubic_nurbs_3d(ug_r, ug_r, X_m, Y_m, Z_m, nu=22, nv=22)
 
-    rib_dom = [(np.array([[-1.02, -1.02], [1.02, -1.02], [1.02, 1.02], [-1.02, 1.02]]), [])]
-    rib_planes = np.array([
+    rib_w = 0.140
+    uv_wall = 1.0 - (0.5 * rib_w) / half  # exact flush outer face on x = ±half, y = ±half!
+    inv_s2 = 1.0 / np.sqrt(2.0)
+    rib_dom = [(np.array([[-1.04, -1.04], [1.04, -1.04], [1.04, 1.04], [-1.04, 1.04]]), [])]
+    base_rib_planes = np.array([
         [0.0, 0.0, 1.0, 0.0],
         [1.0, 0.0, 0.0, -half], [-1.0, 0.0, 0.0, -half],
         [0.0, 1.0, 0.0, -half], [0.0, -1.0, 0.0, -half],
     ])
-    t_s = np.linspace(-1.02, 1.02, 84)
-    rib_spines = [
-        np.column_stack([t_s, t_s]),                      # diagonal groin rib 1
-        np.column_stack([t_s, -t_s]),                     # diagonal groin rib 2
-        np.column_stack([t_s, np.full_like(t_s, -0.965)]), # 4 arched wall ribs
-        np.column_stack([t_s, np.full_like(t_s,  0.965)]),
-        np.column_stack([np.full_like(t_s, -0.965), t_s]),
-        np.column_stack([np.full_like(t_s,  0.965), t_s]),
+    t_s = np.linspace(-1.02, 1.02, 88)
+    # 1. Diagonal groin ribs first (primary ogives), then 4 perimeter wall ribs mitred cleanly against them & corners!
+    rib_specs = [
+        ("diag_0", np.column_stack([t_s, t_s]), base_rib_planes),
+        ("diag_1", np.column_stack([t_s, -t_s]), base_rib_planes),
+        ("wall_s", np.column_stack([t_s, np.full_like(t_s, -uv_wall)]), np.vstack([
+            base_rib_planes,
+            [[ inv_s2, -inv_s2, 0.0, 0.003], [-inv_s2, -inv_s2, 0.0, 0.003]],
+        ])),
+        ("wall_n", np.column_stack([t_s[::-1], np.full_like(t_s, +uv_wall)]), np.vstack([
+            base_rib_planes,
+            [[ inv_s2,  inv_s2, 0.0, 0.003], [-inv_s2,  inv_s2, 0.0, 0.003]],
+        ])),
+        ("wall_w", np.column_stack([np.full_like(t_s, -uv_wall), t_s[::-1]]), np.vstack([
+            base_rib_planes,
+            [[-inv_s2,  inv_s2, 0.0, 0.003], [-inv_s2, -inv_s2, 0.0, 0.003]],
+        ])),
+        ("wall_e", np.column_stack([np.full_like(t_s, +uv_wall), t_s]), np.vstack([
+            base_rib_planes,
+            [[ inv_s2,  inv_s2, 0.0, 0.003], [ inv_s2, -inv_s2, 0.0, 0.003]],
+        ])),
     ]
     ribs_l1 = []
-    for r_i, sp in enumerate(rib_spines):
+    for r_name, sp, r_pl in rib_specs:
         cts = _mada_cpp.tile_nurbs_spine_rib_cpp(
-            rib_surf, -0.018, sp, rib_dom, rib_planes,
-            0.140, 0.260, 0.020, 0.007, 0.005, 0.0, 0.0,
-            ribs_l1, [], 0.005, 1, f"gothic_rib_{r_i}",
+            rib_surf, 0.008, sp, rib_dom, r_pl,
+            0.240, rib_w, 0.018, 0.007, 0.005, 0.0, 0.0,
+            ribs_l1, [], 0.005, 1, f"gothic_rib_{r_name}",
         )
         ribs_l1.extend(cts)
 
-    # 4 extended circular barrel NURBS webs seated cleanly above the Gothic intrados ribs (tight 6 mm groin mitres!)
+    # 2. 4 circular barrel NURBS webs: L1 tucked cleanly inside the flush wall & groin ribs; L2 flush at ±half!
     ug = np.linspace(-1.06, 1.06, 37)
     vg = np.linspace(-0.22, 1.08, 33)
     U, Vg = np.meshgrid(ug, vg, indexing="ij")
@@ -930,7 +927,9 @@ def build_gothic_ribbed_catalan():
 
     surfs, meshes, fields = [], [], []
     web_l1, web_l2 = list(ribs_l1), []
-    g_off = 0.0029
+    g_off_l1 = 0.5 * rib_w + 0.006  # clean 6mm joint against diagonal groin rib on L1
+    g_off_l2 = 0.0029               # tight 5.8mm groin mitre on continuous L2 extrados shell
+    wall_in_l1 = half - rib_w - 0.006
 
     for rot_k in range(4):
         ang = rot_k * 0.5 * np.pi
@@ -947,15 +946,20 @@ def build_gothic_ribbed_catalan():
         n_g1 = np.array([-ca - sa, -sa + ca, 0.0]) / np.sqrt(2.0)
         n_g2 = np.array([ ca - sa,  sa + ca, 0.0]) / np.sqrt(2.0)
         n_wall = np.array([sa, -ca, 0.0])
-        planes = np.array([
+        planes_l1 = np.array([
             [0.0, 0.0, 1.0, 0.0],
-            [n_g1[0], n_g1[1], 0.0, g_off],
-            [n_g2[0], n_g2[1], 0.0, g_off],
+            [n_g1[0], n_g1[1], 0.0, g_off_l1],
+            [n_g2[0], n_g2[1], 0.0, g_off_l1],
+            [n_wall[0], n_wall[1], 0.0, -wall_in_l1],
+        ])
+        planes_l2 = np.array([
+            [0.0, 0.0, 1.0, 0.0],
+            [n_g1[0], n_g1[1], 0.0, g_off_l2],
+            [n_g2[0], n_g2[1], 0.0, g_off_l2],
             [n_wall[0], n_wall[1], 0.0, -half],
         ])
         md0 = _mada_cpp.mesh_nurbs_uv_cgal(surf, outer_uv, [], 0.0, 0.048, 0.032)
         V0, UV0, F0 = np.asarray(md0.V), np.asarray(md0.UV), np.asarray(md0.F, dtype=np.int32)
-        # Exact analytical distance inward from straight outer wall arch -> 0.000 deg wiggle, tight groin seam!
         y_l = -sa * V0[:, 0] + ca * V0[:, 1]
         phi = np.ascontiguousarray(half - y_l, dtype=np.float64)
         field = _mada_cpp.evaluate_scalar_field_gradients(
@@ -964,16 +968,16 @@ def build_gothic_ribbed_catalan():
         uv_dom = [(outer_uv, [])]
 
         c_w1 = _mada_cpp.tile_nurbs_courses_cpp(
-            surf, 0.012, surf.eval_offset_points(UV0, 0.012), UV0, F0, field, uv_dom, planes,
+            surf, 0.008, surf.eval_offset_points(UV0, 0.008), UV0, F0, field, uv_dom, planes_l1,
             0.280, 0.140, 0.015, 0.007, 0.005, 0.0, False,
-            [t for t in web_l1 if t.group.startswith("gothic_web")], ribs_l1, 0.006, 1, f"gothic_web_w{rot_k}_L1",
+            [t for t in web_l1 if t.group.startswith("gothic_web")], ribs_l1, 0.005, 1, f"gothic_web_w{rot_k}_L1",
         )
         web_l1.extend(c_w1)
 
         c_w2 = _mada_cpp.tile_nurbs_courses_cpp(
-            surf, 0.038, surf.eval_offset_points(UV0, 0.038), UV0, F0, field, uv_dom, planes,
+            surf, 0.034, surf.eval_offset_points(UV0, 0.034), UV0, F0, field, uv_dom, planes_l2,
             0.280, 0.140, 0.015, 0.007, 0.005, 0.5, False,
-            web_l2, web_l1, 0.006, 2, f"gothic_web_w{rot_k}_L2",
+            web_l2, web_l1, 0.005, 2, f"gothic_web_w{rot_k}_L2",
         )
         web_l2.extend(c_w2)
         surfs.append(surf)
@@ -986,7 +990,7 @@ def build_gothic_ribbed_catalan():
     return _pack_vault_result(
         "10_gothic_ribbed_catalan",
         "Gothic Ribbed Catalan Vault (1382 Jofre Chapel Valencia)",
-        "Bay 4.40 x 4.40 m, rise 1.30 m | Intrados diagonal/wall ribs + tight 6 mm Rasilla webs",
+        "Bay 4.40 x 4.40 m, rise 1.30 m | Flush wall & diagonal groin ribs + tight 6 mm Rasilla webs",
         surfs, meshes, fields, [web_l1, web_l2],
     )
 

@@ -1,5 +1,6 @@
 #include "brick_pattern.hpp"
 #include "polibrick.hpp"
+#include "sota_tiling.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -523,12 +524,278 @@ std::pair<std::vector<BrickSolid>, MarchingReport> BrickPatternMarcher::stretche
     int bricks_neg,
     bool auto_cut
 ) const {
-    // Decompiled StretcherBond.py topology: build Row 0 along Table #1 / #9, then march EVERY column
-    // locally upward/downward alternating Table #3 (+stagger) and #7 (-stagger) — minimizing curvature drift!
     Point p0;
     Vector eu0, ev0, n0;
     patch.frame(start_uv.first, start_uv.second, p0, eu0, ev0, n0);
     const Xform f0 = make_surface_brick_frame(patch, start_uv.first, start_uv.second, eu0, yaw_deg, z_offset);
+
+    // When auto_cut is enabled, use exact parallel-offset geodesic bed curves + contiguous arc-length packing:
+    // eliminates BOTH inter-course gaps AND end-to-end overlap shards on K != 0 curved shells!
+    if (auto_cut) {
+        const double dy_course = dims[1] + mortar;
+        const double step_u = dims[0] + mortar;
+        const double ds = 0.035;
+        const bool fill_to_borders = !patch.boundary_planes.empty();
+        const double max_half_len = fill_to_borders
+            ? 8.0
+            : (0.5 * dims[0] + std::max(bricks_pos, bricks_neg) * step_u + 0.05);
+
+        struct CrvSample { Point p; std::pair<double, double> uv; Xform f; };
+        auto trace_geodesic_line = [&](const Xform& seed_f, std::pair<double, double> seed_uv) -> std::vector<CrvSample> {
+            std::vector<CrvSample> back, fwd;
+            Xform cf = seed_f;
+            auto cuv = seed_uv;
+            const int n_max = static_cast<int>(std::ceil(max_half_len / ds));
+            for (int k = 1; k <= n_max; ++k) {
+                auto st = step_to_neighbor(patch, cf, cuv, +ds, 0.0, 0.0, 0.0);
+                if (!st.has_value()) break;
+                cf = st->first;
+                cuv = st->second;
+                fwd.push_back({frame_origin(cf), cuv, cf});
+            }
+            cf = seed_f;
+            cuv = seed_uv;
+            for (int k = 1; k <= n_max; ++k) {
+                auto st = step_to_neighbor(patch, cf, cuv, -ds, 0.0, 0.0, 0.0);
+                if (!st.has_value()) break;
+                cf = st->first;
+                cuv = st->second;
+                back.push_back({frame_origin(cf), cuv, cf});
+            }
+            std::reverse(back.begin(), back.end());
+            back.push_back({frame_origin(seed_f), seed_uv, seed_f});
+            back.insert(back.end(), fwd.begin(), fwd.end());
+            return back;
+        };
+
+        auto offset_bed_curve = [&](const std::vector<CrvSample>& prev, double dy_off) -> std::vector<CrvSample> {
+            std::vector<CrvSample> raw;
+            raw.reserve(prev.size());
+            for (const auto& s : prev) {
+                auto st = step_to_neighbor(patch, s.f, s.uv, 0.0, dy_off, 0.0, 0.0);
+                if (!st.has_value()) continue;
+                raw.push_back({frame_origin(st->first), st->second, st->first});
+            }
+            if (raw.size() < 4) return {};
+            // 2 light passes of surface-projected smoothing keep offset curves kink-free on high-K domes
+            for (int it = 0; it < 2; ++it) {
+                std::vector<Point> sm(raw.size());
+                sm.front() = raw.front().p;
+                sm.back() = raw.back().p;
+                for (size_t i = 1; i + 1 < raw.size(); ++i) {
+                    sm[i] = Point(
+                        0.25 * raw[i - 1].p[0] + 0.50 * raw[i].p[0] + 0.25 * raw[i + 1].p[0],
+                        0.25 * raw[i - 1].p[1] + 0.50 * raw[i].p[1] + 0.25 * raw[i + 1].p[1],
+                        0.25 * raw[i - 1].p[2] + 0.50 * raw[i].p[2] + 0.25 * raw[i + 1].p[2]
+                    );
+                }
+                for (size_t i = 1; i + 1 < raw.size(); ++i) {
+                    auto [un, vn, pn] = patch.closest_uv(sm[i], raw[i].uv);
+                    if (patch.is_inside(un, vn, 1e-4)) {
+                        raw[i].p = pn;
+                        raw[i].uv = {un, vn};
+                    }
+                }
+            }
+            // Recompute local tangent frames along smoothed offset curve & extend tangentially to borders if needed
+            for (size_t i = 0; i < raw.size(); ++i) {
+                const Vector tan = (i + 1 < raw.size())
+                    ? ((i > 0) ? (raw[i + 1].p - raw[i - 1].p) : (raw[i + 1].p - raw[i].p))
+                    : (raw[i].p - raw[i - 1].p);
+                raw[i].f = make_surface_brick_frame(patch, raw[i].uv.first, raw[i].uv.second, tan, 0.0, 0.0);
+            }
+            if (fill_to_borders) {
+                std::vector<CrvSample> ext_l, ext_r;
+                Xform cf = raw.back().f;
+                auto cuv = raw.back().uv;
+                for (int k = 0; k < 160; ++k) {
+                    auto st = step_to_neighbor(patch, cf, cuv, +ds, 0.0, 0.0, 0.0);
+                    if (!st.has_value()) break;
+                    cf = st->first; cuv = st->second;
+                    ext_r.push_back({frame_origin(cf), cuv, cf});
+                }
+                cf = raw.front().f;
+                cuv = raw.front().uv;
+                for (int k = 0; k < 160; ++k) {
+                    auto st = step_to_neighbor(patch, cf, cuv, -ds, 0.0, 0.0, 0.0);
+                    if (!st.has_value()) break;
+                    cf = st->first; cuv = st->second;
+                    ext_l.push_back({frame_origin(cf), cuv, cf});
+                }
+                std::reverse(ext_l.begin(), ext_l.end());
+                ext_l.insert(ext_l.end(), raw.begin(), raw.end());
+                ext_l.insert(ext_l.end(), ext_r.begin(), ext_r.end());
+                return ext_l;
+            }
+            return raw;
+        };
+
+        // Build half-integer bed curves B[idx] at y_offset = (r - 0.5) * dy_course for r in [-courses_neg .. +courses_pos + 1]
+        const Xform f0_pure = make_surface_brick_frame(patch, start_uv.first, start_uv.second, eu0, yaw_deg, 0.0);
+        const auto c_center = trace_geodesic_line(f0_pure, start_uv);
+        auto b0_lo = offset_bed_curve(c_center, -0.5 * dy_course);
+        auto b0_hi = offset_bed_curve(c_center, +0.5 * dy_course);
+
+        struct StripDef { int r; std::vector<CrvSample> lo; std::vector<CrvSample> hi; Point spine_pt; };
+        std::vector<StripDef> strips;
+        if (!b0_lo.empty() && !b0_hi.empty()) {
+            strips.push_back({0, b0_lo, b0_hi, p0});
+            // March +r strips
+            auto cur_lo = b0_hi;
+            Xform sp_f = f0_pure; auto sp_uv = start_uv;
+            for (int r = 1; r <= courses_pos; ++r) {
+                auto nxt_hi = offset_bed_curve(cur_lo, +dy_course);
+                if (nxt_hi.size() < 4) break;
+                if (auto st = step_to_neighbor(patch, sp_f, sp_uv, 0.0, +dy_course, 0.0, 0.0)) {
+                    sp_f = st->first; sp_uv = st->second;
+                }
+                strips.push_back({r, cur_lo, nxt_hi, frame_origin(sp_f)});
+                cur_lo = std::move(nxt_hi);
+            }
+            // March -r strips
+            auto cur_hi = b0_lo;
+            sp_f = f0_pure; sp_uv = start_uv;
+            for (int r = 1; r <= courses_neg; ++r) {
+                auto nxt_lo = offset_bed_curve(cur_hi, -dy_course);
+                if (nxt_lo.size() < 4) break;
+                if (auto st = step_to_neighbor(patch, sp_f, sp_uv, 0.0, -dy_course, 0.0, 0.0)) {
+                    sp_f = st->first; sp_uv = st->second;
+                }
+                strips.push_back({-r, nxt_lo, cur_hi, frame_origin(sp_f)});
+                cur_hi = std::move(nxt_lo);
+            }
+        }
+        std::sort(strips.begin(), strips.end(), [](const StripDef& a, const StripDef& b) { return a.r < b.r; });
+
+        auto proj_poly = [](const std::vector<CrvSample>& poly, const Point& q) -> Point {
+            double best_d2 = 1e30;
+            Point best_p = poly.front().p;
+            for (size_t i = 0; i + 1 < poly.size(); ++i) {
+                const Vector ab = poly[i + 1].p - poly[i].p;
+                const double ab2 = vec_dot(ab, ab);
+                const double t = (ab2 > 1e-14) ? std::clamp(vec_dot(q - poly[i].p, ab) / ab2, 0.0, 1.0) : 0.0;
+                const Point cand(poly[i].p[0] + t * ab[0], poly[i].p[1] + t * ab[1], poly[i].p[2] + t * ab[2]);
+                const double d2 = vec_dot(q - cand, q - cand);
+                if (d2 < best_d2) { best_d2 = d2; best_p = cand; }
+            }
+            return best_p;
+        };
+
+        auto inside_planes = [&](const Point& p) -> bool {
+            for (const auto& bp : patch.boundary_planes) {
+                if (vec_dot(p - bp.origin, vec_unit(bp.outward_normal)) > 0.0) return false;
+            }
+            return true;
+        };
+
+        std::vector<BrickSolid> bricks;
+        MarchingReport rep;
+        for (const auto& stp : strips) {
+            struct PairPt { Point pa; Point pb; Point pm; double s; };
+            std::vector<PairPt> samp;
+            for (const auto& sa : stp.lo) {
+                const Point pb = proj_poly(stp.hi, sa.p);
+                const double w = vec_len(pb - sa.p);
+                if (w < 0.35 * dy_course || w > 1.85 * dy_course) continue;
+                const Point pm(0.5 * (sa.p[0] + pb[0]), 0.5 * (sa.p[1] + pb[1]), 0.5 * (sa.p[2] + pb[2]));
+                if (!samp.empty()) {
+                    const double d_s = vec_len(pm - samp.back().pm);
+                    if (d_s < 0.008) continue;
+                    samp.push_back({sa.p, pb, pm, samp.back().s + d_s});
+                } else {
+                    samp.push_back({sa.p, pb, pm, 0.0});
+                }
+            }
+            if (samp.size() < 2) continue;
+
+            // Locate anchor s0 closest to spine_pt
+            double s_anchor = 0.5 * samp.back().s;
+            double best_d2 = 1e30;
+            for (const auto& sp : samp) {
+                const double d2 = vec_dot(sp.pm - stp.spine_pt, sp.pm - stp.spine_pt);
+                if (d2 < best_d2) { best_d2 = d2; s_anchor = sp.s; }
+            }
+
+            double s_min_in = samp.back().s, s_max_in = 0.0;
+            bool any_in = false;
+            for (const auto& sp : samp) {
+                if (inside_planes(sp.pm) || inside_planes(sp.pa) || inside_planes(sp.pb)) {
+                    s_min_in = std::min(s_min_in, sp.s);
+                    s_max_in = std::max(s_max_in, sp.s);
+                    any_in = true;
+                }
+            }
+            if (fill_to_borders && !any_in) continue;
+
+            const double phase = ((stp.r & 1) != 0) ? 0.5 * step_u : 0.0;
+            const double s_lo = fill_to_borders
+                ? 0.0
+                : std::max(0.0, s_anchor - (bricks_neg + 0.5) * step_u + phase);
+            const double s_hi = fill_to_borders
+                ? samp.back().s
+                : std::min(samp.back().s, s_anchor + (bricks_pos + 0.5) * step_u + phase);
+            if (s_hi - s_lo < 0.35 * step_u) continue;
+
+            std::vector<double> cuts;
+            const double cut0 = s_anchor - 0.5 * step_u + phase;
+            const int k0 = static_cast<int>(std::floor((s_lo - cut0) / step_u)) - 1;
+            const int k1 = static_cast<int>(std::ceil((s_hi - cut0) / step_u)) + 1;
+            for (int k = k0; k <= k1; ++k) {
+                const double sc = std::clamp(cut0 + static_cast<double>(k) * step_u, s_lo, s_hi);
+                if (cuts.empty() || sc - cuts.back() > 0.02) cuts.push_back(sc);
+            }
+            if (cuts.size() < 2) cuts = {s_lo, s_hi};
+
+            auto interp_ab = [&](double sq) -> std::pair<Point, Point> {
+                sq = std::clamp(sq, 0.0, samp.back().s);
+                size_t idx = 0;
+                while (idx + 2 < samp.size() && samp[idx + 1].s < sq) ++idx;
+                const double t = std::clamp((sq - samp[idx].s) / std::max(samp[idx + 1].s - samp[idx].s, 1e-12), 0.0, 1.0);
+                return {
+                    Point(samp[idx].pa[0] + t * (samp[idx + 1].pa[0] - samp[idx].pa[0]),
+                          samp[idx].pa[1] + t * (samp[idx + 1].pa[1] - samp[idx].pa[1]),
+                          samp[idx].pa[2] + t * (samp[idx + 1].pa[2] - samp[idx].pa[2])),
+                    Point(samp[idx].pb[0] + t * (samp[idx + 1].pb[0] - samp[idx].pb[0]),
+                          samp[idx].pb[1] + t * (samp[idx + 1].pb[1] - samp[idx].pb[1]),
+                          samp[idx].pb[2] + t * (samp[idx + 1].pb[2] - samp[idx].pb[2]))
+                };
+            };
+
+            const std::string bt = (stp.r % 2 == 0) ? "A" : "B";
+            for (size_t k = 0; k + 1 < cuts.size(); ++k) {
+                auto [p00, p01] = interp_ab(cuts[k]);
+                auto [p10, p11] = interp_ab(cuts[k + 1]);
+                Point q[4] = {p00, p10, p11, p01};
+                Vector nrm[4];
+                for (int c = 0; c < 4; ++c) {
+                    auto [uu, vv, ps] = patch.closest_uv(q[c]);
+                    nrm[c] = patch.normal(uu, vv);
+                    q[c] = Point(ps[0] + z_offset * nrm[c][0], ps[1] + z_offset * nrm[c][1], ps[2] + z_offset * nrm[c][2]);
+                }
+                if (vec_dot(vec_cross(q[1] - q[0], q[3] - q[0]), nrm[0]) < 0.0) {
+                    std::swap(q[1], q[3]);
+                    std::swap(nrm[1], nrm[3]);
+                }
+                if (auto blk = make_planar_quad_solid(
+                        {q[0], q[1], q[2], q[3]}, {nrm[0], nrm[1], nrm[2], nrm[3]},
+                        dims[2], mortar, z_centered, bt, layer, stp.r, static_cast<int>(k), patch.boundary_planes
+                    )) {
+                    if (blk->volume() >= 0.015 * dims[0] * dims[1] * dims[2]) {
+                        if (blk->clipped) ++rep.special_cuts;
+                        bricks.push_back(std::move(*blk));
+                    }
+                }
+            }
+        }
+        rep.remaining_collisions = count_collisions_rtree(bricks, true, 1e-4);
+        if (rep.remaining_collisions > 0) {
+            auto [resolved, crep] = CullIntersection::resolve(bricks, "priority", mortar, true, 0.08, 4);
+            bricks = std::move(resolved);
+            rep.remaining_collisions = crep.remaining_collisions;
+        }
+        rep.placed = static_cast<int>(bricks.size());
+        return {std::move(bricks), rep};
+    }
 
     struct Cell { int c; Xform f; std::pair<double, double> uv; };
     std::vector<Cell> row0;
@@ -672,6 +939,280 @@ std::pair<std::vector<BrickSolid>, MarchingReport> BrickPatternMarcher::flemish_
     patch.frame(start_uv.first, start_uv.second, p0, eu0, ev0, n0);
     const Xform f0 = make_surface_brick_frame(patch, start_uv.first, start_uv.second, eu0, yaw_deg, z_offset);
 
+    if (auto_cut) {
+        const double ds = 0.035;
+        const bool fill_to_borders = !patch.boundary_planes.empty();
+        const double max_half_len = fill_to_borders
+            ? 8.0
+            : (0.5 * dims[0] + std::max(units_pos, units_neg) * step_sh + 0.05);
+
+        struct CrvSample { Point p; std::pair<double, double> uv; Xform f; };
+        auto trace_geodesic_line = [&](const Xform& seed_f, std::pair<double, double> seed_uv) -> std::vector<CrvSample> {
+            std::vector<CrvSample> back, fwd;
+            Xform cf = seed_f;
+            auto cuv = seed_uv;
+            const int n_max = static_cast<int>(std::ceil(max_half_len / ds));
+            for (int k = 1; k <= n_max; ++k) {
+                auto st = step_to_neighbor(patch, cf, cuv, +ds, 0.0, 0.0, 0.0);
+                if (!st.has_value()) break;
+                cf = st->first; cuv = st->second;
+                fwd.push_back({frame_origin(cf), cuv, cf});
+            }
+            cf = seed_f; cuv = seed_uv;
+            for (int k = 1; k <= n_max; ++k) {
+                auto st = step_to_neighbor(patch, cf, cuv, -ds, 0.0, 0.0, 0.0);
+                if (!st.has_value()) break;
+                cf = st->first; cuv = st->second;
+                back.push_back({frame_origin(cf), cuv, cf});
+            }
+            std::reverse(back.begin(), back.end());
+            back.push_back({frame_origin(seed_f), seed_uv, seed_f});
+            back.insert(back.end(), fwd.begin(), fwd.end());
+            return back;
+        };
+
+        auto offset_bed_curve = [&](const std::vector<CrvSample>& prev, double dy_off) -> std::vector<CrvSample> {
+            std::vector<CrvSample> raw;
+            raw.reserve(prev.size());
+            for (const auto& s : prev) {
+                auto st = step_to_neighbor(patch, s.f, s.uv, 0.0, dy_off, 0.0, 0.0);
+                if (!st.has_value()) continue;
+                raw.push_back({frame_origin(st->first), st->second, st->first});
+            }
+            if (raw.size() < 4) return {};
+            for (int it = 0; it < 2; ++it) {
+                std::vector<Point> sm(raw.size());
+                sm.front() = raw.front().p;
+                sm.back() = raw.back().p;
+                for (size_t i = 1; i + 1 < raw.size(); ++i) {
+                    sm[i] = Point(
+                        0.25 * raw[i - 1].p[0] + 0.50 * raw[i].p[0] + 0.25 * raw[i + 1].p[0],
+                        0.25 * raw[i - 1].p[1] + 0.50 * raw[i].p[1] + 0.25 * raw[i + 1].p[1],
+                        0.25 * raw[i - 1].p[2] + 0.50 * raw[i].p[2] + 0.25 * raw[i + 1].p[2]
+                    );
+                }
+                for (size_t i = 1; i + 1 < raw.size(); ++i) {
+                    auto [un, vn, pn] = patch.closest_uv(sm[i], raw[i].uv);
+                    if (patch.is_inside(un, vn, 1e-4)) {
+                        raw[i].p = pn; raw[i].uv = {un, vn};
+                    }
+                }
+            }
+            for (size_t i = 0; i < raw.size(); ++i) {
+                const Vector tan = (i + 1 < raw.size())
+                    ? ((i > 0) ? (raw[i + 1].p - raw[i - 1].p) : (raw[i + 1].p - raw[i].p))
+                    : (raw[i].p - raw[i - 1].p);
+                raw[i].f = make_surface_brick_frame(patch, raw[i].uv.first, raw[i].uv.second, tan, 0.0, 0.0);
+            }
+            if (fill_to_borders) {
+                std::vector<CrvSample> ext_l, ext_r;
+                Xform cf = raw.back().f; auto cuv = raw.back().uv;
+                for (int k = 0; k < 160; ++k) {
+                    auto st = step_to_neighbor(patch, cf, cuv, +ds, 0.0, 0.0, 0.0);
+                    if (!st.has_value()) break;
+                    cf = st->first; cuv = st->second;
+                    ext_r.push_back({frame_origin(cf), cuv, cf});
+                }
+                cf = raw.front().f; cuv = raw.front().uv;
+                for (int k = 0; k < 160; ++k) {
+                    auto st = step_to_neighbor(patch, cf, cuv, -ds, 0.0, 0.0, 0.0);
+                    if (!st.has_value()) break;
+                    cf = st->first; cuv = st->second;
+                    ext_l.push_back({frame_origin(cf), cuv, cf});
+                }
+                std::reverse(ext_l.begin(), ext_l.end());
+                ext_l.insert(ext_l.end(), raw.begin(), raw.end());
+                ext_l.insert(ext_l.end(), ext_r.begin(), ext_r.end());
+                return ext_l;
+            }
+            return raw;
+        };
+
+        const Xform f0_pure = make_surface_brick_frame(patch, start_uv.first, start_uv.second, eu0, yaw_deg, 0.0);
+        const auto c_center = trace_geodesic_line(f0_pure, start_uv);
+        auto b0_lo = offset_bed_curve(c_center, -0.5 * dy_course);
+        auto b0_hi = offset_bed_curve(c_center, +0.5 * dy_course);
+
+        struct StripDef { int r; std::vector<CrvSample> lo; std::vector<CrvSample> hi; Point spine_pt; };
+        std::vector<StripDef> strips;
+        if (!b0_lo.empty() && !b0_hi.empty()) {
+            strips.push_back({0, b0_lo, b0_hi, p0});
+            auto cur_lo = b0_hi;
+            Xform sp_f = f0_pure; auto sp_uv = start_uv;
+            for (int r = 1; r <= courses_pos; ++r) {
+                auto nxt_hi = offset_bed_curve(cur_lo, +dy_course);
+                if (nxt_hi.size() < 4) break;
+                if (auto st = step_to_neighbor(patch, sp_f, sp_uv, 0.0, +dy_course, 0.0, 0.0)) {
+                    sp_f = st->first; sp_uv = st->second;
+                }
+                strips.push_back({r, cur_lo, nxt_hi, frame_origin(sp_f)});
+                cur_lo = std::move(nxt_hi);
+            }
+            auto cur_hi = b0_lo;
+            sp_f = f0_pure; sp_uv = start_uv;
+            for (int r = 1; r <= courses_neg; ++r) {
+                auto nxt_lo = offset_bed_curve(cur_hi, -dy_course);
+                if (nxt_lo.size() < 4) break;
+                if (auto st = step_to_neighbor(patch, sp_f, sp_uv, 0.0, -dy_course, 0.0, 0.0)) {
+                    sp_f = st->first; sp_uv = st->second;
+                }
+                strips.push_back({-r, nxt_lo, cur_hi, frame_origin(sp_f)});
+                cur_hi = std::move(nxt_lo);
+            }
+        }
+        std::sort(strips.begin(), strips.end(), [](const StripDef& a, const StripDef& b) { return a.r < b.r; });
+
+        auto proj_poly = [](const std::vector<CrvSample>& poly, const Point& q) -> Point {
+            double best_d2 = 1e30;
+            Point best_p = poly.front().p;
+            for (size_t i = 0; i + 1 < poly.size(); ++i) {
+                const Vector ab = poly[i + 1].p - poly[i].p;
+                const double ab2 = vec_dot(ab, ab);
+                const double t = (ab2 > 1e-14) ? std::clamp(vec_dot(q - poly[i].p, ab) / ab2, 0.0, 1.0) : 0.0;
+                const Point cand(poly[i].p[0] + t * ab[0], poly[i].p[1] + t * ab[1], poly[i].p[2] + t * ab[2]);
+                const double d2 = vec_dot(q - cand, q - cand);
+                if (d2 < best_d2) { best_d2 = d2; best_p = cand; }
+            }
+            return best_p;
+        };
+
+        auto inside_planes = [&](const Point& p) -> bool {
+            for (const auto& bp : patch.boundary_planes) {
+                if (vec_dot(p - bp.origin, vec_unit(bp.outward_normal)) > 0.0) return false;
+            }
+            return true;
+        };
+
+        std::vector<BrickSolid> bricks;
+        MarchingReport rep;
+        const double span_s = dims[0] + mortar;
+        const double span_h = dims[1] + mortar;
+
+        for (const auto& stp : strips) {
+            struct PairPt { Point pa; Point pb; Point pm; double s; };
+            std::vector<PairPt> samp;
+            for (const auto& sa : stp.lo) {
+                const Point pb = proj_poly(stp.hi, sa.p);
+                const double w = vec_len(pb - sa.p);
+                if (w < 0.35 * dy_course || w > 1.85 * dy_course) continue;
+                const Point pm(0.5 * (sa.p[0] + pb[0]), 0.5 * (sa.p[1] + pb[1]), 0.5 * (sa.p[2] + pb[2]));
+                if (!samp.empty()) {
+                    const double d_s = vec_len(pm - samp.back().pm);
+                    if (d_s < 0.008) continue;
+                    samp.push_back({sa.p, pb, pm, samp.back().s + d_s});
+                } else {
+                    samp.push_back({sa.p, pb, pm, 0.0});
+                }
+            }
+            if (samp.size() < 2) continue;
+
+            double s_anchor = 0.5 * samp.back().s;
+            double best_d2 = 1e30;
+            for (const auto& sp : samp) {
+                const double d2 = vec_dot(sp.pm - stp.spine_pt, sp.pm - stp.spine_pt);
+                if (d2 < best_d2) { best_d2 = d2; s_anchor = sp.s; }
+            }
+
+            double s_min_in = samp.back().s, s_max_in = 0.0;
+            bool any_in = false;
+            for (const auto& sp : samp) {
+                if (inside_planes(sp.pm) || inside_planes(sp.pa) || inside_planes(sp.pb)) {
+                    s_min_in = std::min(s_min_in, sp.s);
+                    s_max_in = std::max(s_max_in, sp.s);
+                    any_in = true;
+                }
+            }
+            if (fill_to_borders && !any_in) continue;
+
+            const bool anchor_hdr = ((stp.r & 1) != 0);
+            const double half_anc = 0.5 * (anchor_hdr ? span_h : span_s);
+            const double s_lo = fill_to_borders
+                ? 0.0
+                : std::max(0.0, s_anchor - half_anc - units_neg * step_sh);
+            const double s_hi = fill_to_borders
+                ? samp.back().s
+                : std::min(samp.back().s, s_anchor + half_anc + units_pos * step_sh);
+            if (s_hi - s_lo < 0.35 * span_h) continue;
+
+            struct Seg { double sa; double sb; bool is_hdr; int idx; };
+            std::vector<Seg> segs;
+            segs.push_back({s_anchor - half_anc, s_anchor + half_anc, anchor_hdr, 0});
+            double cur_s = s_anchor + half_anc;
+            bool cur_h = anchor_hdr;
+            for (int k = 1; cur_s < s_hi - 1e-6 && k <= (fill_to_borders ? 96 : units_pos); ++k) {
+                cur_h = !cur_h;
+                const double w = cur_h ? span_h : span_s;
+                segs.push_back({cur_s, cur_s + w, cur_h, k});
+                cur_s += w;
+            }
+            cur_s = s_anchor - half_anc;
+            cur_h = anchor_hdr;
+            std::vector<Seg> back_segs;
+            for (int k = 1; cur_s > s_lo + 1e-6 && k <= (fill_to_borders ? 96 : units_neg); ++k) {
+                cur_h = !cur_h;
+                const double w = cur_h ? span_h : span_s;
+                back_segs.push_back({cur_s - w, cur_s, cur_h, -k});
+                cur_s -= w;
+            }
+            std::reverse(back_segs.begin(), back_segs.end());
+            back_segs.insert(back_segs.end(), segs.begin(), segs.end());
+            segs = std::move(back_segs);
+
+            auto interp_ab = [&](double sq) -> std::pair<Point, Point> {
+                sq = std::clamp(sq, 0.0, samp.back().s);
+                size_t idx = 0;
+                while (idx + 2 < samp.size() && samp[idx + 1].s < sq) ++idx;
+                const double t = std::clamp((sq - samp[idx].s) / std::max(samp[idx + 1].s - samp[idx].s, 1e-12), 0.0, 1.0);
+                return {
+                    Point(samp[idx].pa[0] + t * (samp[idx + 1].pa[0] - samp[idx].pa[0]),
+                          samp[idx].pa[1] + t * (samp[idx + 1].pa[1] - samp[idx].pa[1]),
+                          samp[idx].pa[2] + t * (samp[idx + 1].pa[2] - samp[idx].pa[2])),
+                    Point(samp[idx].pb[0] + t * (samp[idx + 1].pb[0] - samp[idx].pb[0]),
+                          samp[idx].pb[1] + t * (samp[idx + 1].pb[1] - samp[idx].pb[1]),
+                          samp[idx].pb[2] + t * (samp[idx + 1].pb[2] - samp[idx].pb[2]))
+                };
+            };
+
+            for (const auto& sg : segs) {
+                const double sa_c = std::max(0.0, sg.sa);
+                const double sb_c = std::min(samp.back().s, sg.sb);
+                if (sb_c - sa_c < 0.02) continue;
+                auto [p00, p01] = interp_ab(sa_c);
+                auto [p10, p11] = interp_ab(sb_c);
+                Point q[4] = {p00, p10, p11, p01};
+                Vector nrm[4];
+                for (int c = 0; c < 4; ++c) {
+                    auto [uu, vv, ps] = patch.closest_uv(q[c]);
+                    nrm[c] = patch.normal(uu, vv);
+                    q[c] = Point(ps[0] + z_offset * nrm[c][0], ps[1] + z_offset * nrm[c][1], ps[2] + z_offset * nrm[c][2]);
+                }
+                if (vec_dot(vec_cross(q[1] - q[0], q[3] - q[0]), nrm[0]) < 0.0) {
+                    std::swap(q[1], q[3]);
+                    std::swap(nrm[1], nrm[3]);
+                }
+                const std::string bt = sg.is_hdr ? "H" : "S";
+                const double nom_len = sg.is_hdr ? dims[1] : dims[0];
+                if (auto blk = make_planar_quad_solid(
+                        {q[0], q[1], q[2], q[3]}, {nrm[0], nrm[1], nrm[2], nrm[3]},
+                        dims[2], mortar, z_centered, bt, layer, stp.r, sg.idx, patch.boundary_planes
+                    )) {
+                    if (blk->volume() >= 0.02 * nom_len * dims[1] * dims[2]) {
+                        if (blk->clipped) ++rep.special_cuts;
+                        bricks.push_back(std::move(*blk));
+                    }
+                }
+            }
+        }
+        rep.remaining_collisions = count_collisions_rtree(bricks, true, 1e-4);
+        if (rep.remaining_collisions > 0) {
+            auto [resolved, crep] = CullIntersection::resolve(bricks, "priority", mortar, true, 0.08, 4);
+            bricks = std::move(resolved);
+            rep.remaining_collisions = crep.remaining_collisions;
+        }
+        rep.placed = static_cast<int>(bricks.size());
+        return {std::move(bricks), rep};
+    }
+
     struct Cell { int c; bool is_hdr; Xform f; std::pair<double, double> uv; };
     std::vector<Cell> row0;
     row0.push_back({0, false, f0, start_uv});
@@ -807,6 +1348,259 @@ std::pair<std::vector<BrickSolid>, MarchingReport> BrickPatternMarcher::herringb
     patch.frame(start_uv.first, start_uv.second, p0, eu0, ev0, n0);
     const Xform f0 = make_surface_brick_frame(patch, start_uv.first, start_uv.second, eu0, yaw_deg, z_offset);
     const double pitch = dims[1] + mortar;
+
+    // When auto_cut is enabled, map the exact 2D herringbone lattice through a high-precision Discrete Chebyshev Net
+    // (|dS/ds| == 1, |dS/dt| == 1 everywhere on K > 0 domes & K < 0 hypars -> 0 gaps, 0 shattered shards, 0 collisions!).
+    if (auto_cut) {
+        const double h_grid = 0.5 * pitch;
+        const int M = 128;
+        const int S = 2 * M + 1;
+
+        struct CNode {
+            bool valid = false;
+            double u = 0.5;
+            double v = 0.5;
+            Point p;
+            Vector n;
+        };
+        std::vector<std::vector<CNode>> grid(static_cast<size_t>(S), std::vector<CNode>(static_cast<size_t>(S)));
+        auto [u0, u1] = patch.domain_u();
+        auto [v0, v1] = patch.domain_v();
+
+        auto geodesic_step = [&](const CNode& from, const Vector& dir_in, double step_len) -> std::optional<CNode> {
+            Vector d = vec_unit(dir_in);
+            const Point mid_t(from.p[0] + 0.5 * step_len * d[0], from.p[1] + 0.5 * step_len * d[1], from.p[2] + 0.5 * step_len * d[2]);
+            auto [um, vm, pm] = patch.closest_uv(mid_t, std::make_pair(from.u, from.v));
+            if (!patch.is_inside(um, vm, 1e-4)) return std::nullopt;
+            const Vector nm = patch.normal(um, vm);
+            const double pd = vec_dot(d, nm);
+            const Vector dm = vec_unit(Vector(d[0] - pd * nm[0], d[1] - pd * nm[1], d[2] - pd * nm[2]));
+            const Point end_t(pm[0] + 0.5 * step_len * dm[0], pm[1] + 0.5 * step_len * dm[1], pm[2] + 0.5 * step_len * dm[2]);
+            auto [ue, ve, pe] = patch.closest_uv(end_t, std::make_pair(um, vm));
+            (void)pe;
+            if (!patch.is_inside(ue, ve, 1e-4)) return std::nullopt;
+            double u = ue, v = ve;
+            for (int it = 0; it < 6; ++it) {
+                const auto ev = patch.surface.evaluate(u, v, 1);
+                if (ev.size() < 3) break;
+                const Point pc(ev[0][0], ev[0][1], ev[0][2]);
+                const Vector r = pc - from.p;
+                const double dist = vec_len(r);
+                if (std::abs(dist - step_len) < 1e-6) break;
+                const Vector ru = vec_unit(r);
+                const Point corr(from.p[0] + step_len * ru[0], from.p[1] + step_len * ru[1], from.p[2] + step_len * ru[2]);
+                auto [un, vn, pn] = patch.closest_uv(corr, std::make_pair(u, v));
+                (void)pn;
+                u = un; v = vn;
+            }
+            const Point pf = patch.eval(u, v);
+            if (std::abs(vec_len(pf - from.p) - step_len) > 0.08 * step_len) return std::nullopt;
+            return CNode{true, u, v, pf, patch.normal(u, v)};
+        };
+
+        auto compass_solve = [&](const CNode& p_prev, const CNode& pa, const CNode& pb) -> std::optional<CNode> {
+            const Point guess(pa.p[0] + pb.p[0] - p_prev.p[0], pa.p[1] + pb.p[1] - p_prev.p[1], pa.p[2] + pb.p[2] - p_prev.p[2]);
+            auto [u, v, p_init] = patch.closest_uv(guess, std::make_pair(0.5 * (pa.u + pb.u), 0.5 * (pa.v + pb.v)));
+            (void)p_init;
+            for (int it = 0; it < 12; ++it) {
+                const auto ev = patch.surface.evaluate(u, v, 1);
+                if (ev.size() < 3) return std::nullopt;
+                const Point pc(ev[0][0], ev[0][1], ev[0][2]);
+                const Vector& Sv = ev[1];
+                const Vector& Su = ev[2];
+                const Vector ra = pc - pa.p;
+                const Vector rb = pc - pb.p;
+                const double fa = 0.5 * (vec_dot(ra, ra) - h_grid * h_grid);
+                const double fb = 0.5 * (vec_dot(rb, rb) - h_grid * h_grid);
+                if (std::abs(fa) < 1e-7 * h_grid && std::abs(fb) < 1e-7 * h_grid) break;
+                const double j00 = vec_dot(ra, Su);
+                const double j01 = vec_dot(ra, Sv);
+                const double j10 = vec_dot(rb, Su);
+                const double j11 = vec_dot(rb, Sv);
+                const double det = j00 * j11 - j01 * j10;
+                if (std::abs(det) < 1e-14) return std::nullopt;
+                const double du = -(j11 * fa - j01 * fb) / det;
+                const double dv = -(-j10 * fa + j00 * fb) / det;
+                u = std::clamp(u + du, u0, u1);
+                v = std::clamp(v + dv, v0, v1);
+            }
+            if (!patch.is_inside(u, v, 1e-4)) return std::nullopt;
+            const Point pf = patch.eval(u, v);
+            if (std::abs(vec_len(pf - pa.p) - h_grid) > 0.04 * h_grid ||
+                std::abs(vec_len(pf - pb.p) - h_grid) > 0.04 * h_grid) return std::nullopt;
+            const Vector va = vec_unit(pa.p - pf);
+            const Vector vb = vec_unit(pb.p - pf);
+            if (std::abs(vec_dot(va, vb)) > 0.94) return std::nullopt;
+            return CNode{true, u, v, pf, patch.normal(u, v)};
+        };
+
+        const Vector dir_s = frame_col(f0, 0);
+        const Vector dir_t = frame_col(f0, 1);
+        grid[static_cast<size_t>(M)][static_cast<size_t>(M)] = CNode{true, start_uv.first, start_uv.second, p0, n0};
+
+        auto march_axis = [&](int di, int dj, Vector init_dir) {
+            int ci = M, cj = M;
+            Vector d = init_dir;
+            for (int k = 1; k <= M; ++k) {
+                const CNode& prev = grid[static_cast<size_t>(ci)][static_cast<size_t>(cj)];
+                auto nxt = geodesic_step(prev, d, h_grid);
+                if (!nxt.has_value()) break;
+                d = vec_unit(nxt->p - prev.p);
+                ci += di; cj += dj;
+                grid[static_cast<size_t>(ci)][static_cast<size_t>(cj)] = *nxt;
+            }
+        };
+        march_axis(+1, 0, dir_s);
+        march_axis(-1, 0, Vector(-dir_s[0], -dir_s[1], -dir_s[2]));
+        march_axis(0, +1, dir_t);
+        march_axis(0, -1, Vector(-dir_t[0], -dir_t[1], -dir_t[2]));
+
+        const int sgn[2] = {+1, -1};
+        for (int su : sgn) {
+            for (int sv : sgn) {
+                for (int iu = 1; iu <= M; ++iu) {
+                    for (int iv = 1; iv <= M; ++iv) {
+                        const int i = M + su * iu;
+                        const int j = M + sv * iv;
+                        const CNode& pd = grid[static_cast<size_t>(i - su)][static_cast<size_t>(j - sv)];
+                        const CNode& pa = grid[static_cast<size_t>(i - su)][static_cast<size_t>(j)];
+                        const CNode& pb = grid[static_cast<size_t>(i)][static_cast<size_t>(j - sv)];
+                        if (!pd.valid || !pa.valid || !pb.valid) continue;
+                        if (auto solved = compass_solve(pd, pa, pb)) {
+                            grid[static_cast<size_t>(i)][static_cast<size_t>(j)] = *solved;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Extrapolate 8 smooth tangent rings past domain edge when boundary_planes clip the vault
+        if (!patch.boundary_planes.empty()) {
+            for (int pass = 0; pass < 8; ++pass) {
+                std::vector<std::tuple<int, int, CNode>> extra;
+                for (int i = 0; i < S; ++i) {
+                    for (int j = 0; j < S; ++j) {
+                        if (grid[static_cast<size_t>(i)][static_cast<size_t>(j)].valid) continue;
+                        Point acc(0.0, 0.0, 0.0);
+                        Vector n_acc(0.0, 0.0, 0.0);
+                        int cnt = 0;
+                        const int d2[4][2] = {{1, 0}, {-1, 0}, {0, 1}, {0, -1}};
+                        for (auto& d : d2) {
+                            const int i1 = i + d[0], j1 = j + d[1];
+                            const int i2 = i + 2 * d[0], j2 = j + 2 * d[1];
+                            if (i1 >= 0 && i1 < S && j1 >= 0 && j1 < S && i2 >= 0 && i2 < S && j2 >= 0 && j2 < S &&
+                                grid[static_cast<size_t>(i1)][static_cast<size_t>(j1)].valid &&
+                                grid[static_cast<size_t>(i2)][static_cast<size_t>(j2)].valid) {
+                                const auto& n1 = grid[static_cast<size_t>(i1)][static_cast<size_t>(j1)];
+                                const auto& n2 = grid[static_cast<size_t>(i2)][static_cast<size_t>(j2)];
+                                acc = Point(acc[0] + 2.0 * n1.p[0] - n2.p[0], acc[1] + 2.0 * n1.p[1] - n2.p[1], acc[2] + 2.0 * n1.p[2] - n2.p[2]);
+                                n_acc = Vector(n_acc[0] + n1.n[0], n_acc[1] + n1.n[1], n_acc[2] + n1.n[2]);
+                                ++cnt;
+                            }
+                        }
+                        if (cnt > 0) {
+                            const double inv = 1.0 / static_cast<double>(cnt);
+                            extra.emplace_back(i, j, CNode{true, 0.5, 0.5, Point(acc[0] * inv, acc[1] * inv, acc[2] * inv), vec_unit(n_acc)});
+                        }
+                    }
+                }
+                for (auto& [i, j, nd] : extra) grid[static_cast<size_t>(i)][static_cast<size_t>(j)] = nd;
+            }
+        }
+
+        auto eval_st = [&](double s, double t) -> std::optional<std::pair<Point, Vector>> {
+            const double fi = static_cast<double>(M) + s / h_grid;
+            const double fj = static_cast<double>(M) + t / h_grid;
+            const int i0 = static_cast<int>(std::floor(fi));
+            const int j0 = static_cast<int>(std::floor(fj));
+            if (i0 < 0 || i0 + 1 >= S || j0 < 0 || j0 + 1 >= S) return std::nullopt;
+            const auto& g00 = grid[static_cast<size_t>(i0)][static_cast<size_t>(j0)];
+            const auto& g10 = grid[static_cast<size_t>(i0 + 1)][static_cast<size_t>(j0)];
+            const auto& g11 = grid[static_cast<size_t>(i0 + 1)][static_cast<size_t>(j0 + 1)];
+            const auto& g01 = grid[static_cast<size_t>(i0)][static_cast<size_t>(j0 + 1)];
+            if (!g00.valid || !g10.valid || !g11.valid || !g01.valid) return std::nullopt;
+            const double a = fi - static_cast<double>(i0);
+            const double b = fj - static_cast<double>(j0);
+            const double w00 = (1.0 - a) * (1.0 - b), w10 = a * (1.0 - b), w11 = a * b, w01 = (1.0 - a) * b;
+            Point p_lin(
+                w00 * g00.p[0] + w10 * g10.p[0] + w11 * g11.p[0] + w01 * g01.p[0],
+                w00 * g00.p[1] + w10 * g10.p[1] + w11 * g11.p[1] + w01 * g01.p[1],
+                w00 * g00.p[2] + w10 * g10.p[2] + w11 * g11.p[2] + w01 * g01.p[2]
+            );
+            Vector n_lin = vec_unit(Vector(
+                w00 * g00.n[0] + w10 * g10.n[0] + w11 * g11.n[0] + w01 * g01.n[0],
+                w00 * g00.n[1] + w10 * g10.n[1] + w11 * g11.n[1] + w01 * g01.n[1],
+                w00 * g00.n[2] + w10 * g10.n[2] + w11 * g11.n[2] + w01 * g01.n[2]
+            ));
+            auto [uc, vc, ps] = patch.closest_uv(p_lin, std::make_pair(g00.u, g00.v));
+            if (patch.is_inside(uc, vc, 1e-4) && vec_len(ps - p_lin) < 0.25 * h_grid) {
+                n_lin = patch.normal(uc, vc);
+                p_lin = ps;
+            }
+            return std::make_pair(
+                Point(p_lin[0] + z_offset * n_lin[0], p_lin[1] + z_offset * n_lin[1], p_lin[2] + z_offset * n_lin[2]),
+                n_lin
+            );
+        };
+
+        // Exact 2D modular herringbone lattice in Chebyshev (s, t) coordinates:
+        // Module unit = pitch = W + mortar, nominal brick length in module = 2 * pitch - mortar (exact 2:1 herringbone lock!)
+        const double a = 0.5 * (2.0 * pitch - mortar);
+        const double b = 0.5 * dims[1];
+        const double dx_ab = a + b + mortar;
+        const double dy_ab = a - b;
+
+        const int half_r = n_rows / 2;
+        const int half_c = n_cols / 2;
+        std::vector<BrickSolid> bricks;
+        MarchingReport rep;
+
+        for (int r = -(n_rows - half_r - 1); r <= half_r; ++r) {
+            const double sr0 = -static_cast<double>(r) * pitch;
+            const double tr0 = +static_cast<double>(r) * pitch;
+            for (int k = -(n_cols - half_c - 1); k <= half_c; ++k) {
+                const bool is_b = ((k & 1) != 0);
+                // Step k along (+dx_ab, +dy_ab) per step!
+                const double sc = sr0 + static_cast<double>(k) * dx_ab;
+                const double tc = tr0 + static_cast<double>(k) * dy_ab;
+                // Brick extents in (s, t): A is 2*(a+m/2) x 2*(b+m/2), B is 2*(b+m/2) x 2*(a+m/2);
+                // build_planar_quad_block insets by 0.5*mortar, so pass outer cell centers at exact shared grid lines!
+                const double hs = is_b ? (b + 0.5 * mortar) : (a + 0.5 * mortar);
+                const double ht = is_b ? (a + 0.5 * mortar) : (b + 0.5 * mortar);
+
+                auto c00 = eval_st(sc - hs, tc - ht);
+                auto c10 = eval_st(sc + hs, tc - ht);
+                auto c11 = eval_st(sc + hs, tc + ht);
+                auto c01 = eval_st(sc - hs, tc + ht);
+                if (!c00 || !c10 || !c11 || !c01) continue;
+
+                Point q[4] = {c00->first, c10->first, c11->first, c01->first};
+                Vector nrm[4] = {c00->second, c10->second, c11->second, c01->second};
+                if (vec_dot(vec_cross(q[1] - q[0], q[3] - q[0]), nrm[0]) < 0.0) {
+                    std::swap(q[1], q[3]);
+                    std::swap(nrm[1], nrm[3]);
+                }
+                if (auto blk = make_planar_quad_solid(
+                        {q[0], q[1], q[2], q[3]}, {nrm[0], nrm[1], nrm[2], nrm[3]},
+                        dims[2], mortar, z_centered, is_b ? "B" : "A", layer, r, k, patch.boundary_planes
+                    )) {
+                    if (blk->volume() >= 0.06 * (2.0 * a) * dims[1] * dims[2]) {
+                        if (blk->clipped) ++rep.special_cuts;
+                        bricks.push_back(std::move(*blk));
+                    }
+                }
+            }
+        }
+
+        rep.remaining_collisions = count_collisions_rtree(bricks, true, 1e-4);
+        if (rep.remaining_collisions > 0) {
+            auto [resolved, crep] = CullIntersection::resolve(bricks, "priority", mortar, true, 0.08, 4);
+            bricks = std::move(resolved);
+            rep.remaining_collisions = crep.remaining_collisions;
+        }
+        rep.placed = static_cast<int>(bricks.size());
+        return {std::move(bricks), rep};
+    }
 
     struct Seed { int idx; Xform f; std::pair<double, double> uv; };
     std::vector<Seed> seeds = {{0, f0, start_uv}};

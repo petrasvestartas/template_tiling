@@ -407,16 +407,21 @@ def audit_tiling(layers_dict, cpp_layers=None):
     return report
 
 
-def build_three_layer_tiling(M, log=print):
-    """Compute signed distance fields, stripes, and collision-free, hole-free three-layer masonry tiling in C++20."""
+def build_three_layer_tiling(M, log=print, top_mode="arm_guides"):
+    """Compute signed distance fields, stripes, and collision-free, hole-free three-layer masonry tiling in C++20.
+
+    By default (`top_mode='arm_guides'`), Layer 3 courses run parallel to the 4 outer free-edge arm chains
+    `TOP_GUIDES = [[7, 12, 20, 23], [27, 30], [45, 41, 37], [17, 9, 0]]` and meet along the crown medial spine seams,
+    matching the built MADA vault and `steps/09_stripes_on_top.jpg` & `13_tiles_all.jpg`.
+    """
     S = M["S"]
     X = M["X"]
     x_min, y_min = X.min(axis=0)
     x_max, y_max = X.max(axis=0)
     Omega_tiling = build_tiling_domain(M, foot_ext=0.145)
 
-    # 1. C++ geometry-central Signed Heat Method course fields on the foot-extended carrier meshes
-    top_field = sd.compute_top_course_field(M, domain_poly=Omega_tiling)
+    # 1. Course fields on the foot-extended carrier meshes
+    top_field = sd.compute_top_course_field(M, domain_poly=Omega_tiling, mode=top_mode)
     patch_fields = sd.compute_patch_course_fields(M, Omega_tiling=Omega_tiling)
 
     # 2. Layer 1: crosswise whole tiles along hierarchical rib chains
@@ -468,11 +473,33 @@ def build_three_layer_tiling(M, log=print):
     Tt = top_field.get("T_carrier", M["top_surface"]["T"])
     Vt_xy = np.ascontiguousarray(Vt_base[:, :2], dtype=np.float64)
     Vt = np.asarray(surf_l3.offset_point(Vt_xy))
-    tiles_l3 = tile_field_domain(
-        S, surf_l3, Vt, Tt, top_field, Omega_tiling,
-        layer_id=3, group_name="top_shell", hard_obstacles_cpp=(), lower_tiles_cpp=cpp_l2_all,
-    )
-    cpp_l3 = [t["_cpp"] for t in tiles_l3]
+    if top_field.get("mode") == "arm_guides":
+        tiles_l3 = []
+        cpp_l3 = []
+        occ_polys = []
+        for gi, (d_gi, arm_p) in enumerate(zip(top_field["D_arms"], top_field["arm_polys"])):
+            dom_gi = arm_p.buffer(0.078, join_style=2).intersection(Omega_tiling)
+            if occ_polys:
+                dom_gi = dom_gi.difference(shapely.union_all(occ_polys).buffer(JOINT + 0.0008, join_style=2))
+            if dom_gi.is_empty:
+                continue
+            arm_cts = tile_field_domain(
+                S, surf_l3, Vt, Tt, {"phi": d_gi}, dom_gi,
+                layer_id=3, group_name=f"top_arm_{gi}", hard_obstacles_cpp=cpp_l3, lower_tiles_cpp=cpp_l2_all,
+            )
+            tiles_l3.extend(arm_cts)
+            raw_gi = [t["_cpp"] for t in arm_cts]
+            cpp_l3.extend(raw_gi)
+            fps = [_midplane_footprint_2d(ct, TILE_L, TILE_W, dom_gi) for ct in raw_gi]
+            fps = [p for p in fps if not p.is_empty]
+            if fps:
+                occ_polys.append(shapely.union_all(fps))
+    else:
+        tiles_l3 = tile_field_domain(
+            S, surf_l3, Vt, Tt, top_field, Omega_tiling,
+            layer_id=3, group_name="top_shell", hard_obstacles_cpp=(), lower_tiles_cpp=cpp_l2_all,
+        )
+        cpp_l3 = [t["_cpp"] for t in tiles_l3]
 
     # 5. Seat masonite falsework profiles cleanly under Layer 1 rib tiles
     adjust_falsework_under_tiles(M, tiles_l1)

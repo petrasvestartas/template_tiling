@@ -237,10 +237,14 @@ std::vector<SurfacePatch> make_cross_vault_webs(double span, double rise) {
         std::vector<BoundaryPlane> bps;
         std::function<bool(double, double)> trim;
 
+        const double th_ext = 1.10 * theta_max;
+        const double y_pad = 0.16;
+        const double g_pad = 0.15;
+
         if (side == 0) {
             fn = [=](double u, double v) -> Point {
-                const double th = -theta_max + 2.0 * theta_max * u;
-                return Point(R * std::sin(th), -half + half * v, zc + R * std::cos(th));
+                const double th = -th_ext + 2.0 * th_ext * u;
+                return Point(R * std::sin(th), (-half - y_pad) + (half + 2.0 * y_pad) * v, zc + R * std::cos(th));
             };
             bps = {
                 {Point(0.0, -half, 0.0), Vector(0.0, -1.0, 0.0)},
@@ -250,12 +254,12 @@ std::vector<SurfacePatch> make_cross_vault_webs(double span, double rise) {
             };
             trim = [=](double u, double v) {
                 const Point p = fn(u, v);
-                return p[1] <= -std::abs(p[0]) + 1e-4;
+                return p[1] <= -std::abs(p[0]) + g_pad && p[1] >= -half - y_pad && p[2] >= -0.10;
             };
         } else if (side == 1) {
             fn = [=](double u, double v) -> Point {
-                const double th = -theta_max + 2.0 * theta_max * u;
-                return Point(R * std::sin(th), half - half * v, zc + R * std::cos(th));
+                const double th = -th_ext + 2.0 * th_ext * u;
+                return Point(R * std::sin(th), (half + y_pad) - (half + 2.0 * y_pad) * v, zc + R * std::cos(th));
             };
             bps = {
                 {Point(0.0, +half, 0.0), Vector(0.0, +1.0, 0.0)},
@@ -265,12 +269,12 @@ std::vector<SurfacePatch> make_cross_vault_webs(double span, double rise) {
             };
             trim = [=](double u, double v) {
                 const Point p = fn(u, v);
-                return p[1] >= std::abs(p[0]) - 1e-4;
+                return p[1] >= std::abs(p[0]) - g_pad && p[1] <= half + y_pad && p[2] >= -0.10;
             };
         } else if (side == 2) {
             fn = [=](double u, double v) -> Point {
-                const double th = -theta_max + 2.0 * theta_max * u;
-                return Point(-half + half * v, R * std::sin(th), zc + R * std::cos(th));
+                const double th = -th_ext + 2.0 * th_ext * u;
+                return Point((-half - y_pad) + (half + 2.0 * y_pad) * v, R * std::sin(th), zc + R * std::cos(th));
             };
             bps = {
                 {Point(-half, 0.0, 0.0), Vector(-1.0, 0.0, 0.0)},
@@ -280,12 +284,12 @@ std::vector<SurfacePatch> make_cross_vault_webs(double span, double rise) {
             };
             trim = [=](double u, double v) {
                 const Point p = fn(u, v);
-                return p[0] <= -std::abs(p[1]) + 1e-4;
+                return p[0] <= -std::abs(p[1]) + g_pad && p[0] >= -half - y_pad && p[2] >= -0.10;
             };
         } else {
             fn = [=](double u, double v) -> Point {
-                const double th = -theta_max + 2.0 * theta_max * u;
-                return Point(half - half * v, R * std::sin(th), zc + R * std::cos(th));
+                const double th = -th_ext + 2.0 * th_ext * u;
+                return Point((half + y_pad) - (half + 2.0 * y_pad) * v, R * std::sin(th), zc + R * std::cos(th));
             };
             bps = {
                 {Point(+half, 0.0, 0.0), Vector(+1.0, 0.0, 0.0)},
@@ -295,7 +299,7 @@ std::vector<SurfacePatch> make_cross_vault_webs(double span, double rise) {
             };
             trim = [=](double u, double v) {
                 const Point p = fn(u, v);
-                return p[0] >= std::abs(p[1]) - 1e-4;
+                return p[0] >= std::abs(p[1]) - g_pad && p[0] <= half + y_pad && p[2] >= -0.10;
             };
         }
 

@@ -66,12 +66,45 @@ def _wrap_cpp_field(cpp_res):
     )
 
 
-def compute_top_course_field(M, domain_poly=None):
-    """Global C++ `geometry-central` Signed Heat Method course field on M['top_surface'] (or foot-extended domain_poly):
-    level courses climbing smoothly up from all floor feet and supports with zero interior Voronoi seams."""
+# Four outer free-edge arm chains for Layer 3 ("one edge per arm" from construction photos & steps/09_stripes_on_top.jpg):
+# Courses run parallel to each arm's outer perimeter arch as exact intrinsic-Delaunay geodesic offsets and meet cleanly
+# along the medial Voronoi spine seams on the crown.
+TOP_GUIDES = [[7, 12, 20, 23], [27, 30], [45, 41, 37], [17, 9, 0]]
+
+
+def _clip_bary_halfspace(bary, vals):
+    out = []
+    n = len(bary)
+    for i in range(n):
+        j = (i + 1) % n
+        pa, pb = bary[i], bary[j]
+        va, vb = vals[i], vals[j]
+        if va <= 0.0:
+            out.append(pa)
+        if (va <= 0.0) != (vb <= 0.0):
+            t = va / (va - vb)
+            out.append(pa + t * (pb - pa))
+    return np.asarray(out) if len(out) >= 3 else None
+
+
+def compute_top_course_field(M, domain_poly=None, mode="arm_guides"):
+    """Compute top-shell course field on M['top_surface'] (or foot-extended domain_poly).
+
+    Parameters
+    ----------
+    mode : {'arm_guides', 'smooth_global'}
+        'arm_guides' (default): exact intrinsic-Delaunay geodesic distance from the 4 outer free-edge arm chains
+        `TOP_GUIDES = [[7, 12, 20, 23], [27, 30], [45, 41, 37], [17, 9, 0]]`, matching the built MADA vault and
+        `steps/09_stripes_on_top.jpg` (`phi = min_i D_i`, with smooth medial Voronoi arm territories & seam lines).
+        'smooth_global': single global Signed Heat field climbing from floor feet without interior seams.
+    """
+    import shapely
+    from shapely.geometry import Polygon
+    import geodesic
+
     top = M["top_surface"]
     if domain_poly is not None:
-        Vt, Tt, _, _ = surfaces.mesh_polygon_on_shell(domain_poly, M["S"], offset=top["offset"], h_mesh=0.035, h_edge=0.02)
+        Vt, Tt, _, _ = surfaces.mesh_polygon_on_shell(domain_poly, M["S"], offset=top["offset"], h_mesh=0.032, h_edge=0.018)
         V = np.ascontiguousarray(Vt, dtype=np.float64)
         T = np.ascontiguousarray(Tt, dtype=np.int32)
         chk_poly = domain_poly
@@ -82,6 +115,83 @@ def compute_top_course_field(M, domain_poly=None):
         chk_poly = M["Omega"]
         dist_tol = 0.09
     X = M["X"]
+
+    if mode == "arm_guides":
+        ribs = M["ribs"]
+        D_arms = []
+        guide_polylines = []
+        for g in TOP_GUIDES:
+            lines_2d = []
+            for k in g:
+                a, _, b_n = ribs[k]["seg"]
+                lines_2d.append(LineString([X[a], X[b_n]]))
+                seg_xy = np.linspace(0.0, 1.0, 24)[:, None] * (X[b_n] - X[a])[None, :] + X[a][None, :]
+                guide_polylines.append(M["S"].offset_point(seg_xy, top["offset"] + 0.014))
+            dists = np.min([[ls.distance(Point(xy[0], xy[1])) for xy in V[:, :2]] for ls in lines_2d], axis=0)
+            src = np.flatnonzero(dists < 0.085)
+            d_gi = geodesic.heat_idt_far(V, T, src, log=None)[0]
+            D_arms.append(np.ascontiguousarray(d_gi, dtype=np.float64))
+        D_arr = np.asarray(D_arms, dtype=np.float64)
+        phi_min = np.ascontiguousarray(np.min(D_arr, axis=0), dtype=np.float64)
+
+        # Exact barycentric half-space clipping for C1-smooth Voronoi arm territories & medial seam segments
+        arm_polys = []
+        seam_segs_3d = []
+        n_arms = len(TOP_GUIDES)
+        for gi in range(n_arms):
+            polys = []
+            others = [j for j in range(n_arms) if j != gi]
+            for tri in T:
+                dg = D_arr[gi, tri]
+                if all((dg > D_arr[j, tri]).all() for j in others):
+                    continue
+                bary = np.eye(3)
+                for j in others:
+                    bary = _clip_bary_halfspace(bary, bary @ (D_arr[gi, tri] - D_arr[j, tri]))
+                    if bary is None:
+                        break
+                if bary is not None and len(bary) >= 3:
+                    pl = Polygon(bary @ V[tri, :2])
+                    if pl.is_valid and pl.area > 1e-8:
+                        polys.append(pl)
+            u_poly = shapely.union_all(polys).buffer(0).intersection(chk_poly)
+            arm_polys.append(u_poly)
+
+        # Extract exact 3D medial seam segments where two winning arm distances tie: D_i == D_j <= D_k
+        for i in range(n_arms):
+            for j in range(i + 1, n_arms):
+                diff_ij = D_arr[i] - D_arr[j]
+                others = [k for k in range(n_arms) if k != i and k != j]
+                for tri in T:
+                    vals = diff_ij[tri]
+                    if (vals.min() < 0.0) and (vals.max() > 0.0):
+                        pts_cross = []
+                        bary_cross = []
+                        for e in range(3):
+                            a_e, b_e = e, (e + 1) % 3
+                            if (vals[a_e] > 0.0) != (vals[b_e] > 0.0):
+                                t_e = vals[a_e] / (vals[a_e] - vals[b_e])
+                                b_vec = np.zeros(3)
+                                b_vec[a_e] = 1.0 - t_e
+                                b_vec[b_e] = t_e
+                                bary_cross.append(b_vec)
+                                pts_cross.append((1.0 - t_e) * V[tri[a_e]] + t_e * V[tri[b_e]])
+                        if len(pts_cross) == 2:
+                            bm = 0.5 * (bary_cross[0] + bary_cross[1])
+                            d_tie = float(bm @ D_arr[i, tri])
+                            if all(d_tie <= float(bm @ D_arr[k, tri]) + 1e-4 for k in others):
+                                seam_segs_3d.append((pts_cross[0] + [0, 0, 0.010], pts_cross[1] + [0, 0, 0.010]))
+
+        cpp_min = _mada_cpp.evaluate_scalar_field_gradients(V, T, phi_min)
+        res = _wrap_cpp_field(cpp_min)
+        res["mode"] = "arm_guides"
+        res["D_arms"] = D_arms
+        res["arm_polys"] = arm_polys
+        res["guide_polylines"] = guide_polylines
+        res["seam_segs_3d"] = seam_segs_3d
+        res["V_carrier"] = V
+        res["T_carrier"] = T
+        return res
 
     bnd_he, bnd_fi, N_f = _boundary_edges_and_normals(V, T)
     emid_xy = 0.5 * (V[bnd_he[:, 0], :2] + V[bnd_he[:, 1], :2])

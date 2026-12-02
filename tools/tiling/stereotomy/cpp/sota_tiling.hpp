@@ -102,6 +102,34 @@ std::vector<SurfaceCurve> trace_curvature_curves(
     int n_samples = 120
 );
 
+/// Public helper: build a strictly planar-faced convex hexahedral block from 4 CCW surface quad corners & normals.
+std::optional<BrickSolid> make_planar_quad_solid(
+    const std::array<Point, 4>& p,
+    const std::array<Vector, 4>& n,
+    double thickness,
+    double mortar,
+    bool z_centered,
+    const std::string& brick_type,
+    int layer,
+    int course_idx,
+    int brick_idx,
+    const std::vector<BoundaryPlane>& boundary_planes = {}
+);
+
+/// SOTA 5b — Gap-free, collision-free curvature-strip stereotomy along principal ("principal_1", "principal_2")
+/// or asymptotic ("asymptotic_1", "asymptotic_2") streamlines with adaptive gore refinement & flush border fusion.
+std::tuple<std::vector<BrickSolid>, std::vector<SurfaceCurve>, CullReport> tile_curvature_strips(
+    const SurfacePatch& patch,
+    const std::string& family,
+    const std::array<double, 3>& brick_dims,
+    double mortar = 0.008,
+    double spacing = 0.12,
+    int layer = 0,
+    double z_offset = 0.0,
+    bool z_centered = true,
+    double border_inset = 0.0
+);
+
 /// Compute exact precision & standardization metrics for any brick assembly against its NURBS surface.
 PrecisionAudit audit_tiling_precision(
     const SurfacePatch& patch,

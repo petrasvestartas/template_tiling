@@ -379,10 +379,11 @@ std::pair<std::vector<BrickSolid>, CullReport> tile_voussoirs(
                 if (fb - fa < 0.25) continue;
             }
             const double ua = sample_param_interp(u_grid, fa, closed_u);
-            const double ub = (closed_u && fb >= static_cast<double>(nu) - 1e-9 && fa > 0.5 * nu)
-                ? u_grid.back()
-                : sample_param_interp(u_grid, fb, closed_u);
-            const double um = 0.5 * (ua + ub);
+            double ub = sample_param_interp(u_grid, fb, closed_u);
+            if (closed_u && std::abs(fb - static_cast<double>(nu)) <= 1e-9) {
+                ub = u_grid.back();
+            }
+            const double um = (closed_u && ub < ua) ? std::fmod(0.5 * (ua + ub + (u_grid.back() - u_grid.front())), u_grid.back()) : 0.5 * (ua + ub);
             const double vm = 0.5 * (va + vb);
             if (!patch.is_inside(um, vm, 1e-3)) continue;
 
@@ -1298,6 +1299,272 @@ std::pair<std::vector<BrickSolid>, CullReport> merge_with_border_frame(
     rep.final_count = static_cast<int>(combined.size());
     rep.remaining_collisions = count_collisions_rtree(combined, true, 1e-4);
     return {std::move(combined), rep};
+}
+
+std::optional<BrickSolid> make_planar_quad_solid(
+    const std::array<Point, 4>& p,
+    const std::array<Vector, 4>& n,
+    double thickness,
+    double mortar,
+    bool z_centered,
+    const std::string& brick_type,
+    int layer,
+    int course_idx,
+    int brick_idx,
+    const std::vector<BoundaryPlane>& boundary_planes
+) {
+    auto blk = build_planar_quad_block(
+        p, n, thickness, mortar, 0.0, 0.0, z_centered, brick_type, course_idx, brick_idx, boundary_planes
+    );
+    if (blk.has_value()) {
+        blk->layer = layer;
+    }
+    return blk;
+}
+
+std::tuple<std::vector<BrickSolid>, std::vector<SurfaceCurve>, CullReport> tile_curvature_strips(
+    const SurfacePatch& patch,
+    const std::string& family,
+    const std::array<double, 3>& brick_dims,
+    double mortar,
+    double spacing,
+    int layer,
+    double z_offset,
+    bool z_centered,
+    double border_inset
+) {
+    const double nom_w = std::max(spacing, 0.05);
+    const double nom_step = std::max(brick_dims[0] + mortar, 0.06);
+    const double thick = std::max(brick_dims[2], 0.01);
+
+    auto raw_curves = trace_curvature_curves(patch, family, nom_w, 520);
+    CullReport rep;
+    if (raw_curves.size() < 2) {
+        return {{}, std::move(raw_curves), rep};
+    }
+
+    // Order streamlines strictly along the transverse axis at patch center & orient consistently
+    auto [u0, u1] = patch.domain_u();
+    auto [v0, v1] = patch.domain_v();
+    const Point p_ctr = patch.eval(0.5 * (u0 + u1), 0.5 * (v0 + v1));
+    const Vector n_ctr = patch.normal(0.5 * (u0 + u1), 0.5 * (v0 + v1));
+    Vector ref_tan = raw_curves[0].points.back() - raw_curves[0].points.front();
+    if (vec_len(ref_tan) < 1e-6) ref_tan = Vector(1.0, 0.0, 0.0);
+    ref_tan = vec_unit(ref_tan);
+    const Vector trans_dir = vec_unit(vec_cross(n_ctr, ref_tan));
+
+    struct OrderedCrv {
+        double coord = 0.0;
+        std::vector<Point> pts;
+        SurfaceCurve sc;
+    };
+    std::vector<OrderedCrv> ordered;
+    ordered.reserve(raw_curves.size());
+    for (auto& c : raw_curves) {
+        if (c.points.size() < 3) continue;
+        Vector dir = c.points.back() - c.points.front();
+        if (vec_dot(dir, ref_tan) < 0.0) {
+            std::reverse(c.points.begin(), c.points.end());
+            std::reverse(c.uv.begin(), c.uv.end());
+        }
+        // Closest point on polyline to p_ctr gives monotonic transverse coordinate
+        double best_d2 = 1e30;
+        Point closest = c.points[c.points.size() / 2];
+        for (const auto& q : c.points) {
+            const double d2 = vec_dot(q - p_ctr, q - p_ctr);
+            if (d2 < best_d2) {
+                best_d2 = d2;
+                closest = q;
+            }
+        }
+        const double tc = vec_dot(closest - p_ctr, trans_dir);
+        ordered.push_back({tc, c.points, std::move(c)});
+    }
+    std::sort(ordered.begin(), ordered.end(), [](const OrderedCrv& a, const OrderedCrv& b) {
+        return a.coord < b.coord;
+    });
+
+    // Helper: closest point onto a polyline
+    auto project_to_polyline = [](const std::vector<Point>& poly, const Point& q) -> std::pair<Point, double> {
+        double best_d2 = 1e30;
+        Point best_p = poly.front();
+        for (size_t i = 0; i + 1 < poly.size(); ++i) {
+            const Vector ab = poly[i + 1] - poly[i];
+            const double ab2 = vec_dot(ab, ab);
+            const double t = (ab2 > 1e-14) ? std::clamp(vec_dot(q - poly[i], ab) / ab2, 0.0, 1.0) : 0.0;
+            const Point cand(poly[i][0] + t * ab[0], poly[i][1] + t * ab[1], poly[i][2] + t * ab[2]);
+            const double d2 = vec_dot(q - cand, q - cand);
+            if (d2 < best_d2) {
+                best_d2 = d2;
+                best_p = cand;
+            }
+        }
+        return {best_p, std::sqrt(best_d2)};
+    };
+
+    // Extract dense resampled polylines and adaptively subdivide any strip that fans wider than 1.65 * nom_w!
+    std::vector<std::vector<Point>> lines;
+    lines.reserve(ordered.size() * 2);
+    for (const auto& oc : ordered) lines.push_back(oc.pts);
+
+    for (int pass = 0; pass < 2; ++pass) {
+        std::vector<std::vector<Point>> next_lines;
+        for (size_t j = 0; j < lines.size(); ++j) {
+            next_lines.push_back(lines[j]);
+            if (j + 1 >= lines.size()) break;
+            const auto& ca = lines[j];
+            const auto& cb = lines[j + 1];
+            double max_w = 0.0;
+            std::vector<std::pair<double, double>> mid_uv;
+            for (const auto& pa : ca) {
+                auto [pb, d] = project_to_polyline(cb, pa);
+                max_w = std::max(max_w, d);
+                const Point pm(0.5 * (pa[0] + pb[0]), 0.5 * (pa[1] + pb[1]), 0.5 * (pa[2] + pb[2]));
+                auto [um, vm, ps] = patch.closest_uv(pm);
+                (void)ps;
+                if (patch.is_inside(um, vm, 1e-4)) mid_uv.emplace_back(um, vm);
+            }
+            if (max_w > 2.05 * nom_w && mid_uv.size() >= 4) {
+                std::vector<Point> mid_pts;
+                mid_pts.reserve(mid_uv.size());
+                for (auto [um, vm] : mid_uv) mid_pts.push_back(patch.eval(um, vm));
+                next_lines.push_back(std::move(mid_pts));
+            }
+        }
+        lines = std::move(next_lines);
+    }
+
+    // Prepare shifted boundary planes for border_inset
+    std::vector<BoundaryPlane> eff_planes = patch.boundary_planes;
+    if (std::abs(border_inset) > 1e-9) {
+        for (auto& bp : eff_planes) {
+            const Vector u = vec_unit(bp.outward_normal);
+            bp.origin = Point(bp.origin[0] - border_inset * u[0], bp.origin[1] - border_inset * u[1], bp.origin[2] - border_inset * u[2]);
+        }
+    }
+
+    auto inside_planes = [&](const Point& p) -> bool {
+        for (const auto& bp : eff_planes) {
+            if (vec_dot(p - bp.origin, vec_unit(bp.outward_normal)) > 0.0) return false;
+        }
+        return true;
+    };
+
+    std::vector<BrickSolid> bricks;
+    std::vector<SurfaceCurve> out_curves;
+    for (size_t j = 0; j < ordered.size(); ++j) out_curves.push_back(std::move(ordered[j].sc));
+
+    for (size_t j = 0; j + 1 < lines.size(); ++j) {
+        const auto& ca = lines[j];
+        const auto& cb = lines[j + 1];
+        if (ca.size() < 3 || cb.size() < 3) continue;
+
+        // Build paired sample table (pa, pb, pmid, s_acc) along strip j
+        struct StripSample {
+            Point pa;
+            Point pb;
+            Point pm;
+            double s = 0.0;
+        };
+        std::vector<StripSample> samp;
+        for (const auto& pa : ca) {
+            auto [pb, w] = project_to_polyline(cb, pa);
+            if (w < 0.25 * nom_w || w > 2.4 * nom_w) continue;
+            const Point pm_raw(0.5 * (pa[0] + pb[0]), 0.5 * (pa[1] + pb[1]), 0.5 * (pa[2] + pb[2]));
+            auto [um, vm, pm] = patch.closest_uv(pm_raw);
+            (void)um; (void)vm;
+            if (!samp.empty()) {
+                const double ds = vec_len(pm - samp.back().pm);
+                if (ds < 0.008) continue;
+                samp.push_back({pa, pb, pm, samp.back().s + ds});
+            } else {
+                samp.push_back({pa, pb, pm, 0.0});
+            }
+        }
+        if (samp.size() < 2 || samp.back().s < 0.35 * nom_step) continue;
+
+        // Find active [s_in_min, s_in_max] inside eff_planes so border bricks fuse slivers cleanly!
+        double s_min_in = samp.back().s, s_max_in = 0.0;
+        bool any_in = false;
+        for (const auto& sp : samp) {
+            if (inside_planes(sp.pm) || inside_planes(sp.pa) || inside_planes(sp.pb)) {
+                s_min_in = std::min(s_min_in, sp.s);
+                s_max_in = std::max(s_max_in, sp.s);
+                any_in = true;
+            }
+        }
+        if (!any_in && !eff_planes.empty()) continue;
+
+        auto interp_strip = [&](double s_q) -> std::pair<Point, Point> {
+            s_q = std::clamp(s_q, 0.0, samp.back().s);
+            size_t idx = 0;
+            while (idx + 2 < samp.size() && samp[idx + 1].s < s_q) ++idx;
+            const double denom = std::max(samp[idx + 1].s - samp[idx].s, 1e-12);
+            const double t = std::clamp((s_q - samp[idx].s) / denom, 0.0, 1.0);
+            Point qa(samp[idx].pa[0] + t * (samp[idx + 1].pa[0] - samp[idx].pa[0]),
+                     samp[idx].pa[1] + t * (samp[idx + 1].pa[1] - samp[idx].pa[1]),
+                     samp[idx].pa[2] + t * (samp[idx + 1].pa[2] - samp[idx].pa[2]));
+            Point qb(samp[idx].pb[0] + t * (samp[idx + 1].pb[0] - samp[idx].pb[0]),
+                     samp[idx].pb[1] + t * (samp[idx + 1].pb[1] - samp[idx].pb[1]),
+                     samp[idx].pb[2] + t * (samp[idx + 1].pb[2] - samp[idx].pb[2]));
+            return {qa, qb};
+        };
+
+        // Step cuts across the ENTIRE extended strip [0, samp.back().s] so oblique borders clip 100% razor-flush!
+        const double s_lo = 0.0;
+        const double s_hi = samp.back().s;
+        const double s_mid = 0.5 * (s_min_in + s_max_in);
+        const double phase = (j % 2 == 1) ? 0.5 * nom_step : 0.0;
+
+        std::vector<double> cuts;
+        const int k_min = static_cast<int>(std::floor((s_lo - (s_mid + phase)) / nom_step)) - 1;
+        const int k_max = static_cast<int>(std::ceil((s_hi - (s_mid + phase)) / nom_step)) + 1;
+        for (int k = k_min; k <= k_max; ++k) {
+            const double sc = std::clamp(s_mid + phase + static_cast<double>(k) * nom_step, s_lo, s_hi);
+            if (cuts.empty() || sc - cuts.back() > 0.02) {
+                cuts.push_back(sc);
+            }
+        }
+        if (cuts.size() < 2) cuts = {s_lo, s_hi};
+
+        const std::string bt = (j % 2 == 0) ? "A" : "B";
+        for (size_t k = 0; k + 1 < cuts.size(); ++k) {
+            auto [p00, p01] = interp_strip(cuts[k]);
+            auto [p10, p11] = interp_strip(cuts[k + 1]);
+            Point q[4] = {p00, p10, p11, p01};
+            Vector nrm[4];
+            for (int c = 0; c < 4; ++c) {
+                auto [uu, vv, ps] = patch.closest_uv(q[c]);
+                nrm[c] = patch.normal(uu, vv);
+                q[c] = Point(ps[0] + z_offset * nrm[c][0], ps[1] + z_offset * nrm[c][1], ps[2] + z_offset * nrm[c][2]);
+            }
+            // Enforce strict CCW surface winding
+            if (vec_dot(vec_cross(q[1] - q[0], q[3] - q[0]), nrm[0]) < 0.0) {
+                std::swap(q[1], q[3]);
+                std::swap(nrm[1], nrm[3]);
+            }
+            if (auto blk = build_planar_quad_block(
+                    {q[0], q[1], q[2], q[3]}, {nrm[0], nrm[1], nrm[2], nrm[3]},
+                    thick, mortar, 0.0, 0.0, z_centered, bt, static_cast<int>(j), static_cast<int>(k), eff_planes
+                )) {
+                blk->layer = layer;
+                if (blk->volume() >= 0.015 * brick_dims[0] * brick_dims[1] * thick) {
+                    bricks.push_back(std::move(*blk));
+                }
+            }
+        }
+    }
+
+    rep.initial_count = static_cast<int>(bricks.size());
+    rep.remaining_collisions = count_collisions_rtree(bricks, true, 1e-4);
+    if (rep.remaining_collisions > 0) {
+        auto [resolved, r2] = CullIntersection::resolve(bricks, "priority", mortar, true, 0.08, 4);
+        bricks = std::move(resolved);
+        rep = r2;
+    } else {
+        rep.final_count = rep.initial_count;
+    }
+    return {std::move(bricks), std::move(out_curves), rep};
 }
 
 } // namespace stereotomy
