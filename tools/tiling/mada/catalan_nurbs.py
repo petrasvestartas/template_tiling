@@ -998,30 +998,41 @@ def build_herringbone_dome():
     span, rise, r_oc = 4.80, 1.38, 0.50
     r_max = 0.5 * span
     R = (r_max ** 2 + rise ** 2) / (2.0 * rise)
-    ug = np.linspace(-1.08, 1.08, 45)
+    ug = np.linspace(-1.08, 1.08, 65)
     U, Vg = np.meshgrid(ug, ug, indexing="ij")
     X, Y = r_max * U, r_max * Vg
-    Z = np.sqrt(np.clip(R ** 2 - X ** 2 - Y ** 2, (R - 1.45 * rise) ** 2, R ** 2)) - (R - rise)
-    surf = fit_bicubic_nurbs_3d(ug, ug, X, Y, Z, nu=22, nv=22)
+    # C2-smooth quadratic continuation outside r0 = 1.04*r_max (< R) eliminates flat-clamp Gibbs ringing at the rim!
+    rad = np.hypot(X, Y)
+    r0 = 1.04 * r_max
+    s0 = np.sqrt(R ** 2 - r0 ** 2)
+    z0 = s0 - (R - rise)
+    dz0 = -r0 / s0
+    d2z0 = -(R ** 2) / (s0 ** 3)
+    Z = np.where(
+        rad <= r0,
+        np.sqrt(np.maximum(R ** 2 - np.minimum(rad, r0) ** 2, 1e-6)) - (R - rise),
+        z0 + dz0 * (rad - r0) + 0.5 * d2z0 * (rad - r0) ** 2,
+    )
+    surf = fit_bicubic_nurbs_3d(ug, ug, X, Y, Z, nu=28, nv=28)
 
-    th = np.linspace(0.0, 2.0 * np.pi, 128, endpoint=False)
+    th = np.linspace(0.0, 2.0 * np.pi, 256, endpoint=False)
     outer_uv = np.column_stack([np.cos(th), np.sin(th)])
     hole_uv = np.column_stack([(r_oc / r_max) * np.cos(th[::-1]), (r_oc / r_max) * np.sin(th[::-1])])
     full_dom = [(outer_uv, [hole_uv])]
-    md_full = _mada_cpp.mesh_nurbs_uv_cgal(surf, outer_uv, [hole_uv], 0.0, 0.042, 0.026)
+    md_full = _mada_cpp.mesh_nurbs_uv_cgal(surf, outer_uv, [hole_uv], 0.0, 0.036, 0.022)
 
     # Layer 1a: Crisp horizontal border ring at springing base + oculus collar + 8 meridional radial bands!
     l1_tiles = []
     n_sec = 8
     base_planes = np.array([[0.0, 0.0, 1.0, 0.0]])
 
-    # Horizontal springing base border ring (eliminates jagged bottom herringbone edge!)
-    th_ring = np.linspace(0.0, 2.0 * np.pi, 160)
-    r_spring_ring = 0.968
+    # Horizontal springing base border ring (98 crisp 140mm tangential tiles clipped dead-flat at z = 0!)
+    th_ring = np.linspace(0.0, 2.0 * np.pi, 256)
+    r_spring_ring = 0.988
     sp_base = np.column_stack([r_spring_ring * np.cos(th_ring), r_spring_ring * np.sin(th_ring)])
     l1_tiles.extend(_mada_cpp.tile_nurbs_spine_rib_cpp(
         surf, 0.008, sp_base, full_dom, base_planes,
-        0.260, 0.130, 0.016, 0.008, 0.005, 0.0, 0.0,
+        0.140, 0.130, 0.016, 0.007, 0.005, 0.0, 0.0,
         l1_tiles, [], 0.005, 1, "spring_border_ring",
     ))
 
@@ -1083,10 +1094,10 @@ def build_herringbone_dome():
         np.ascontiguousarray(Vf, dtype=np.float64), np.ascontiguousarray(Ff, dtype=np.int32),
         np.ascontiguousarray(phi_f, dtype=np.float64),
     )
-    # Use phase = 0.0 so the very first L2 ring sits flush & horizontal on z = 0 (zero wiggly bottom tiles!)
+    # Use phase = 0.0 and crisp 180mm tangential tiles so every concentric ring forms a silky-smooth circle flush on z = 0!
     l2_tiles = _mada_cpp.tile_nurbs_courses_cpp(
         surf, 0.038, surf.eval_offset_points(UVf, 0.038), UVf, Ff, fld_f, full_dom, base_planes,
-        0.260, 0.130, 0.016, 0.010, 0.005, 0.0, False,
+        0.185, 0.130, 0.016, 0.009, 0.005, 0.0, False,
         [], l1_tiles, 0.0055, 2, "herringbone_dome_hoops_L2",
     )
 

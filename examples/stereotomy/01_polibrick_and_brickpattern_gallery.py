@@ -165,35 +165,24 @@ def build_diagonal_barrel_vault() -> StereotomyCase:
 
 def build_herringbone_barrel_vault() -> StereotomyCase:
     t0 = time.perf_counter()
+    from stereotomy import Brick, Layer, tile_courses
     srf = barrel_vault(span=3.2, rise=1.05, depth=4.0, name="herringbone_barrel")
-    # Classic horizontal-course herringbone (PoliBrick Fig. 23):
-    # Brick length L = 2*W + m -> e.g. u=0.250, v=0.120, m=0.010 (so 2*0.120 + 0.010 = 0.250)
-    # Row spacing = W + m = 0.130 m
-    # Four-row repeating alphabet cycle (Fig. 23):
-    #   Row 0: B A ...  (B = vertical brick shifted -delta, A = horizontal brick)
-    #   Using A (horizontal u=0.250, v=0.120) and B (vertical u_step=0.120 rotated 90°, shifted +0.065)
-    #   and S (gap of 0.120 where previous row's vertical brick protrudes into this row!)
     curves = CrvOnSrf.parallel_courses(srf, direction="v", spacing=0.130, offset_mode="arclength")
-    # Exact geometric pitch:
-    # Along a row: A occupies (0.250 + 0.010 = 0.260), B occupies (0.120 + 0.010 = 0.130),
-    # S occupies (0.120 + 0.010 = 0.130). Total repeating module = 0.260 + 0.130 + 0.130 = 0.520 m!
-    # Vertical brick B (alpha=90, dims u=0.250, v=0.120) shifted transverse by +0.065 spans
-    # both the current row and the next row, where row+1 places an 'S' spacer!
-    # Wait: Solver advances cursor by bd.u + bd.mortar; for rotated brick B we define
-    # its rotated footprint along the curve as u=0.120, v=0.250 (alpha=0) — identical geometry!
-    lib = {
-        "A": BrickData("A", u=0.250, v=0.120, w=0.055, mortar=0.010, delta=0.0),
-        "B": BrickData("B", u=0.120, v=0.250, w=0.055, mortar=0.010, delta=-0.065),
-        "S": BrickData("S", u=0.120, v=0.120, w=0.055, mortar=0.010, is_gap=True),
-    }
-    # Shift each successive row by 1 module step (+0.130 m) so B of row k sits directly in S of row k+1!
-    # Row 0: A B S ... -> S at [0.39..0.52], B at [0.26..0.39]
-    # Row 1: shifted by +0.130 -> S sits at [0.26..0.39] (exact slot of Row 0's B!), B sits at [0.13..0.26]
-    patterns = ["ABS", "SAB", "BSA", "ABS"]
-    staggers = [0.0, 0.130, 0.260, 0.390]
-    bricks = Solver.solve(curves, ["ABS"], lib, layer=0, stagger_shifts=staggers)
-    bricks = Cutter.cut_borders(bricks, srf.boundary_planes)
-    bricks, rep = CullIntersection.resolve(bricks, mode="bisect", mortar_clearance=0.006)
+    res = tile_courses(
+        "barrel",
+        layers=[Layer(pattern="ABS", stagger=(0.0, 0.130, 0.260, 0.390), z_offset=0.0)],
+        bricks={
+            "A": Brick(0.250, 0.120, 0.055, 0.010),
+            "B": Brick(0.120, 0.250, 0.055, 0.010, delta=-0.065),
+            "S": Brick(0.120, 0.120, 0.055, 0.010, is_gap=True),
+        },
+        courses="parallel",
+        direction="v",
+        spacing=0.130,
+        border_frame=True,
+        preset_params={"span": 3.2, "rise": 1.05, "depth": 4.0},
+    )
+    bricks = res.to_convex_bricks()
     return StereotomyCase(
         key="03_herringbone_barrel",
         title="Herringbone Barrel Vault",
@@ -201,9 +190,9 @@ def build_herringbone_barrel_vault() -> StereotomyCase:
         surfaces=[srf],
         curves=curves,
         bricks=bricks,
-        collisions=rep.remaining_collisions,
+        collisions=int(res.report.get("remaining_collisions", 0)),
         elapsed_s=time.perf_counter() - t0,
-        notes=f"4-row alphabet ABS + S-slot interlock | {len(bricks)} bricks",
+        notes=f"4-row alphabet ABS + S-slot interlock + border frame | {len(bricks)} bricks",
     )
 
 
@@ -323,17 +312,22 @@ def build_helicoidal_skew_arch() -> StereotomyCase:
 
 def build_brickpattern_stretcher() -> StereotomyCase:
     t0 = time.perf_counter()
+    from stereotomy import Brick, tile_bond
     srf = freeform_catalan_shell(span_x=4.2, span_y=3.4, rise=1.45, name="freeform_stretcher")
-    marcher = BrickPatternMarcher(srf, brick_dims=(0.240, 0.115, 0.030), mortar=0.010)
-    bricks, rep = marcher.stretcher_bond(
-        start_uv=(0.50, 0.50),
-        yaw_deg=0.0,
-        courses_pos=13,
-        courses_neg=13,
-        bricks_pos=10,
-        bricks_neg=10,
-        auto_cut=True,
+    res = tile_bond(
+        "freeform_dome",
+        bond="stretcher",
+        brick=Brick(0.240, 0.115, 0.030, 0.010),
+        anchor="support",
+        yaw=0.0,
+        courses_pos=32,
+        courses_neg=4,
+        bricks_pos=22,
+        bricks_neg=22,
+        border_frame=True,
+        preset_params={"span_x": 4.2, "span_y": 3.4, "rise": 1.45},
     )
+    bricks = res.to_convex_bricks()
     return StereotomyCase(
         key="07_brickpattern_stretcher",
         title="Free-Form Shell: Stretcher Marching",
@@ -341,9 +335,9 @@ def build_brickpattern_stretcher() -> StereotomyCase:
         surfaces=[srf],
         curves=[],
         bricks=bricks,
-        collisions=rep.remaining_collisions,
+        collisions=int(res.report.get("remaining_collisions", 0)),
         elapsed_s=time.perf_counter() - t0,
-        notes=f"16-neighbor geodesic march + {rep.special_cuts} Special Bricks | {len(bricks)} bricks",
+        notes=f"Support-anchored 16-neighbor march + border frame | {len(bricks)} bricks",
     )
 
 
@@ -354,16 +348,20 @@ def build_brickpattern_stretcher() -> StereotomyCase:
 
 def build_brickpattern_herringbone() -> StereotomyCase:
     t0 = time.perf_counter()
+    from stereotomy import Brick, tile_bond
     srf = freeform_catalan_shell(span_x=4.2, span_y=3.4, rise=1.45, name="freeform_herringbone")
-    # Classic 2:1 herringbone proportion: L = 2*W + d -> 0.240 = 2*0.115 + 0.010!
-    marcher = BrickPatternMarcher(srf, brick_dims=(0.240, 0.115, 0.030), mortar=0.010)
-    bricks, rep = marcher.herringbone_bond(
-        start_uv=(0.50, 0.50),
-        yaw_deg=45.0,
-        n_rows=18,
-        n_cols=22,
-        auto_cut=True,
+    res = tile_bond(
+        "freeform_dome",
+        bond="herringbone",
+        brick=Brick(0.240, 0.115, 0.030, 0.010),
+        anchor="center",
+        yaw=45.0,
+        n_rows=36,
+        n_cols=38,
+        border_frame=True,
+        preset_params={"span_x": 4.2, "span_y": 3.4, "rise": 1.45},
     )
+    bricks = res.to_convex_bricks()
     return StereotomyCase(
         key="08_brickpattern_herringbone",
         title="Free-Form Shell: Herringbone Marching",
@@ -371,9 +369,9 @@ def build_brickpattern_herringbone() -> StereotomyCase:
         surfaces=[srf],
         curves=[],
         bricks=bricks,
-        collisions=rep.remaining_collisions,
+        collisions=int(res.report.get("remaining_collisions", 0)),
         elapsed_s=time.perf_counter() - t0,
-        notes=f"90° yaw Table-1 interlock + {rep.special_cuts} Special Bricks | {len(bricks)} bricks",
+        notes=f"90° yaw Table-1 interlock + whole-brick border frame | {len(bricks)} bricks",
     )
 
 

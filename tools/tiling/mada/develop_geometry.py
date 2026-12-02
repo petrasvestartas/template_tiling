@@ -230,35 +230,35 @@ def rib_lines(segs, cls, X, max_turn=45.0):
 
 
 def sample_ribs(segs, lines, X, Z):
-    """Centreline samples per segment: plan straight, z from the cubic spline of its rib.
+    """Centreline samples per segment: straight in plan, exact shape-preserving funicular arch z(u)
+    derived directly from the exact TNA thrust-network nodes (a, e, b) with zero Runge overshoot or end kinks.
     Returns per segment: dict(u, P (n x 3), ue (u of the mid-node), L, A, d, n)."""
     out = [None] * len(segs)
-    for chain in lines:
-        nodes = []
-        for k, rev in chain:
-            a, e, b = segs[k]
-            seq = [a] + ([e] if e is not None else []) + [b]
-            nodes += (seq[::-1] if rev else seq)[(1 if nodes else 0):]
-        Pn = X[nodes]
-        s = np.concatenate([[0], np.cumsum(np.linalg.norm(np.diff(Pn, axis=0), axis=1))])
-        spl = CubicSpline(s, Z[nodes], bc_type='natural') if len(nodes) > 2 else None
-        pos = 0
-        for k, rev in chain:
-            a, e, b = segs[k]
-            A, B = X[a], X[b]; L = np.linalg.norm(B - A); d = (B - A) / L; n = np.array([-d[1], d[0]])
-            ue = float((X[e] - A) @ d) if e is not None else None
-            # arc-length position of anchor a along the rib
-            ia = nodes.index(a, pos) if not rev else nodes.index(b, pos)
-            s0 = s[ia]
-            knots = [0.0, L] if ue is None else [0.0, ue, L]
-            u = np.unique(np.concatenate([np.linspace(knots[i], knots[i + 1], max(2, int(np.ceil((knots[i + 1] - knots[i]) / H_RIB)) + 1))
-                                          for i in range(len(knots) - 1)]))
-            su = (s0 + u) if not rev else (s0 + (L - u))
-            z = spl(su) if spl is not None else np.interp(u, [0, L], [Z[a], Z[b]])
-            z = np.maximum(z, 0.0)                         # the spline may dip a fraction of a mm under the floor
-            P = np.column_stack([A + np.outer(u, d), z])
-            out[k] = dict(u=u, P=P, ue=ue, L=L, A=A, d=d, n=n)
-            pos = ia + (2 if e is not None else 1)
+    for k, (a, e, b) in enumerate(segs):
+        A, B = X[a], X[b]
+        L = float(np.linalg.norm(B - A))
+        d = (B - A) / L
+        n = np.array([-d[1], d[0]])
+        ue = float((X[e] - A) @ d) if e is not None else None
+        knots = [0.0, L] if ue is None else [0.0, ue, L]
+        u = np.unique(np.concatenate([
+            np.linspace(knots[i], knots[i + 1], max(2, int(np.ceil((knots[i + 1] - knots[i]) / H_RIB)) + 1))
+            for i in range(len(knots) - 1)
+        ]))
+        if e is None:
+            z = np.interp(u, [0.0, L], [Z[a], Z[b]])
+        else:
+            # Unique exact 3-point funicular parabola through the three exact TNA equilibrium nodes (a, e, b)
+            p = np.polyfit([0.0, ue, L], [Z[a], Z[e], Z[b]], 2)
+            z = np.polyval(p, u)
+            zmin_n = min(Z[a], Z[e], Z[b])
+            zmax_n = max(Z[a], Z[e], Z[b])
+            # Guard steep asymmetric legs against overshoot or floor dip with exact shape-preserving PCHIP
+            if (z.max() - zmax_n) > 0.04 or (zmin_n - z.min()) > 0.005 or z.min() < -1e-4:
+                z = PchipInterpolator([0.0, ue, L], [Z[a], Z[e], Z[b]])(u)
+        z = np.maximum(z, 0.0)
+        P = np.column_stack([A + np.outer(u, d), z])
+        out[k] = dict(u=u, P=P, ue=ue, L=L, A=A, d=d, n=n)
     return out
 
 

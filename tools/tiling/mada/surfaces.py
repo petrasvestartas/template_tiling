@@ -90,10 +90,12 @@ def fit_shell_surface(D, G, cls, segs, X, Z, h=0.14, w_sup=2e3, w_node=6e2, w_ri
     sup_idx = sorted(v for v in cls if cls[v] == "S")
     int_idx = sorted(v for v in cls if cls[v] in "VEF")
 
-    # 1. Solve topology-aware thin-plate Hessian fairing strictly on the welded 16-patch vault topology
-    #    (natural boundary conditions on free arch rims & octagonal openings -> zero bleed across air cutouts!)
+    # 1. Derive exact TNA funicular rib arches through every thrust-network node (zero overshoot / zero kinks)
+    #    and solve topology-aware thin-plate Hessian fairing strictly on the welded 16-patch vault topology
     lines = dg.rib_lines(segs, cls, X)
     ribs_init = dg.sample_ribs(segs, lines, X, Z)
+    # Keep a snapshot of the exact TNA-derived rib arches before fair_surface overwrites ribs_init in place
+    rib_arch_pts = np.vstack([r["P"][::3] for r in ribs_init])
     polys = dg.patch_polygons(D, G, cls, X)
     patches_init = {}
     for f, poly in polys.items():
@@ -111,6 +113,10 @@ def fit_shell_surface(D, G, cls, segs, X, Z, h=0.14, w_sup=2e3, w_node=6e2, w_ri
 
     fair = dg.fair_surface(patches_init, ribs_init, cls, X, Z, dg.FAIR_WEIGHT)
     V_fair = fair["V"]
+
+    # Anchor SmoothShellCpp gently along the exact TNA rib arches so S never develops S-bends or arch humps
+    rib_fit_xy = np.vstack([V_fair[:, :2], rib_arch_pts[:, :2], rib_arch_pts[:, :2]])
+    rib_fit_z = np.concatenate([V_fair[:, 2], rib_arch_pts[:, 2], rib_arch_pts[:, 2]])
 
     # 2. Only clamp continuous closing lines along the elevated west wall (Z > 0.5 m), NOT non-collinear z=0 foot
     #    triangles (which would otherwise lock both S_x = 0 and S_y = 0 at steep 72 deg floor springings!)
@@ -140,8 +146,8 @@ def fit_shell_surface(D, G, cls, segs, X, Z, h=0.14, w_sup=2e3, w_node=6e2, w_ri
         np.ascontiguousarray(np.concatenate(close_z), dtype=np.float64),
         np.ascontiguousarray(X[int_idx], dtype=np.float64),
         np.ascontiguousarray(Z[int_idx], dtype=np.float64),
-        np.ascontiguousarray(V_fair[:, :2], dtype=np.float64),
-        np.ascontiguousarray(V_fair[:, 2], dtype=np.float64),
+        np.ascontiguousarray(rib_fit_xy, dtype=np.float64),
+        np.ascontiguousarray(rib_fit_z, dtype=np.float64),
         prin_xy, pd, pn,
         np.ascontiguousarray(X, dtype=np.float64),
         float(h), float(w_sup), float(w_node), float(w_rib), float(w_bend), float(w_prin),

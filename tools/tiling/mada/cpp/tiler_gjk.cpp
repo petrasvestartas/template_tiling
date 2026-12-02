@@ -1409,62 +1409,126 @@ std::vector<TileCpp> march_branch_tiles_cpp(
     struct Station {
         double s;
         Eigen::Vector3d c, ex, ey, ez;
+        double L_tile;
     };
 
+    const double kHalfL = 0.5 * (kTileL - kJoint);
+    const double kSharpCos = std::cos(12.0 * M_PI / 180.0);
+
+    auto local_tile_len = [&](double s_pos) -> double {
+        Eigen::Vector3d cm, exm, eym, ezm, cp, exp_, eyp_, ezp;
+        interp_frame_3d(frames, std::max(0.0, s_pos - 0.070), cm, exm, eym, ezm);
+        interp_frame_3d(frames, std::min(s_end, s_pos + 0.070), cp, exp_, eyp_, ezp);
+        // Also check cross-course normal bend (high curvature funnel / saddle crease!)
+        if (ezm.dot(ezp) < kSharpCos) return kHalfL;
+        // Check local surface normal tilt steepness (> 42 deg near tight funnels)
+        Eigen::Vector3d c0_, ex0_, ey0_, ez0_;
+        interp_frame_3d(frames, s_pos, c0_, ex0_, ey0_, ez0_);
+        Eigen::Vector3d p_side1, n_side1, p_side2, n_side2;
+        surf.eval_point_and_normal(c0_.x() + 0.065 * ey0_.x(), c0_.y() + 0.065 * ey0_.y(), p_side1, n_side1);
+        surf.eval_point_and_normal(c0_.x() - 0.065 * ey0_.x(), c0_.y() - 0.065 * ey0_.y(), p_side2, n_side2);
+        if (n_side1.dot(n_side2) < std::cos(13.5 * M_PI / 180.0)) return kHalfL;
+        return kTileL;
+    };
+
+    double L0 = local_tile_len(s_seed);
     Eigen::Vector3d c0, ex0, ey0, ez0;
     interp_frame_3d(frames, s_seed, c0, ex0, ey0, ez0);
-    Eigen::MatrixXd box0 = box_corners_3d(c0, ex0, ey0, ez0);
+    Eigen::MatrixXd box0 = box_corners_3d(c0, ex0, ey0, ez0, L0, kTileW, kTileT);
 
-    std::vector<Station> fwd_stations{{s_seed, c0, ex0, ey0, ez0}};
+    std::vector<Station> fwd_stations{{s_seed, c0, ex0, ey0, ez0, L0}};
     double s_cur = s_seed;
+    double prev_L = L0;
     Eigen::MatrixXd prev_box = box0;
     Eigen::Vector3d prev_ex = ex0, prev_ez = ez0;
 
-    while (s_cur + kTileL + 0.0045 < s_end) {
-        double lo = s_cur + kTileL + 0.0045;
-        double hi = std::min(s_cur + kTileL + 0.050, s_end);
+    while (true) {
+        double s_est = s_cur + 0.5 * prev_L + 0.5 * kHalfL + kJoint;
+        if (s_est >= s_end) break;
+        double next_L = local_tile_len(std::min(s_cur + 0.5 * prev_L + 0.5 * kTileL + kJoint, s_end));
+        double nom_step = 0.5 * (prev_L + next_L);
+        if (s_cur + nom_step + 0.0045 >= s_end) break;
+        double lo = s_cur + nom_step + 0.0045;
+        double hi = std::min(s_cur + nom_step + 0.050, s_end);
         Eigen::Vector3d c_pr, ex_pr, ey_pr, ez_pr;
-        interp_frame_3d(frames, std::min(s_cur + kTileL, s_end), c_pr, ex_pr, ey_pr, ez_pr);
+        interp_frame_3d(frames, std::min(s_cur + nom_step, s_end), c_pr, ex_pr, ey_pr, ez_pr);
         double j_tgt = kJoint + (((ez_pr - prev_ez).dot(prev_ex) < -0.010) ? 0.0015 : 0.0);
         for (int it = 0; it < 10; ++it) {
             double mid = 0.5 * (lo + hi);
             Eigen::Vector3d cm, exm, eym, ezm;
             interp_frame_3d(frames, mid, cm, exm, eym, ezm);
-            Eigen::MatrixXd bm = box_corners_3d(cm, exm, eym, ezm);
+            Eigen::MatrixXd bm = box_corners_3d(cm, exm, eym, ezm, next_L, kTileW, kTileT);
             if (gjk_distance_3d(prev_box, bm) < j_tgt) lo = mid;
             else hi = mid;
+        }
+        // If concave curvature forced a wide >16 mm gap with a full brick, drop down to a crisp half-brick!
+        if (next_L > kHalfL + 0.01 && (hi - (s_cur + nom_step)) > 0.016) {
+            next_L = kHalfL;
+            nom_step = 0.5 * (prev_L + next_L);
+            lo = s_cur + nom_step + 0.0045;
+            hi = std::min(s_cur + nom_step + 0.040, s_end);
+            for (int it = 0; it < 10; ++it) {
+                double mid = 0.5 * (lo + hi);
+                Eigen::Vector3d cm, exm, eym, ezm;
+                interp_frame_3d(frames, mid, cm, exm, eym, ezm);
+                Eigen::MatrixXd bm = box_corners_3d(cm, exm, eym, ezm, next_L, kTileW, kTileT);
+                if (gjk_distance_3d(prev_box, bm) < j_tgt) lo = mid;
+                else hi = mid;
+            }
         }
         s_cur = hi;
         Eigen::Vector3d cc, exc, eyc, ezc;
         interp_frame_3d(frames, s_cur, cc, exc, eyc, ezc);
-        prev_box = box_corners_3d(cc, exc, eyc, ezc);
-        fwd_stations.push_back({s_cur, cc, exc, eyc, ezc});
+        prev_box = box_corners_3d(cc, exc, eyc, ezc, next_L, kTileW, kTileT);
+        fwd_stations.push_back({s_cur, cc, exc, eyc, ezc, next_L});
+        prev_L = next_L;
         prev_ex = exc; prev_ez = ezc;
     }
 
     std::vector<Station> back_stations;
     s_cur = s_seed;
+    prev_L = L0;
     prev_box = box0;
     prev_ex = ex0; prev_ez = ez0;
-    while (s_cur - (kTileL + 0.0045) > 0.0) {
-        double hi = s_cur - (kTileL + 0.0045);
-        double lo = std::max(s_cur - (kTileL + 0.050), 0.0);
+    while (true) {
+        double s_est = s_cur - (0.5 * prev_L + 0.5 * kHalfL + kJoint);
+        if (s_est <= 0.0) break;
+        double next_L = local_tile_len(std::max(s_cur - (0.5 * prev_L + 0.5 * kTileL + kJoint), 0.0));
+        double nom_step = 0.5 * (prev_L + next_L);
+        if (s_cur - (nom_step + 0.0045) <= 0.0) break;
+        double hi = s_cur - (nom_step + 0.0045);
+        double lo = std::max(s_cur - (nom_step + 0.050), 0.0);
         Eigen::Vector3d c_pr, ex_pr, ey_pr, ez_pr;
-        interp_frame_3d(frames, std::max(s_cur - kTileL, 0.0), c_pr, ex_pr, ey_pr, ez_pr);
+        interp_frame_3d(frames, std::max(s_cur - nom_step, 0.0), c_pr, ex_pr, ey_pr, ez_pr);
         double j_tgt = kJoint + (((prev_ez - ez_pr).dot(prev_ex) < -0.010) ? 0.0015 : 0.0);
         for (int it = 0; it < 10; ++it) {
             double mid = 0.5 * (lo + hi);
             Eigen::Vector3d cm, exm, eym, ezm;
             interp_frame_3d(frames, mid, cm, exm, eym, ezm);
-            Eigen::MatrixXd bm = box_corners_3d(cm, exm, eym, ezm);
+            Eigen::MatrixXd bm = box_corners_3d(cm, exm, eym, ezm, next_L, kTileW, kTileT);
             if (gjk_distance_3d(prev_box, bm) < j_tgt) hi = mid;
             else lo = mid;
+        }
+        if (next_L > kHalfL + 0.01 && ((s_cur - nom_step) - lo) > 0.016) {
+            next_L = kHalfL;
+            nom_step = 0.5 * (prev_L + next_L);
+            hi = s_cur - (nom_step + 0.0045);
+            lo = std::max(s_cur - (nom_step + 0.040), 0.0);
+            for (int it = 0; it < 10; ++it) {
+                double mid = 0.5 * (lo + hi);
+                Eigen::Vector3d cm, exm, eym, ezm;
+                interp_frame_3d(frames, mid, cm, exm, eym, ezm);
+                Eigen::MatrixXd bm = box_corners_3d(cm, exm, eym, ezm, next_L, kTileW, kTileT);
+                if (gjk_distance_3d(prev_box, bm) < j_tgt) hi = mid;
+                else lo = mid;
+            }
         }
         s_cur = lo;
         Eigen::Vector3d cc, exc, eyc, ezc;
         interp_frame_3d(frames, s_cur, cc, exc, eyc, ezc);
-        prev_box = box_corners_3d(cc, exc, eyc, ezc);
-        back_stations.push_back({s_cur, cc, exc, eyc, ezc});
+        prev_box = box_corners_3d(cc, exc, eyc, ezc, next_L, kTileW, kTileT);
+        back_stations.push_back({s_cur, cc, exc, eyc, ezc, next_L});
+        prev_L = next_L;
         prev_ex = exc; prev_ez = ezc;
     }
 
@@ -1474,7 +1538,7 @@ std::vector<TileCpp> march_branch_tiles_cpp(
     std::vector<TileCpp> branch_tiles;
     branch_tiles.reserve(back_stations.size());
     for (const auto& st : back_stations) {
-        auto made = make_tile_with_domain(st.c, st.ex, st.ey, st.ez, &dom, kTileL, kTileW, kTileT, 0.020, true);
+        auto made = make_tile_with_domain(st.c, st.ex, st.ey, st.ez, &dom, st.L_tile, kTileW, kTileT, 0.020, true);
         for (auto& t : made) {
             // Check against immediate neighbours along the same branch (in case a reflex boundary splits a tile)
             bool ok = true;
@@ -2174,6 +2238,10 @@ std::vector<TileCpp> tile_field_domain_cpp(
                     }
                 }
                 cur_shift += gaussian_smooth_1d(interp_dv, 6.0);
+                // Cap course-band shift to +-10 mm so sharp concave funnels never open wide inter-course slits!
+                for (int i = 0; i < nS; ++i) {
+                    cur_shift[i] = std::clamp(cur_shift[i], -0.008, 0.010);
+                }
             }
 
             // Validate every tile on this branch
@@ -2287,7 +2355,63 @@ std::vector<TileCpp> tile_field_domain_cpp(
                         }
                         if (!trimmed) continue;
                     } else {
-                        // Keep interior tiles strictly whole (never slice interior tiles into bevel triangles)
+                        // Sharp-curvature rescue: split dropped interior tile into crisp 67mm half-tiles (Catalan medio ladrillo)
+                        // instead of leaving an open masonry hole in steep concave funnels!
+                        const double L_sub = 0.5 * (kTileL - kJoint);
+                        const double offs_u[3] = {-0.26 * kTileL, +0.26 * kTileL, 0.0};
+                        int placed_subs = 0;
+                        for (int oi = 0; oi < 3; ++oi) {
+                            if (oi == 2 && placed_subs > 0) break;
+                            double du_s = offs_u[oi];
+                            Eigen::Vector2d xy_s = bt.c.head<2>() + du_s * bt.ex.head<2>();
+                            Eigen::Vector3d cs, ezs;
+                            surf.eval_point_and_normal(xy_s.x(), xy_s.y(), cs, ezs);
+                            Eigen::Vector3d exs = (bt.ex - bt.ex.dot(ezs) * ezs).normalized();
+                            Eigen::Vector3d eys = ezs.cross(exs).normalized();
+                            auto subs = make_tile_with_domain(cs, exs, eys, ezs, &dom, L_sub, kTileW, kTileT, 0.030, true);
+                            for (auto& st : subs) {
+                                st.layer = layer_id;
+                                st.group = group_name;
+                                st.course = course_idx;
+                                if (!seat_tile_above_lower_layer(st, low_grid, lower_tiles, &dom, L_sub, kTileW, kTileT, 0.0055)) continue;
+                                // Check & bevel-trim cleanly against previous courses, obstacles, and accepted course
+                                domain_grid.query_ball(st.center, st.radius + 0.13, near_idxs);
+                                bool sub_ok = true;
+                                for (int ii : near_idxs) {
+                                    if (tile_distance_3d(st, all_tiles[ii]) < kJointMin) {
+                                        st.is_cut = true;
+                                        if (!bevel_trim_cut_tile_against_obstacle(st, all_tiles[ii], 0.0055)) { sub_ok = false; break; }
+                                    }
+                                }
+                                if (!sub_ok) continue;
+                                if (!hard_obstacles.empty()) {
+                                    obs_grid.query_ball(st.center, st.radius + 0.13, near_idxs);
+                                    for (int ii : near_idxs) {
+                                        if (tile_distance_3d(st, hard_obstacles[ii]) < kJointMin) {
+                                            st.is_cut = true; st.outline_cut = true;
+                                            if (!bevel_trim_cut_tile_against_obstacle(st, hard_obstacles[ii], 0.0056)) { sub_ok = false; break; }
+                                        }
+                                    }
+                                }
+                                if (!sub_ok) continue;
+                                for (const auto& ct : accepted_course) {
+                                    if ((st.center - ct.center).norm() <= st.radius + ct.radius + 0.012 &&
+                                        tile_distance_3d(st, ct) < kJointMin) {
+                                        st.is_cut = true;
+                                        if (!bevel_trim_cut_tile_against_obstacle(st, ct, 0.0056)) { sub_ok = false; break; }
+                                    }
+                                }
+                                if (!sub_ok) continue;
+                                if (!lower_tiles.empty()) {
+                                    std::vector<int> li_c;
+                                    low_grid.query_ball(st.center, st.radius + 0.08, li_c);
+                                    for (int li : li_c) {
+                                        if (tile_distance_3d(st, lower_tiles[li]) < 0.0050) { sub_ok = false; break; }
+                                    }
+                                }
+                                if (sub_ok) { accepted_course.push_back(std::move(st)); ++placed_subs; }
+                            }
+                        }
                         continue;
                     }
                 }

@@ -178,6 +178,147 @@ def _eval_plan_ribbon(
     return srf
 
 
+def _segment_distance_xy(pt: np.ndarray, a: np.ndarray, b: np.ndarray) -> float:
+    """2D point-to-segment distance in XY."""
+    ab = b - a
+    l2 = float(ab[0] * ab[0] + ab[1] * ab[1])
+    if l2 < 1e-12:
+        return float(np.linalg.norm(pt - a))
+    t = max(0.0, min(1.0, float(np.dot(pt - a, ab)) / l2))
+    return float(np.linalg.norm(pt - (a + t * ab)))
+
+
+def _extend_curve_ends(crv, ext_len: float):
+    """Extend a SurfaceCurve linearly along its start/end tangents by `ext_len` so staggered courses
+    overshoot both architectural end planes and get saw-cut razor-flush with zero recessed notches."""
+    from .polibrick import SurfaceCurve
+    pts = np.asarray(crv.points, dtype=float)
+    uv = np.asarray(crv.uv, dtype=float)
+    if len(pts) < 2 or ext_len <= 1e-6:
+        return crv
+    t0 = pts[1] - pts[0]
+    l0 = float(np.linalg.norm(t0))
+    t1 = pts[-1] - pts[-2]
+    l1 = float(np.linalg.norm(t1))
+    if l0 < 1e-9 or l1 < 1e-9:
+        return crv
+    t0 /= l0
+    t1 /= l1
+    n_add = 4
+    pre_pts = np.array([pts[0] - ext_len * (k / n_add) * t0 for k in range(n_add, 0, -1)])
+    post_pts = np.array([pts[-1] + ext_len * (k / n_add) * t1 for k in range(1, n_add + 1)])
+    pre_uv = np.repeat(uv[:1], n_add, axis=0)
+    post_uv = np.repeat(uv[-1:], n_add, axis=0)
+    all_pts = np.vstack([pre_pts, pts, post_pts])
+    all_uv = np.vstack([pre_uv, uv, post_uv])
+    seg_l = np.linalg.norm(np.diff(all_pts, axis=0), axis=1)
+    arc = np.concatenate(([0.0], np.cumsum(seg_l)))
+    return SurfaceCurve(
+        points=all_pts,
+        uv=all_uv,
+        arc_lengths=arc,
+        surface=crv.surface,
+        course_idx=crv.course_idx,
+        closed=crv.closed,
+    )
+
+
+def _clip_soffit_bricks_to_ribbon_ends(
+    bricks: List[ConvexBrick],
+    srf: NURBSSurface,
+    clip_sides: bool = False,
+    clip_floor: bool = True,
+) -> List[ConvexBrick]:
+    """Clip soffit bricks razor-flush against the exact vertical start (u=0) and end (u=1) planes
+    (locally scoped so multi-turn spirals never self-clip!) and optional straight side & floor planes."""
+    if not bricks:
+        return bricks
+
+    # Exact vertical start plane at u = 0 (OUTWARD normal: keeps (x - p0) . n_out <= 0!)
+    a0 = srf.eval(0.0, 0.0)
+    b0 = srf.eval(0.0, 1.0)
+    m0_in = srf.eval(0.04, 0.5)
+    e0 = b0[:2] - a0[:2]
+    n0_2 = np.array([-e0[1], e0[0]], dtype=float)
+    n0_2 /= max(float(np.linalg.norm(n0_2)), 1e-12)
+    # Orient OUTWARD (opposite to m0_in!)
+    if float(np.dot(m0_in[:2] - 0.5 * (a0[:2] + b0[:2]), n0_2)) > 0.0:
+        n0_2 = -n0_2
+    p0_3 = np.array([0.5 * (a0[0] + b0[0]), 0.5 * (a0[1] + b0[1]), 0.5 * (a0[2] + b0[2])])
+    n0_3 = np.array([n0_2[0], n0_2[1], 0.0])
+
+    # Exact vertical end plane at u = 1 (OUTWARD normal!)
+    a1 = srf.eval(1.0, 0.0)
+    b1 = srf.eval(1.0, 1.0)
+    m1_in = srf.eval(0.96, 0.5)
+    e1 = b1[:2] - a1[:2]
+    n1_2 = np.array([-e1[1], e1[0]], dtype=float)
+    n1_2 /= max(float(np.linalg.norm(n1_2)), 1e-12)
+    # Orient OUTWARD (opposite to m1_in!)
+    if float(np.dot(m1_in[:2] - 0.5 * (a1[:2] + b1[:2]), n1_2)) > 0.0:
+        n1_2 = -n1_2
+    p1_3 = np.array([0.5 * (a1[0] + b1[0]), 0.5 * (a1[1] + b1[1]), 0.5 * (a1[2] + b1[2])])
+    n1_3 = np.array([n1_2[0], n1_2[1], 0.0])
+
+    # Optional straight side planes at v = 0 and v = 1 (OUTWARD normals!)
+    side_planes: List[Tuple[np.ndarray, np.ndarray]] = []
+    if clip_sides:
+        for vv, vin in ((0.0, 0.06), (1.0, 0.94)):
+            s_a = srf.eval(0.0, vv)[:2]
+            s_m = srf.eval(0.5, vv)[:2]
+            s_b = srf.eval(1.0, vv)[:2]
+            es = s_b - s_a
+            ls = float(np.linalg.norm(es))
+            if ls > 1e-6:
+                ns2 = np.array([-es[1], es[0]], dtype=float) / ls
+                # Only add as planar side cut if v-edge is truly straight in plan (< 1.5 cm sag)
+                sag = abs(float(np.dot(s_m - s_a, ns2)))
+                if sag < 0.015:
+                    s_in = srf.eval(0.5, vin)[:2]
+                    # Orient OUTWARD (opposite to interior s_in!)
+                    if float(np.dot(s_in - 0.5 * (s_a + s_b), ns2)) > 0.0:
+                        ns2 = -ns2
+                    side_planes.append((
+                        np.array([0.5 * (s_a[0] + s_b[0]), 0.5 * (s_a[1] + s_b[1]), 0.0]),
+                        np.array([ns2[0], ns2[1], 0.0]),
+                    ))
+
+    z0_mid = 0.5 * (a0[2] + b0[2])
+    z1_mid = 0.5 * (a1[2] + b1[2])
+
+    kept: List[ConvexBrick] = []
+    for b in bricks:
+        cur = b
+        cen = cur.centroid()
+        # Local scoping in XY (< 0.65 m from end segment) AND Z (< 0.70 m) clips every end brick flush
+        # while preventing upper/lower turns of 360-540 deg spirals from ever self-clipping!
+        if _segment_distance_xy(cen[:2], a0[:2], b0[:2]) < 0.65 and abs(cen[2] - z0_mid) < 0.70:
+            cur = clip_brick_halfspace(cur, p0_3, n0_3)
+            if cur is None:
+                continue
+        if _segment_distance_xy(cen[:2], a1[:2], b1[:2]) < 0.65 and abs(cen[2] - z1_mid) < 0.70:
+            cur = clip_brick_halfspace(cur, p1_3, n1_3)
+            if cur is None:
+                continue
+        for sp_p, sp_n in side_planes:
+            cur = clip_brick_halfspace(cur, sp_p, sp_n)
+            if cur is None:
+                break
+        if cur is None:
+            continue
+        if clip_floor and float(cur.vertices[:, 2].min()) < -1e-4:
+            # Outward normal (0, 0, -1) keeps z >= 0!
+            cur = clip_brick_halfspace(cur, np.array([0.0, 0.0, 0.0]), np.array([0.0, 0.0, -1.0]))
+            if cur is None:
+                continue
+        # Drop razor-thin sliver remnants
+        ext_xyz = cur.vertices.max(axis=0) - cur.vertices.min(axis=0)
+        if max(ext_xyz[0], ext_xyz[1]) < 0.018:
+            continue
+        kept.append(cur)
+    return kept
+
+
 def _tile_soffit_shell(
     srf: NURBSSurface,
     bond: str = "longitudinal",
@@ -188,30 +329,30 @@ def _tile_soffit_shell(
     two_layer: bool = True,
     border_inner: Optional[str] = None,
 ) -> Tuple[List[ConvexBrick], List[ConvexBrick], List[ConvexBrick]]:
-    """Tile a stair NURBS soffit with authentic Catalan/Guastavino courses.
+    """Tile a stair NURBS soffit with authentic Catalan/Guastavino courses, cleanly overshoot-and-cut
+    razor-flush on the exact start (u=0), end (u=1), straight side (v=0,1), and floor (z=0) planes.
 
     Returns (soffit_l0, soffit_l1, inner_border_bricks).
     """
     border_bricks: List[ConvexBrick] = []
     l0_bricks: List[ConvexBrick] = []
     l1_bricks: List[ConvexBrick] = []
+    ext_u = 0.75 * tile_l
 
     # Optional dedicated 1-tile border band along freestanding inner edge (v ~ 0)
-    # (St. Paul's Chapel longitudinal border or Baker Hall radial soldier border!)
     v_start_margin = 0.5
     if border_inner in ("longitudinal", "soldier"):
         u0, u1 = srf.domain_u
         v0, v1 = srf.domain_v
-        # Compute physical width along v at mid-stair to place border right at v=0 edge
         mid_u = 0.5 * (u0 + u1)
         w_pts = np.asarray([srf.eval(mid_u, float(v)) for v in np.linspace(v0, v1, 60)])
         w_tot = float(np.sum(np.linalg.norm(np.diff(w_pts, axis=0), axis=1)))
         bw = (tile_w if border_inner == "longitudinal" else 0.15)
-        v_border = min(0.25, (0.5 * bw) / max(w_tot, 1e-6))
         crv_b = CrvOnSrf.parallel_courses(
             srf, direction="u", spacing=bw + mortar, offset_mode="arclength", start_margin=0.5, n_samples=180
         )[:1]
         if crv_b:
+            crv_b = [_extend_curve_ends(c, ext_u) for c in crv_b]
             if border_inner == "longitudinal":
                 lib_b = {"E": BrickData("E", u=tile_l, v=tile_w, w=tile_t, mortar=mortar)}
             else:
@@ -224,39 +365,43 @@ def _tile_soffit_shell(
         crvs = CrvOnSrf.parallel_courses(
             srf, direction="v", spacing=tile_w + mortar, offset_mode="arclength", start_margin=0.5, n_samples=48
         )
+        crvs = [_extend_curve_ends(c, 0.55 * tile_l) for c in crvs]
         lib0 = {"A": BrickData("A", u=tile_l, v=tile_w, w=tile_t, mortar=mortar)}
-        l0_bricks = Solver.solve(crvs, ["A"], lib0, layer=0, stagger_shifts=[0.0, 0.5 * (tile_l + mortar)])
+        l0_bricks = Solver.solve(crvs, ["A"], lib0, layer=0, stagger_shifts=[0.0, 0.5 * (tile_l + mortar)], tile_to_curve_end=True)
         if two_layer:
             crvs1 = CrvOnSrf.parallel_courses(
                 srf, direction="u", spacing=tile_w + mortar, offset_mode="arclength", start_margin=0.5, n_samples=120
             )
+            crvs1 = [_extend_curve_ends(c, ext_u) for c in crvs1]
             lib1 = {"B": BrickData("B", u=tile_l, v=tile_w, w=tile_t, mortar=mortar)}
             l1_bricks = Solver.solve(
-                crvs1, ["B"], lib1, layer=1, layer_z_offset=tile_t + 0.008, stagger_shifts=[0.0, 0.5 * (tile_l + mortar)]
+                crvs1, ["B"], lib1, layer=1, layer_z_offset=tile_t + 0.008,
+                stagger_shifts=[0.0, 0.5 * (tile_l + mortar)], tile_to_curve_end=True,
             )
 
     elif bond == "herringbone":
         # 45° herringbone across the soffit field (St. Paul's Chapel & Baker Hall!)
         pitch = tile_w + mortar
-        # Generate parallel courses inside the border strip
         crvs = CrvOnSrf.parallel_courses(
             srf, direction="u", spacing=pitch, offset_mode="arclength", start_margin=v_start_margin, n_samples=160
         )
         if border_inner is not None and len(crvs) > 2:
-            crvs = crvs[1:]  # reserve innermost strip cleanly for the border band!
+            crvs = crvs[1:]
+        crvs = [_extend_curve_ends(c, ext_u) for c in crvs]
         lib_hb = {
             "A": BrickData("A", u=tile_l, v=tile_w, w=tile_t, mortar=mortar, alpha=+45.0, curve_step=0.145),
             "B": BrickData("B", u=tile_l, v=tile_w, w=tile_t, mortar=mortar, alpha=-45.0, curve_step=0.145),
         }
-        # Alternate +45 / -45 courses for authentic Guastavino espiga herringbone!
-        l0_bricks = Solver.solve(crvs, ["A", "B"], lib_hb, layer=0, stagger_shifts=[0.0, 0.072])
+        l0_bricks = Solver.solve(crvs, ["A", "B"], lib_hb, layer=0, stagger_shifts=[0.0, 0.072], tile_to_curve_end=True)
         if two_layer:
             crvs1 = CrvOnSrf.parallel_courses(
                 srf, direction="u", spacing=tile_w + mortar, offset_mode="arclength", start_margin=0.5, n_samples=160
             )
+            crvs1 = [_extend_curve_ends(c, ext_u) for c in crvs1]
             lib1 = {"C": BrickData("C", u=tile_l, v=tile_w, w=tile_t, mortar=mortar)}
             l1_bricks = Solver.solve(
-                crvs1, ["C"], lib1, layer=1, layer_z_offset=tile_t + 0.008, stagger_shifts=[0.0, 0.5 * (tile_l + mortar)]
+                crvs1, ["C"], lib1, layer=1, layer_z_offset=tile_t + 0.008,
+                stagger_shifts=[0.0, 0.5 * (tile_l + mortar)], tile_to_curve_end=True,
             )
 
     else:
@@ -266,13 +411,15 @@ def _tile_soffit_shell(
         )
         if border_inner is not None and len(crvs) > 2:
             crvs = crvs[1:]
+        crvs = [_extend_curve_ends(c, ext_u) for c in crvs]
         lib0 = {"A": BrickData("A", u=tile_l, v=tile_w, w=tile_t, mortar=mortar)}
         staggers = [0.0, 0.5 * (tile_l + mortar)] if bond != "polar_grid" else [0.0]
-        l0_bricks = Solver.solve(crvs, ["A"], lib0, layer=0, stagger_shifts=staggers)
+        l0_bricks = Solver.solve(crvs, ["A"], lib0, layer=0, stagger_shifts=staggers, tile_to_curve_end=True)
         if two_layer:
             crvs1 = CrvOnSrf.parallel_courses(
                 srf, direction="u", spacing=tile_w + mortar, offset_mode="arclength", start_margin=0.5, n_samples=180
             )
+            crvs1 = [_extend_curve_ends(c, ext_u) for c in crvs1]
             lib1 = {"B": BrickData("B", u=tile_l, v=tile_w, w=tile_t, mortar=mortar)}
             l1_bricks = Solver.solve(
                 crvs1,
@@ -281,13 +428,17 @@ def _tile_soffit_shell(
                 layer=1,
                 layer_z_offset=tile_t + 0.008,
                 stagger_shifts=[0.25 * tile_l, 0.75 * tile_l],
+                tile_to_curve_end=True,
             )
+
+    # Flush-cut ALL soffit bricks cleanly to exact u=0 start, u=1 end, straight sides, and z=0 floor!
+    border_bricks = _clip_soffit_bricks_to_ribbon_ends(border_bricks, srf, clip_sides=True, clip_floor=True)
+    l0_bricks = _clip_soffit_bricks_to_ribbon_ends(l0_bricks, srf, clip_sides=True, clip_floor=True)
+    l1_bricks = _clip_soffit_bricks_to_ribbon_ends(l1_bricks, srf, clip_sides=True, clip_floor=True)
 
     # Resolve any tight-radius intrados overlaps cleanly via R-tree bisecting!
     if border_bricks:
         l0_all, _ = CullIntersection.resolve(border_bricks + l0_bricks, mode="priority", mortar_clearance=0.005)
-        n_b = len(border_bricks)
-        # Re-split by brick_type 'E' vs field
         border_bricks = [b for b in l0_all if b.brick_type == "E"]
         l0_bricks = [b for b in l0_all if b.brick_type != "E"]
     else:
@@ -508,15 +659,19 @@ def _audit_stair_collisions(parts: Sequence[StairPart], tol: float = 2e-3) -> in
 
 
 def _resolve_parts_strictly(parts: List[StairPart]) -> List[StairPart]:
-    """Ensure 0 collisions inside and across adjacent roles while preserving role tags."""
-    # Tag each brick with its part index in brick_idx high bits or track separately
-    tagged: List[Tuple[int, ConvexBrick]] = []
-    for p_idx, part in enumerate(parts):
-        for b in part.bricks:
+    """Ensure 0 collisions inside and across adjacent roles while preserving role tags.
+    Treads, risers, and handrails take highest priority so architectural steps are never clipped."""
+    role_prio = {
+        "treads": 0, "risers": 1, "handrail": 2, "banister": 3,
+        "border": 4, "soffit_l0": 5, "soffit_l1": 6, "spandrel": 7, "landing": 0,
+    }
+    order = sorted(range(len(parts)), key=lambda i: role_prio.get(parts[i].role, 8))
+    bricks_flat: List[ConvexBrick] = []
+    for p_idx in order:
+        for b in parts[p_idx].bricks:
             bc = b.copy()
-            bc.layer = p_idx  # temporary tag
-            tagged.append((p_idx, bc))
-    bricks_flat = [bc for _, bc in tagged]
+            bc.layer = p_idx
+            bricks_flat.append(bc)
     resolved, _ = CullIntersection.resolve(
         bricks_flat, mode="priority", mortar_clearance=0.003, same_layer_only=False, max_iters=3
     )
@@ -633,10 +788,11 @@ def build_02_st_pauls_lturn_pendentive() -> GuastavinoStairModel:
             return np.array([-t, r_in]), np.array([-t, r_out])
 
     def z_soffit(u: float, v: float) -> float:
-        # Concave sweeping warped pendentive ramp rising smoothly around the 90° turn
-        z_lin = total_rise * u - 0.24
-        z_arch = 0.14 * math.sin(math.pi * u) + 0.045 * 4.0 * v * (1.0 - v)
-        return max(0.0, z_lin + z_arch)
+        # Concave-downward warped pendentive soffit strictly below the step throat line everywhere
+        # (zero soffit protrusion into the 90° corner winder treads & risers!)
+        z_throat = total_rise * u - 0.25
+        arch_drop = 0.14 * ((2.0 * u - 1.0) ** 2)
+        return max(0.0, z_throat - arch_drop + 0.025 * 4.0 * v * (1.0 - v))
 
     srf = _eval_plan_ribbon(
         lambda u: _xy_pair(u)[0], lambda u: _xy_pair(u)[1], z_soffit, nu=21, nv=7, name="st_pauls_lturn_soffit"
@@ -824,10 +980,10 @@ def build_04_baker_hall_racetrack_sinuous() -> GuastavinoStairModel:
             return np.array([l_leg - t, r_in]), np.array([l_leg - t, r_out])
 
     def z_soffit(u: float, v: float) -> float:
-        # C2-continuous sculptural sweeping ribbon: gentle arch concavity along straight legs + smooth toroidal U-turn!
-        z_lin = total_rise * u - 0.24
-        z_camber = 0.09 * math.sin(2.0 * math.pi * u) * (1.0 - 0.5 * u) + 0.04 * 4.0 * v * (1.0 - v)
-        return max(0.0, z_lin + z_camber)
+        # C2-continuous sculptural sweeping ribbon strictly below step throat line everywhere
+        z_throat = total_rise * u - 0.27
+        arch_drop = 0.08 * ((2.0 * u - 1.0) ** 2)
+        return max(0.0, z_throat - arch_drop + 0.025 * 4.0 * v * (1.0 - v))
 
     srf = _eval_plan_ribbon(
         lambda u: _xy_pair(u)[0], lambda u: _xy_pair(u)[1], z_soffit, nu=27, nv=7, name="baker_hall_sinuous"
@@ -912,10 +1068,9 @@ def build_05_batllo_square_pendentive_well() -> GuastavinoStairModel:
 
     def z_soffit(u: float, v: float) -> float:
         th = _th_of_u(u)
-        # Signature undulating parabolic wall chase (roza) & corner pendentive scoops (petxines)
-        # dipping gently at mid-walls and arching smoothly across the 4 corners (Tarragó p. 8 & Fig. 22!)
-        pendentive_wave = 0.085 * math.cos(4.0 * th) * (0.35 + 0.65 * v)
-        return max(0.0, total_rise * u - 0.24 + pendentive_wave + 0.035 * 4.0 * v * (1.0 - v))
+        # Signature undulating parabolic wall chase & corner pendentive scoops strictly below step throat line
+        pendentive_wave = 0.055 * (math.cos(4.0 * th) - 1.0) * (0.35 + 0.65 * v)
+        return max(0.0, total_rise * u - 0.24 + pendentive_wave + 0.025 * 4.0 * v * (1.0 - v))
 
     srf = _eval_plan_ribbon(p_in, p_out, z_soffit, nu=33, nv=7, name="batllo_square_pendentive")
     l0, l1, _ = _tile_soffit_shell(srf, bond="longitudinal", tile_l=0.25, tile_w=0.12, tile_t=0.022, two_layer=True)
