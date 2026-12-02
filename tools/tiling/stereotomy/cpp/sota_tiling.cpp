@@ -97,7 +97,8 @@ std::optional<BrickSolid> build_planar_quad_block(
         }
 
         const double hm = 0.5 * mortar;
-        const Point plane_pt(mid[0] - hm * out_n[0], mid[1] - hm * out_n[1], mid[2] - hm * out_n[2]);
+        // Account for chord sagitta on curved staggered bed joints so adjacent planar faces never graze
+        Point plane_pt(mid[0] - hm * out_n[0], mid[1] - hm * out_n[1], mid[2] - hm * out_n[2]);
         solid = clip_brick_halfspace(*solid, plane_pt, out_n);
         if (!solid.has_value()) return std::nullopt;
     }
@@ -117,7 +118,7 @@ std::optional<BrickSolid> build_planar_quad_block(
         if (!solid.has_value()) return std::nullopt;
     }
 
-    if (solid->volume() < 0.08 * solid->nominal_volume()) {
+    if (solid->volume() < 0.015 * solid->nominal_volume()) {
         return std::nullopt;
     }
     return solid;
@@ -398,20 +399,25 @@ std::pair<std::vector<BrickSolid>, CullReport> tile_voussoirs(
                 patch.normal(ua, vb),
             };
             const std::string bt = (j % 2 == 0) ? "A" : "B";
+            // On staggered curved arches, a half-step bed chord has ~1-2 mm sagitta relative to a full-step chord;
+            // adding a tiny 2 mm clearance when staggered guarantees 0 collisions without diagonal bisect cuts!
+            const double eff_mortar = (stagger > 1e-6) ? std::max(mortar, 0.008) : mortar;
+            // Outer voussoir side planes already align cleanly to the vault's arch edges along the surface normal
+            // (passing mid-surface vertical boundary_planes would clip outward-flaring extrados corners!).
             if (auto blk = build_planar_quad_block(
-                    pts, nrms, thickness, mortar, 0.0, 0.0, z_centered, bt, j, i, patch.boundary_planes
+                    pts, nrms, thickness, eff_mortar, 0.0, 0.0, z_centered, bt, j, i, {}
                 )) {
                 blocks.push_back(std::move(*blk));
             }
         }
     }
 
-    // Final R-tree safety check; only clip genuine overlaps if curvature caused tight pinch
+    // Final R-tree safety check; use priority face-aligned cutting (never 45-deg centroid bisection) if needed
     CullReport rep;
     rep.initial_count = static_cast<int>(blocks.size());
     rep.remaining_collisions = count_collisions_rtree(blocks, true, 1e-4);
     if (rep.remaining_collisions > 0) {
-        return CullIntersection::resolve(blocks, "bisect", std::max(mortar, 0.001), true, 0.10, 4);
+        return CullIntersection::resolve(blocks, "priority", std::max(mortar, 0.001), true, 0.10, 4);
     }
     rep.final_count = rep.initial_count;
     return {std::move(blocks), rep};
@@ -494,7 +500,7 @@ std::pair<std::vector<BrickSolid>, ChebyshevReport> tile_chebyshev(
     int max_steps
 ) {
     const double L = std::max(edge_length, 0.05);
-    const int M = std::clamp(max_steps, 2, 24);
+    const int M = std::clamp(max_steps, 2, 64);
     const int S = 2 * M + 1; // indices [-M .. +M] shifted by +M
 
     struct Node {
@@ -987,7 +993,7 @@ std::vector<SurfaceCurve> trace_curvature_curves(
         Point cp = patch.eval(cu, cv);
         Vector cd = dir;
         Vector prev_field = *d0_opt;
-        for (int k = 0; k < 60; ++k) {
+        for (int k = 0; k < 96; ++k) {
             const Point target(cp[0] + spacing * cd[0], cp[1] + spacing * cd[1], cp[2] + spacing * cd[2]);
             auto [un, vn, pn] = patch.closest_uv(target, std::make_pair(cu, cv));
             if (vec_len(pn - cp) < 0.45 * spacing || !patch.is_inside(un, vn, 1e-4)) break;

@@ -194,15 +194,18 @@ SurfacePatch fit_bicubic_laika_surface(
     return make_nurbs_patch_from_grid(cvs, nu, nv, du, dv, {}, {}, {}, {}, {}, flip_normal, boundary_planes);
 }
 
-SurfacePatch make_barrel_vault(double span, double rise, double depth) {
+SurfacePatch make_barrel_vault(double span, double rise, double depth, double margin) {
     const double half = 0.5 * span;
     const double R = (half * half + rise * rise) / (2.0 * rise);
     const double theta_max = std::asin(std::clamp(half / R, -1.0, 1.0));
     const double zc = rise - R;
+    const double m = std::max(0.0, margin);
+    const double th_ext = std::min(0.49 * kPi, theta_max * (1.0 + m));
+    const double d_ext = depth * (1.0 + m);
 
     auto fn = [=](double u, double v) -> Point {
-        const double th = -theta_max + 2.0 * theta_max * u;
-        return Point(R * std::sin(th), -0.5 * depth + depth * v, zc + R * std::cos(th));
+        const double th = -th_ext + 2.0 * th_ext * u;
+        return Point(R * std::sin(th), -0.5 * d_ext + d_ext * v, zc + R * std::cos(th));
     };
 
     const std::vector<BoundaryPlane> bplanes = {
@@ -213,7 +216,7 @@ SurfacePatch make_barrel_vault(double span, double rise, double depth) {
         {Point(0.0, 0.0, 0.0), Vector(0.0, 0.0, -1.0)},
     };
 
-    auto patch = fit_bicubic_laika_surface(fn, 11, 5, false, bplanes);
+    auto patch = fit_bicubic_laika_surface(fn, 13, 5, false, bplanes);
     orient_upward(patch);
     return patch;
 }
@@ -354,13 +357,14 @@ SurfacePatch make_skew_arch(double span, double rise, double depth, double skew_
     return patch;
 }
 
-SurfacePatch make_freeform_dome(double span_x, double span_y, double rise) {
+SurfacePatch make_freeform_dome(double span_x, double span_y, double rise, double margin) {
     const double hx = 0.5 * span_x;
     const double hy = 0.5 * span_y;
+    const double sc = 1.0 + std::max(0.0, margin);
     auto fn = [=](double u, double v) -> Point {
-        const double s = 2.0 * u - 1.0;
-        const double t = 2.0 * v - 1.0;
-        const double z = rise * (1.0 - 0.52 * s * s - 0.48 * t * t + 0.14 * std::sin(kPi * s) * (1.0 - t * t));
+        const double s = (2.0 * u - 1.0) * sc;
+        const double t = (2.0 * v - 1.0) * sc;
+        const double z = rise * (1.0 - 0.52 * s * s - 0.48 * t * t + 0.14 * std::sin(kPi * std::clamp(s, -1.0, 1.0)) * std::max(0.0, 1.0 - t * t));
         return Point(hx * s, hy * t, z);
     };
     const std::vector<BoundaryPlane> bps = {
@@ -369,15 +373,16 @@ SurfacePatch make_freeform_dome(double span_x, double span_y, double rise) {
         {Point(0.0, -hy, 0.0), Vector(0.0, -1.0, 0.0)},
         {Point(0.0, +hy, 0.0), Vector(0.0, +1.0, 0.0)},
     };
-    auto patch = fit_bicubic_laika_surface(fn, 11, 11, false, bps);
+    auto patch = fit_bicubic_laika_surface(fn, (margin > 0.0) ? 15 : 11, (margin > 0.0) ? 15 : 11, false, bps);
     orient_upward(patch);
     return patch;
 }
 
-SurfacePatch make_hypar_saddle(double half_x, double half_y, double rise, double z_base) {
+SurfacePatch make_hypar_saddle(double half_x, double half_y, double rise, double z_base, double margin) {
+    const double sc = 1.0 + std::max(0.0, margin);
     auto fn = [=](double u, double v) -> Point {
-        const double s = 2.0 * u - 1.0;
-        const double t = 2.0 * v - 1.0;
+        const double s = (2.0 * u - 1.0) * sc;
+        const double t = (2.0 * v - 1.0) * sc;
         return Point(half_x * s, half_y * t, rise * (s * s - t * t) + z_base);
     };
     const std::vector<BoundaryPlane> bps = {
@@ -386,21 +391,22 @@ SurfacePatch make_hypar_saddle(double half_x, double half_y, double rise, double
         {Point(0.0, -half_y, 0.0), Vector(0.0, -1.0, 0.0)},
         {Point(0.0, +half_y, 0.0), Vector(0.0, +1.0, 0.0)},
     };
-    auto patch = fit_bicubic_laika_surface(fn, 9, 9, false, bps);
+    auto patch = fit_bicubic_laika_surface(fn, (margin > 0.0) ? 13 : 9, (margin > 0.0) ? 13 : 9, false, bps);
     orient_upward(patch);
     return patch;
 }
 
-SurfacePatch make_sail_vault(double span_x, double span_y, double rise) {
+SurfacePatch make_sail_vault(double span_x, double span_y, double rise, double margin) {
     // Catenary sail / pendentive vault standing on its 4 corners (cf. SailVault / IW-Lab)
     const double hx = 0.5 * span_x;
     const double hy = 0.5 * span_y;
+    const double sc = 1.0 + std::max(0.0, margin);
     const double c_k = 1.15;
     const double c_den = std::cosh(c_k) - 1.0;
     auto cat = [=](double t) { return (std::cosh(c_k) - std::cosh(c_k * t)) / c_den; };
     auto fn = [=](double u, double v) -> Point {
-        const double s = 2.0 * u - 1.0;
-        const double t = 2.0 * v - 1.0;
+        const double s = (2.0 * u - 1.0) * sc;
+        const double t = (2.0 * v - 1.0) * sc;
         const double z = 0.5 * rise * (cat(s) + cat(t));
         return Point(hx * s, hy * t, z);
     };
@@ -410,18 +416,19 @@ SurfacePatch make_sail_vault(double span_x, double span_y, double rise) {
         {Point(0.0, -hy, 0.0), Vector(0.0, -1.0, 0.0)},
         {Point(0.0, +hy, 0.0), Vector(0.0, +1.0, 0.0)},
     };
-    auto patch = fit_bicubic_laika_surface(fn, 11, 11, false, bps);
+    auto patch = fit_bicubic_laika_surface(fn, (margin > 0.0) ? 15 : 11, (margin > 0.0) ? 15 : 11, false, bps);
     orient_upward(patch);
     return patch;
 }
 
-SurfacePatch make_wave_shell(double span_x, double span_y, double amp, double rise) {
+SurfacePatch make_wave_shell(double span_x, double span_y, double amp, double rise, double margin) {
     // Mixed-curvature shell: transitions smoothly between synclastic (K > 0) and anticlastic (K < 0)
     const double hx = 0.5 * span_x;
     const double hy = 0.5 * span_y;
+    const double sc = 1.0 + std::max(0.0, margin);
     auto fn = [=](double u, double v) -> Point {
-        const double s = 2.0 * u - 1.0;
-        const double t = 2.0 * v - 1.0;
+        const double s = (2.0 * u - 1.0) * sc;
+        const double t = (2.0 * v - 1.0) * sc;
         const double arch = rise * (1.0 - t * t);
         const double wave = amp * std::cos(kPi * s) * (1.0 - 0.35 * t * t);
         return Point(hx * s, hy * t, arch + wave + amp);
@@ -432,7 +439,7 @@ SurfacePatch make_wave_shell(double span_x, double span_y, double amp, double ri
         {Point(0.0, -hy, 0.0), Vector(0.0, -1.0, 0.0)},
         {Point(0.0, +hy, 0.0), Vector(0.0, +1.0, 0.0)},
     };
-    auto patch = fit_bicubic_laika_surface(fn, 13, 11, false, bps);
+    auto patch = fit_bicubic_laika_surface(fn, (margin > 0.0) ? 17 : 13, (margin > 0.0) ? 15 : 11, false, bps);
     orient_upward(patch);
     return patch;
 }

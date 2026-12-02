@@ -625,7 +625,7 @@ std::pair<std::vector<BrickSolid>, MarchingReport> BrickPatternMarcher::stretche
     std::vector<BrickSolid> bricks;
     if (auto_cut) {
         // Symmetric bisect resolution via Laika SpatialRTree prevents greedy holes on K > 0 domes!
-        auto [clean, crep] = CullIntersection::resolve(candidates, "bisect", mortar, true, 0.12, 4);
+        auto [clean, crep] = CullIntersection::resolve(candidates, "bisect", mortar, true, 0.02, 4);
         bricks = std::move(clean);
         rep.culled_overlaps = crep.initial_count - crep.final_count;
         for (const auto& b : bricks) {
@@ -672,77 +672,126 @@ std::pair<std::vector<BrickSolid>, MarchingReport> BrickPatternMarcher::flemish_
     patch.frame(start_uv.first, start_uv.second, p0, eu0, ev0, n0);
     const Xform f0 = make_surface_brick_frame(patch, start_uv.first, start_uv.second, eu0, yaw_deg, z_offset);
 
-    struct Seed { int r; bool start_header; Xform f; std::pair<double, double> uv; };
-    std::vector<Seed> seeds = {{0, false, f0, start_uv}};
+    struct Cell { int c; bool is_hdr; Xform f; std::pair<double, double> uv; };
+    std::vector<Cell> row0;
+    row0.push_back({0, false, f0, start_uv});
 
     Xform cf = f0;
     auto cuv = start_uv;
-    for (int r = 1; r <= courses_pos; ++r) {
-        auto st = step_to_neighbor(patch, cf, cuv, 0.0, dy_course, 0.0, z_offset);
+    bool is_hdr = false;
+    for (int k = 1; k <= units_pos; ++k) {
+        auto st = step_to_neighbor(patch, cf, cuv, +step_sh, 0.0, 0.0, z_offset);
         if (!st.has_value()) break;
         cf = st->first;
         cuv = st->second;
-        seeds.push_back({r, (r % 2) != 0, cf, cuv});
+        is_hdr = !is_hdr;
+        row0.push_back({k, is_hdr, cf, cuv});
     }
     cf = f0;
     cuv = start_uv;
-    for (int r = 1; r <= courses_neg; ++r) {
-        auto st = step_to_neighbor(patch, cf, cuv, 0.0, -dy_course, 0.0, z_offset);
+    is_hdr = false;
+    for (int k = 1; k <= units_neg; ++k) {
+        auto st = step_to_neighbor(patch, cf, cuv, -step_sh, 0.0, 0.0, z_offset);
         if (!st.has_value()) break;
         cf = st->first;
         cuv = st->second;
-        seeds.push_back({-r, (r % 2) != 0, cf, cuv});
+        is_hdr = !is_hdr;
+        row0.push_back({-k, is_hdr, cf, cuv});
     }
-    std::sort(seeds.begin(), seeds.end(), [](const Seed& a, const Seed& b) { return a.r < b.r; });
+    std::sort(row0.begin(), row0.end(), [](const Cell& a, const Cell& b) { return a.c < b.c; });
 
-    std::vector<BrickSolid> bricks;
-    SpatialRTree<int, double, 3> rtree;
+    std::vector<BrickSolid> candidates;
     MarchingReport rep;
-    auto try_add = [&](const BrickSolid& cand) {
-        auto [ok, cut] = insert_with_auto_cut(bricks, rtree, cand, mortar, auto_cut);
-        if (ok.has_value()) {
-            auto [lo, hi] = ok->aabb_bounds();
-            rtree.insert(lo.data(), hi.data(), static_cast<int>(bricks.size()));
-            bricks.push_back(std::move(*ok));
-            if (cut) ++rep.special_cuts;
-        } else {
-            ++rep.culled_overlaps;
-        }
+    auto push_cell = [&](const Cell& cell, int r_idx) {
+        const auto& bd = cell.is_hdr ? header_dims : dims;
+        candidates.push_back(make_box_brick(
+            cell.f, bd, mortar, cell.is_hdr ? "H" : "S", layer, r_idx, cell.c, frame_col(cell.f, 2), z_centered
+        ));
     };
 
-    for (const auto& sd : seeds) {
-        const auto& d0 = sd.start_header ? header_dims : dims;
-        try_add(make_box_brick(sd.f, d0, mortar, sd.start_header ? "H" : "S", layer, sd.r, 0, frame_col(sd.f, 2), z_centered));
+    for (const auto& cell : row0) push_cell(cell, 0);
 
-        // March +X alternating stretcher <-> header
-        cf = sd.f;
-        cuv = sd.uv;
-        bool is_hdr = sd.start_header;
-        for (int k = 1; k <= units_pos; ++k) {
-            auto st = step_to_neighbor(patch, cf, cuv, +step_sh, 0.0, 0.0, z_offset);
+    // Extend each marched row horizontally so curved shells fill 100% wall-to-wall
+    auto extend_row = [&](std::vector<Cell>& row, int r_idx) {
+        if (row.empty()) return;
+        std::sort(row.begin(), row.end(), [](const Cell& a, const Cell& b) { return a.c < b.c; });
+        Cell rc = row.back();
+        for (int k = 1; k <= 8; ++k) {
+            auto st = step_to_neighbor(patch, rc.f, rc.uv, +step_sh, 0.0, 0.0, z_offset);
             if (!st.has_value()) break;
-            cf = st->first;
-            cuv = st->second;
-            is_hdr = !is_hdr;
-            try_add(make_box_brick(cf, is_hdr ? header_dims : dims, mortar, is_hdr ? "H" : "S", layer, sd.r, k, frame_col(cf, 2), z_centered));
+            rc = {rc.c + 1, !rc.is_hdr, st->first, st->second};
+            row.push_back(rc);
+            push_cell(rc, r_idx);
         }
+        Cell lc = row.front();
+        for (int k = 1; k <= 8; ++k) {
+            auto st = step_to_neighbor(patch, lc.f, lc.uv, -step_sh, 0.0, 0.0, z_offset);
+            if (!st.has_value()) break;
+            lc = {lc.c - 1, !lc.is_hdr, st->first, st->second};
+            row.push_back(lc);
+            push_cell(lc, r_idx);
+        }
+        std::sort(row.begin(), row.end(), [](const Cell& a, const Cell& b) { return a.c < b.c; });
+    };
 
-        // March -X alternating stretcher <-> header
-        cf = sd.f;
-        cuv = sd.uv;
-        is_hdr = sd.start_header;
-        for (int k = 1; k <= units_neg; ++k) {
-            auto st = step_to_neighbor(patch, cf, cuv, -step_sh, 0.0, 0.0, z_offset);
-            if (!st.has_value()) break;
-            cf = st->first;
-            cuv = st->second;
-            is_hdr = !is_hdr;
-            try_add(make_box_brick(cf, is_hdr ? header_dims : dims, mortar, is_hdr ? "H" : "S", layer, sd.r, -k, frame_col(cf, 2), z_centered));
+    // Row-by-row geodesic marching: in Flemish bond, H centers directly over S and S over H (dx=0, dy=±(W+d))!
+    std::vector<Cell> cur_row = row0;
+    for (int r = 1; r <= courses_pos; ++r) {
+        std::vector<Cell> next_row;
+        for (const auto& cell : cur_row) {
+            auto st = step_to_neighbor(patch, cell.f, cell.uv, 0.0, +dy_course, 0.0, z_offset);
+            if (!st.has_value()) continue;
+            Cell nc{cell.c, !cell.is_hdr, st->first, st->second};
+            next_row.push_back(nc);
+            push_cell(nc, r);
         }
+        if (next_row.empty()) break;
+        extend_row(next_row, r);
+        cur_row = std::move(next_row);
+    }
+
+    cur_row = row0;
+    for (int r = 1; r <= courses_neg; ++r) {
+        std::vector<Cell> next_row;
+        for (const auto& cell : cur_row) {
+            auto st = step_to_neighbor(patch, cell.f, cell.uv, 0.0, -dy_course, 0.0, z_offset);
+            if (!st.has_value()) continue;
+            Cell nc{cell.c, !cell.is_hdr, st->first, st->second};
+            next_row.push_back(nc);
+            push_cell(nc, -r);
+        }
+        if (next_row.empty()) break;
+        extend_row(next_row, -r);
+        cur_row = std::move(next_row);
+    }
+
+    std::vector<BrickSolid> bricks;
+    if (auto_cut) {
+        // Symmetric bisect resolution via Laika SpatialRTree prevents greedy interior holes on K > 0 domes!
+        auto [clean, crep] = CullIntersection::resolve(candidates, "bisect", mortar, true, 0.02, 4);
+        bricks = std::move(clean);
+        rep.culled_overlaps = crep.initial_count - crep.final_count;
+        for (const auto& b : bricks) {
+            if (b.clipped) ++rep.special_cuts;
+        }
+        rep.remaining_collisions = crep.remaining_collisions;
+    } else {
+        SpatialRTree<int, double, 3> rtree;
+        for (const auto& cand : candidates) {
+            auto [ok, cut] = insert_with_auto_cut(bricks, rtree, cand, mortar, false);
+            if (ok.has_value()) {
+                auto [lo, hi] = ok->aabb_bounds();
+                rtree.insert(lo.data(), hi.data(), static_cast<int>(bricks.size()));
+                bricks.push_back(std::move(*ok));
+                (void)cut;
+            } else {
+                ++rep.culled_overlaps;
+            }
+        }
+        rep.remaining_collisions = count_collisions_rtree(bricks, true, 1e-4);
     }
 
     rep.placed = static_cast<int>(bricks.size());
-    rep.remaining_collisions = count_collisions_rtree(bricks, true, 1e-4);
     return {std::move(bricks), rep};
 }
 
@@ -784,25 +833,15 @@ std::pair<std::vector<BrickSolid>, MarchingReport> BrickPatternMarcher::herringb
     }
     std::sort(seeds.begin(), seeds.end(), [](const Seed& a, const Seed& b) { return a.idx < b.idx; });
 
-    std::vector<BrickSolid> bricks;
-    SpatialRTree<int, double, 3> rtree;
+    std::vector<BrickSolid> candidates;
     MarchingReport rep;
-
-    auto try_add = [&](const BrickSolid& cand) {
-        auto [ok, cut] = insert_with_auto_cut(bricks, rtree, cand, mortar, auto_cut);
-        if (ok.has_value()) {
-            auto [lo, hi] = ok->aabb_bounds();
-            rtree.insert(lo.data(), hi.data(), static_cast<int>(bricks.size()));
-            bricks.push_back(std::move(*ok));
-            if (cut) ++rep.special_cuts;
-        } else {
-            ++rep.culled_overlaps;
-        }
+    auto push_cand = [&](BrickSolid&& cand) {
+        candidates.push_back(std::move(cand));
     };
 
     const int half_cols = n_cols / 2;
     for (const auto& sd : seeds) {
-        try_add(make_box_brick(sd.f, dims, mortar, "A", layer, sd.idx, 0, frame_col(sd.f, 2), z_centered));
+        push_cand(make_box_brick(sd.f, dims, mortar, "A", layer, sd.idx, 0, frame_col(sd.f, 2), z_centered));
 
         // Forward zigzag: Table #2 (idx 1) and Table #14 (idx 13)
         cf = sd.f;
@@ -815,28 +854,52 @@ std::pair<std::vector<BrickSolid>, MarchingReport> BrickPatternMarcher::herringb
             if (!st.has_value()) break;
             cf = st->first;
             cuv = st->second;
-            try_add(make_box_brick(cf, dims, mortar, is_h ? "B" : "A", layer, sd.idx, k, frame_col(cf, 2), z_centered));
+            push_cand(make_box_brick(cf, dims, mortar, is_h ? "B" : "A", layer, sd.idx, k, frame_col(cf, 2), z_centered));
             is_h = !is_h;
         }
 
-        // Backward zigzag: Table #12 (idx 11) and Table #8 (idx 7)
+        // Exact 180-deg collinear backward zigzag: Table #10 (idx 9) and Table #6 (idx 5)
         cf = sd.f;
         cuv = sd.uv;
         is_h = true;
         for (int k = 1; k < n_cols - half_cols; ++k) {
             auto st = is_h
-                ? step_to_neighbor(patch, cf, cuv, table[11].dx, table[11].dy, +90.0, z_offset)
-                : step_to_neighbor(patch, cf, cuv, table[7].dx, table[7].dy, -90.0, z_offset);
+                ? step_to_neighbor(patch, cf, cuv, table[9].dx, table[9].dy, +90.0, z_offset)
+                : step_to_neighbor(patch, cf, cuv, table[5].dx, table[5].dy, -90.0, z_offset);
             if (!st.has_value()) break;
             cf = st->first;
             cuv = st->second;
-            try_add(make_box_brick(cf, dims, mortar, is_h ? "B" : "A", layer, sd.idx, -k, frame_col(cf, 2), z_centered));
+            push_cand(make_box_brick(cf, dims, mortar, is_h ? "B" : "A", layer, sd.idx, -k, frame_col(cf, 2), z_centered));
             is_h = !is_h;
         }
     }
 
+    std::vector<BrickSolid> bricks;
+    if (auto_cut) {
+        auto [clean, crep] = CullIntersection::resolve(candidates, "bisect", mortar, true, 0.02, 4);
+        bricks = std::move(clean);
+        rep.culled_overlaps = crep.initial_count - crep.final_count;
+        for (const auto& b : bricks) {
+            if (b.clipped) ++rep.special_cuts;
+        }
+        rep.remaining_collisions = crep.remaining_collisions;
+    } else {
+        SpatialRTree<int, double, 3> rtree;
+        for (const auto& cand : candidates) {
+            auto [ok, cut] = insert_with_auto_cut(bricks, rtree, cand, mortar, false);
+            if (ok.has_value()) {
+                auto [lo, hi] = ok->aabb_bounds();
+                rtree.insert(lo.data(), hi.data(), static_cast<int>(bricks.size()));
+                bricks.push_back(std::move(*ok));
+                (void)cut;
+            } else {
+                ++rep.culled_overlaps;
+            }
+        }
+        rep.remaining_collisions = count_collisions_rtree(bricks, true, 1e-4);
+    }
+
     rep.placed = static_cast<int>(bricks.size());
-    rep.remaining_collisions = count_collisions_rtree(bricks, true, 1e-4);
     return {std::move(bricks), rep};
 }
 

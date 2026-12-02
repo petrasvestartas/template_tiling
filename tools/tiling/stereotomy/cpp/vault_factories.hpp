@@ -34,7 +34,7 @@ SurfacePatch fit_bicubic_laika_surface(
 );
 
 /// Circular/segmental barrel vault (PoliBrick Novi Ligure, 45° diagonal, herringbone benchmarks).
-SurfacePatch make_barrel_vault(double span = 2.555, double rise = 0.830, double depth = 2.860);
+SurfacePatch make_barrel_vault(double span = 2.555, double rise = 0.830, double depth = 2.860, double margin = 0.0);
 
 /// Four trimmed intersecting barrel webs forming a cross/groin vault with exact 45° mitre planes.
 std::vector<SurfacePatch> make_cross_vault_webs(double span = 3.6, double rise = 1.4);
@@ -55,15 +55,15 @@ SurfacePatch make_skew_arch(
 );
 
 /// Free-form doubly-curved shell (Rajabzadeh & Sassone 2017 Catalan workshop dome).
-SurfacePatch make_freeform_dome(double span_x = 3.2, double span_y = 2.8, double rise = 1.25);
+SurfacePatch make_freeform_dome(double span_x = 3.2, double span_y = 2.8, double rise = 1.25, double margin = 0.0);
 
 /// Hyperbolic paraboloid saddle (K < 0 negative Gaussian curvature test).
-SurfacePatch make_hypar_saddle(double half_x = 1.4, double half_y = 1.4, double rise = 0.65, double z_base = 0.85);
+SurfacePatch make_hypar_saddle(double half_x = 1.4, double half_y = 1.4, double rise = 0.65, double z_base = 0.85, double margin = 0.0);
 
 /// Catenary sail / pendentive vault over a rectangular plan (classic Catalan / IW-Lab topology).
-SurfacePatch make_sail_vault(double span_x = 3.4, double span_y = 3.0, double rise = 1.25);
+SurfacePatch make_sail_vault(double span_x = 3.4, double span_y = 3.0, double rise = 1.25, double margin = 0.0);
 
 /// Doubly-curved sinusoidal wave shell with mixed K > 0 and K < 0 regions across an inflection line.
-SurfacePatch make_wave_shell(double span_x = 3.6, double span_y = 2.6, double amp = 0.45, double rise = 0.65);
+SurfacePatch make_wave_shell(double span_x = 3.6, double span_y = 2.6, double amp = 0.45, double rise = 0.65, double margin = 0.0);
 
 } // namespace stereotomy

@@ -201,7 +201,8 @@ std::vector<SurfacePatch> build_preset_patches(const std::string& preset_name, c
         return {make_barrel_vault(
             dict_get_double(params, "span", 2.555),
             dict_get_double(params, "rise", 0.830),
-            dict_get_double(params, "depth", 2.860)
+            dict_get_double(params, "depth", 2.860),
+            dict_get_double(params, "margin", 0.0)
         )};
     }
     if (preset_name == "cross_vault") {
@@ -229,7 +230,8 @@ std::vector<SurfacePatch> build_preset_patches(const std::string& preset_name, c
         return {make_freeform_dome(
             dict_get_double(params, "span_x", 3.2),
             dict_get_double(params, "span_y", 2.8),
-            dict_get_double(params, "rise", 1.25)
+            dict_get_double(params, "rise", 1.25),
+            dict_get_double(params, "margin", 0.0)
         )};
     }
     if (preset_name == "hypar_saddle") {
@@ -237,14 +239,16 @@ std::vector<SurfacePatch> build_preset_patches(const std::string& preset_name, c
             dict_get_double(params, "half_x", 1.4),
             dict_get_double(params, "half_y", 1.4),
             dict_get_double(params, "rise", 0.65),
-            dict_get_double(params, "z_base", 0.85)
+            dict_get_double(params, "z_base", 0.85),
+            dict_get_double(params, "margin", 0.0)
         )};
     }
     if (preset_name == "sail_vault") {
         return {make_sail_vault(
             dict_get_double(params, "span_x", 3.4),
             dict_get_double(params, "span_y", 3.0),
-            dict_get_double(params, "rise", 1.25)
+            dict_get_double(params, "rise", 1.25),
+            dict_get_double(params, "margin", 0.0)
         )};
     }
     if (preset_name == "wave_shell") {
@@ -252,7 +256,8 @@ std::vector<SurfacePatch> build_preset_patches(const std::string& preset_name, c
             dict_get_double(params, "span_x", 3.6),
             dict_get_double(params, "span_y", 2.6),
             dict_get_double(params, "amp", 0.45),
-            dict_get_double(params, "rise", 0.65)
+            dict_get_double(params, "rise", 0.65),
+            dict_get_double(params, "margin", 0.0)
         )};
     }
     throw std::invalid_argument("Unknown vault preset: " + preset_name);
@@ -522,7 +527,7 @@ nb::dict run_brick_pattern_on_patch(
     }
 
     if (!patch.boundary_planes.empty()) {
-        bricks = Cutter::cut_borders(bricks, patch.boundary_planes, border_inset, min_vol_ratio);
+        bricks = Cutter::cut_borders(bricks, patch.boundary_planes, border_inset, std::min(min_vol_ratio, 0.02));
         rep.placed = static_cast<int>(bricks.size());
         rep.remaining_collisions = count_collisions_rtree(bricks, true);
     }
