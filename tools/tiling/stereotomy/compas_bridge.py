@@ -435,7 +435,9 @@ def tile_bond(
     bond: BondType = "stretcher",
     *,
     brick: Optional[Brick] = None,
-    start_uv: Tuple[float, float] = (0.5, 0.5),
+    start_uv: Optional[Tuple[float, float]] = None,
+    anchor: Literal["center", "support"] = "center",
+    border_frame: bool = False,
     yaw: float = 0.0,
     z_offset: float = 0.0,
     z_centered: bool = True,
@@ -447,19 +449,26 @@ def tile_bond(
     """Tile a NURBS surface or vault preset with a classic surface-marching bond.
 
     Implements the decompiled ``Brick Pattern.rhp`` + Rajabzadeh & Sassone (2017) family
-    using exact plane-plane intersection parallel transport and Laika SpatialRTree cutting.
+    using exact plane-plane intersection parallel transport, RK2 midpoint geodesic steps,
+    tangent-overshoot flush border clipping, and optional whole-brick support framing.
 
     Parameters
     ----------
     surface : str or NURBS surface or 2D grid of Points
         Preset name (``"barrel"``, ``"dome"``, ``"freeform_dome"``, ``"hypar_saddle"``,
-        ``"skew_arch"``) or a COMPAS/native NURBS surface or control-point grid.
+        ``"sail_vault"``, ``"wave_shell"``, ``"skew_arch"``) or a COMPAS/native NURBS surface.
     bond : {'single', 'line', 'stack', 'stretcher', 'flemish', 'herringbone'}
         Bond topology to march across the surface.
     brick : :class:`Brick`, optional
         Brick dimensions and mortar clearance (defaults to ``0.24 x 0.115 x 0.025 m``, 10 mm joint).
     start_uv : tuple[float, float], optional
-        Seed parameter ``(u, v)`` on ``[0, 1]^2``.
+        Seed parameter ``(u, v)`` on ``[0, 1]^2``. Defaults to ``(0.5, 0.03)`` when
+        ``anchor="support"`` and ``(0.5, 0.5)`` when ``anchor="center"``.
+    anchor : {'center', 'support'}, optional
+        Start marching from the vault crown/center or flush along the springing support edge.
+    border_frame : bool, optional
+        Lay a whole-brick perimeter/support framing ring with 45-deg corner mitres and
+        cleanly saw-cut interior courses flush against its inner edge.
     yaw : float, optional
         Initial in-plane orientation angle in degrees.
     z_offset : float, optional
@@ -467,7 +476,7 @@ def tile_bond(
     z_centered : bool, optional
         Center brick thickness on the surface (``True``, matching ``Brick Pattern.rhp``).
     auto_cut : bool, optional
-        Automatically trim colliding neighbors with ``SpecialBricks`` cutting.
+        Automatically trim colliding neighbors (symmetric bisect on curved domes -> zero holes).
     planes : sequence of :class:`compas.geometry.Plane`, optional
         Optional 3D border clipping planes.
     preset_params : dict, optional
@@ -482,15 +491,24 @@ def tile_bond(
     """
     cpp = load_stereotomy_cpp()
     b = brick or Brick()
+    suv = start_uv if start_uv is not None else ((0.5, 0.035) if anchor == "support" else (0.5, 0.5))
+    cnts: dict[str, Any] = {k: int(v) for k, v in counts.items()}
+    if anchor == "support" and bond in ("stretcher", "stack", "flemish"):
+        cnts.setdefault("courses_neg", 1)
+        cnts.setdefault("courses_pos", 20)
+        cnts.setdefault("bricks_pos", 12)
+        cnts.setdefault("bricks_neg", 12)
+    if border_frame:
+        cnts["border_frame"] = True
     common = dict(
         mode=bond,
-        start_uv=(float(start_uv[0]), float(start_uv[1])),
+        start_uv=(float(suv[0]), float(suv[1])),
         yaw_deg=float(yaw),
         brick_dims=b.dims,
         mortar=float(b.mortar),
         z_offset=float(z_offset),
         z_centered=bool(z_centered),
-        counts={k: int(v) for k, v in counts.items()},
+        counts=cnts,
         auto_cut=bool(auto_cut),
     )
     if isinstance(surface, str):
@@ -559,6 +577,7 @@ def tile_courses(
     skew: float = 32.0,
     closed: bool = False,
     border_inset: float = 0.0,
+    border_frame: bool = False,
     z_centered: bool = False,
     planes: Optional[Sequence[Any]] = None,
     preset_params: Optional[dict[str, Any]] = None,
@@ -601,7 +620,7 @@ def tile_courses(
     eff_spacing = float(spacing) if spacing is not None else float(first["v"] + first["mortar"])
 
     curve_mode = "diagonal" if courses == "rhombus" else courses
-    curve_params: dict[str, Any] = {"spacing": eff_spacing}
+    curve_params: dict[str, Any] = {"spacing": eff_spacing, "border_frame": bool(border_frame)}
     if curve_mode == "parallel":
         curve_params.update({"direction": direction, "closed": bool(closed), "arclength_spacing": True})
     elif curve_mode == "diagonal":
@@ -798,6 +817,7 @@ def tile_chebyshev(
     start_uv: Tuple[float, float] = (0.5, 0.5),
     yaw: float = 45.0,
     max_steps: int = 12,
+    border_frame: bool = False,
     planes: Optional[Sequence[Any]] = None,
     preset_params: Optional[dict[str, Any]] = None,
 ) -> TilingResult:
@@ -812,6 +832,7 @@ def tile_chebyshev(
             start_uv=(float(start_uv[0]), float(start_uv[1])),
             yaw_deg=yaw,
             max_steps=max_steps,
+            border_frame=bool(border_frame),
         ),
         planes=planes,
         preset_params=preset_params,
@@ -825,6 +846,7 @@ def tile_hexagonal(
     thickness: float = 0.045,
     mortar: float = 0.008,
     lloyd_iters: int = 4,
+    border_frame: bool = False,
     planes: Optional[Sequence[Any]] = None,
     preset_params: Optional[dict[str, Any]] = None,
 ) -> TilingResult:
@@ -832,7 +854,13 @@ def tile_hexagonal(
     return _run_sota(
         surface,
         "hexagonal",
-        dict(cell_radius=radius, thickness=thickness, mortar=mortar, lloyd_iters=lloyd_iters),
+        dict(
+            cell_radius=radius,
+            thickness=thickness,
+            mortar=mortar,
+            lloyd_iters=lloyd_iters,
+            border_frame=bool(border_frame),
+        ),
         planes=planes,
         preset_params=preset_params,
     )

@@ -408,6 +408,14 @@ nb::dict run_polibrick_on_patches(
         report.remaining_collisions = count_collisions_rtree(all_bricks, same_layer_only);
     }
 
+    if (dict_get_bool(curve_params, "border_frame", false) && !patches.empty()) {
+        const auto& first_b = lib.begin()->second;
+        auto frame = build_border_frame(patches[0], {first_b.u, first_b.v, first_b.w}, first_b.mortar, 0, 0.0, z_centered);
+        auto [merged, mrep] = merge_with_border_frame(frame, all_bricks, patches[0], first_b.mortar, min_vol_ratio);
+        all_bricks = std::move(merged);
+        report = mrep;
+    }
+
     nb::dict rep_dict;
     rep_dict["initial_count"] = report.initial_count;
     rep_dict["final_count"] = report.final_count;
@@ -517,6 +525,14 @@ nb::dict run_brick_pattern_on_patch(
         bricks = Cutter::cut_borders(bricks, patch.boundary_planes, border_inset, min_vol_ratio);
         rep.placed = static_cast<int>(bricks.size());
         rep.remaining_collisions = count_collisions_rtree(bricks, true);
+    }
+
+    if (dict_get_bool(counts, "border_frame", false)) {
+        auto frame = build_border_frame(patch, brick_dims, mortar, layer, z_offset, z_centered);
+        auto [merged, mrep] = merge_with_border_frame(frame, bricks, patch, mortar, min_vol_ratio);
+        bricks = std::move(merged);
+        rep.placed = static_cast<int>(bricks.size());
+        rep.remaining_collisions = mrep.remaining_collisions;
     }
 
     nb::dict rep_dict;
@@ -1013,6 +1029,16 @@ NB_MODULE(_stereotomy_cpp, m) {
             rep["remaining_collisions"] = cr.remaining_collisions;
         } else {
             throw std::invalid_argument("Unknown SOTA tiling method: " + method);
+        }
+        if (dict_get_bool(opts, "border_frame", false)) {
+            const double thk = dict_get_double(opts, "thickness", 0.045);
+            const double mtr = dict_get_double(opts, "mortar", 0.008);
+            const double el = dict_get_double(opts, "edge_length", 0.24);
+            auto frame = build_border_frame(patch, {el, std::min(0.12, 0.55 * el), thk}, mtr, 0, 0.0, true);
+            auto [merged, mrep] = merge_with_border_frame(frame, bricks, patch, mtr, 0.08);
+            bricks = std::move(merged);
+            rep["remaining_collisions"] = mrep.remaining_collisions;
+            rep["final_count"] = mrep.final_count;
         }
         nb::dict out;
         out["bricks"] = serialize_bricks(bricks);

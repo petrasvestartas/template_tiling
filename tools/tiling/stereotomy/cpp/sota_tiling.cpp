@@ -499,6 +499,7 @@ std::pair<std::vector<BrickSolid>, ChebyshevReport> tile_chebyshev(
 
     struct Node {
         bool valid = false;
+        bool extrapolated = false;
         double u = 0.5;
         double v = 0.5;
         Point p;
@@ -538,7 +539,7 @@ std::pair<std::vector<BrickSolid>, ChebyshevReport> tile_chebyshev(
         }
         const Point pf = patch.eval(u, v);
         if (std::abs(vec_len(pf - from.p) - step_len) > 0.05 * step_len) return std::nullopt;
-        return Node{true, u, v, pf, patch.normal(u, v)};
+        return Node{true, false, u, v, pf, patch.normal(u, v)};
     };
 
     // Compass solver: find P on surface with |P - pa| == L and |P - pb| == L, seeded by parallelogram prediction
@@ -577,7 +578,7 @@ std::pair<std::vector<BrickSolid>, ChebyshevReport> tile_chebyshev(
         const Vector va = vec_unit(pa.p - pf);
         const Vector vb = vec_unit(pb.p - pf);
         if (std::abs(vec_dot(va, vb)) > 0.95) return std::nullopt;
-        return Node{true, u, v, pf, patch.normal(u, v)};
+        return Node{true, false, u, v, pf, patch.normal(u, v)};
     };
 
     // Seed center (M, M) and 4 orthogonal geodesic axes
@@ -590,7 +591,7 @@ std::pair<std::vector<BrickSolid>, ChebyshevReport> tile_chebyshev(
                        std::cos(rad) * eu0[2] + std::sin(rad) * ev0[2]);
     const Vector dir_v = vec_unit(vec_cross(n0, dir_u));
 
-    grid[static_cast<size_t>(M)][static_cast<size_t>(M)] = Node{true, start_uv.first, start_uv.second, pc0, n0};
+    grid[static_cast<size_t>(M)][static_cast<size_t>(M)] = Node{true, false, start_uv.first, start_uv.second, pc0, n0};
 
     // March +u, -u, +v, -v backbones
     auto march_axis = [&](int di, int dj, Vector init_dir) {
@@ -631,6 +632,69 @@ std::pair<std::vector<BrickSolid>, ChebyshevReport> tile_chebyshev(
         }
     }
 
+    // Add 2 rings of tangent-extrapolated border overshoot nodes so boundary_planes clip flush right into corners!
+    if (!patch.boundary_planes.empty()) {
+        for (int pass = 0; pass < 2; ++pass) {
+        std::vector<std::tuple<int, int, Node>> extra;
+        for (int i = 0; i < S; ++i) {
+            for (int j = 0; j < S; ++j) {
+                if (grid[static_cast<size_t>(i)][static_cast<size_t>(j)].valid) continue;
+                Point acc(0.0, 0.0, 0.0);
+                Vector n_acc(0.0, 0.0, 0.0);
+                int cnt = 0;
+                // Linear extrapolate along U or V if two consecutive valid nodes exist
+                const int d2[4][2] = {{1, 0}, {-1, 0}, {0, 1}, {0, -1}};
+                for (auto& d : d2) {
+                    const int i1 = i + d[0], j1 = j + d[1];
+                    const int i2 = i + 2 * d[0], j2 = j + 2 * d[1];
+                    if (i1 >= 0 && i1 < S && j1 >= 0 && j1 < S && i2 >= 0 && i2 < S && j2 >= 0 && j2 < S &&
+                        grid[static_cast<size_t>(i1)][static_cast<size_t>(j1)].valid &&
+                        grid[static_cast<size_t>(i2)][static_cast<size_t>(j2)].valid) {
+                        const auto& n1 = grid[static_cast<size_t>(i1)][static_cast<size_t>(j1)];
+                        const auto& n2 = grid[static_cast<size_t>(i2)][static_cast<size_t>(j2)];
+                        acc = Point(acc[0] + 2.0 * n1.p[0] - n2.p[0],
+                                    acc[1] + 2.0 * n1.p[1] - n2.p[1],
+                                    acc[2] + 2.0 * n1.p[2] - n2.p[2]);
+                        n_acc = Vector(n_acc[0] + n1.n[0], n_acc[1] + n1.n[1], n_acc[2] + n1.n[2]);
+                        ++cnt;
+                    }
+                }
+                if (cnt == 0) {
+                    // Parallelogram corner extrapolation
+                    for (int su : sgn) {
+                        for (int sv : sgn) {
+                            const int ia = i + su, ja = j;
+                            const int ib = i, jb = j + sv;
+                            const int id = i + su, jd = j + sv;
+                            if (ia >= 0 && ia < S && jb >= 0 && jb < S &&
+                                grid[static_cast<size_t>(ia)][static_cast<size_t>(ja)].valid &&
+                                grid[static_cast<size_t>(ib)][static_cast<size_t>(jb)].valid &&
+                                grid[static_cast<size_t>(id)][static_cast<size_t>(jd)].valid) {
+                                const auto& na = grid[static_cast<size_t>(ia)][static_cast<size_t>(ja)];
+                                const auto& nb = grid[static_cast<size_t>(ib)][static_cast<size_t>(jb)];
+                                const auto& nd = grid[static_cast<size_t>(id)][static_cast<size_t>(jd)];
+                                acc = Point(acc[0] + na.p[0] + nb.p[0] - nd.p[0],
+                                            acc[1] + na.p[1] + nb.p[1] - nd.p[1],
+                                            acc[2] + na.p[2] + nb.p[2] - nd.p[2]);
+                                n_acc = Vector(n_acc[0] + nd.n[0], n_acc[1] + nd.n[1], n_acc[2] + nd.n[2]);
+                                ++cnt;
+                            }
+                        }
+                    }
+                }
+                if (cnt > 0) {
+                    const double inv = 1.0 / static_cast<double>(cnt);
+                    const Point p_ext(acc[0] * inv, acc[1] * inv, acc[2] * inv);
+                    extra.emplace_back(i, j, Node{true, true, 0.5, 0.5, p_ext, vec_unit(n_acc)});
+                }
+            }
+        }
+        for (const auto& [ei, ej, en] : extra) {
+            grid[static_cast<size_t>(ei)][static_cast<size_t>(ej)] = en;
+        }
+        }
+    }
+
     std::vector<BrickSolid> tiles;
     ChebyshevReport rep;
     for (int i = 0; i + 1 < S; ++i) {
@@ -641,17 +705,21 @@ std::pair<std::vector<BrickSolid>, ChebyshevReport> tile_chebyshev(
             const Node& n01 = grid[static_cast<size_t>(i)][static_cast<size_t>(j + 1)];
             if (!n00.valid || !n10.valid || !n11.valid || !n01.valid) continue;
 
-            const double lens[4] = {
-                vec_len(n10.p - n00.p), vec_len(n11.p - n10.p),
-                vec_len(n01.p - n11.p), vec_len(n00.p - n01.p),
-            };
-            for (double len : lens) {
-                rep.max_edge_error_mm = std::max(rep.max_edge_error_mm, std::abs(len - L) * 1000.0);
+            // Measure edge accuracy & shear on interior net cells (exact compass nodes)
+            const bool is_interior = (!n00.extrapolated && !n10.extrapolated && !n11.extrapolated && !n01.extrapolated);
+            if (is_interior) {
+                const double lens[4] = {
+                    vec_len(n10.p - n00.p), vec_len(n11.p - n10.p),
+                    vec_len(n01.p - n11.p), vec_len(n00.p - n01.p),
+                };
+                for (double len : lens) {
+                    rep.max_edge_error_mm = std::max(rep.max_edge_error_mm, std::abs(len - L) * 1000.0);
+                }
+                const double cos_g = std::clamp(vec_dot(vec_unit(n10.p - n00.p), vec_unit(n01.p - n00.p)), -1.0, 1.0);
+                const double shear_deg = rad2deg(std::acos(cos_g));
+                rep.min_shear_deg = std::min(rep.min_shear_deg, shear_deg);
+                rep.max_shear_deg = std::max(rep.max_shear_deg, shear_deg);
             }
-            const double cos_g = std::clamp(vec_dot(vec_unit(n10.p - n00.p), vec_unit(n01.p - n00.p)), -1.0, 1.0);
-            const double shear_deg = rad2deg(std::acos(cos_g));
-            rep.min_shear_deg = std::min(rep.min_shear_deg, shear_deg);
-            rep.max_shear_deg = std::max(rep.max_shear_deg, shear_deg);
 
             std::array<Point, 4> pts = {n00.p, n10.p, n11.p, n01.p};
             std::array<Vector, 4> nrms = {n00.n, n10.n, n11.n, n01.n};
@@ -1070,6 +1138,160 @@ PrecisionAudit audit_tiling_precision(
     a.bedding_p95_mm = gaps_mm[std::min(gaps_mm.size() - 1, static_cast<size_t>(0.95 * static_cast<double>(gaps_mm.size())))];
     a.bedding_max_mm = gaps_mm.back();
     return a;
+}
+
+// ---------------------------------------------------------------------------
+// Support / Perimeter Border Frame Builder (SailVault / MADA / Guastavino)
+// ---------------------------------------------------------------------------
+
+std::vector<BrickSolid> build_border_frame(
+    const SurfacePatch& patch,
+    const std::array<double, 3>& brick_dims,
+    double mortar,
+    int layer,
+    double z_offset,
+    bool z_centered
+) {
+    auto [u0, u1] = patch.domain_u();
+    auto [v0, v1] = patch.domain_v();
+
+    // Measure physical lengths along U and V to convert half-width inset cleanly into UV offset
+    const auto u_arc = arclength_params(patch, 'u', 32);
+    const auto v_arc = arclength_params(patch, 'v', 32);
+    double len_u = 0.0, len_v = 0.0;
+    const double um = 0.5 * (u0 + u1);
+    const double vm = 0.5 * (v0 + v1);
+    for (size_t i = 0; i + 1 < u_arc.size(); ++i) len_u += vec_len(patch.eval(u_arc[i + 1], vm) - patch.eval(u_arc[i], vm));
+    for (size_t j = 0; j + 1 < v_arc.size(); ++j) len_v += vec_len(patch.eval(um, v_arc[j + 1]) - patch.eval(um, v_arc[j]));
+
+    const double half_w = 0.5 * brick_dims[1];
+    const double du_in = std::clamp((half_w / std::max(len_u, 1e-6)) * (u1 - u0), 0.005 * (u1 - u0), 0.15 * (u1 - u0));
+    const double dv_in = std::clamp((half_w / std::max(len_v, 1e-6)) * (v1 - v0), 0.005 * (v1 - v0), 0.15 * (v1 - v0));
+
+    // Build 4 perimeter border curves inset by half brick width so outer faces sit FLUSH on the vault edges
+    struct EdgeSpec {
+        bool along_u;
+        double fixed_val;
+        int course_id;
+    };
+    const EdgeSpec edges[4] = {
+        {true,  v0 + dv_in, -1}, // south support edge
+        {true,  v1 - dv_in, -2}, // north support edge
+        {false, u0 + du_in, -3}, // west support edge
+        {false, u1 - du_in, -4}, // east support edge
+    };
+
+    std::vector<BrickSolid> frame;
+    const double nom_step = brick_dims[0] + mortar;
+
+    for (const auto& es : edges) {
+        const int n_samp = 120;
+        std::vector<std::pair<double, double>> uv_pts;
+        uv_pts.reserve(n_samp);
+        for (int k = 0; k < n_samp; ++k) {
+            const double f = static_cast<double>(k) / static_cast<double>(n_samp - 1);
+            const double u = es.along_u ? (u0 + f * (u1 - u0)) : es.fixed_val;
+            const double v = es.along_u ? es.fixed_val : (v0 + f * (v1 - v0));
+            uv_pts.emplace_back(u, v);
+        }
+        auto crv_opt = make_laika_surface_curve(patch, uv_pts, es.course_id);
+        if (!crv_opt.has_value()) continue;
+        const auto& crv = *crv_opt;
+        const double L = crv.total_length();
+        const int n_bricks = std::max(2, static_cast<int>(std::round(L / nom_step)));
+        const double step = L / static_cast<double>(n_bricks);
+        const double brick_len = std::max(0.04, step - mortar);
+
+        for (int k = 0; k < n_bricks; ++k) {
+            const double s_mid = (static_cast<double>(k) + 0.5) * step;
+            Point p;
+            Vector tang, nrm;
+            std::pair<double, double> uv;
+            crv.sample_at_s(s_mid, p, tang, nrm, uv);
+            const Vector ez = vec_unit(nrm);
+            const Vector ey = vec_unit(vec_cross(ez, tang));
+            const Vector ex = vec_unit(vec_cross(ey, ez));
+            const Point org(p[0] + z_offset * ez[0], p[1] + z_offset * ez[1], p[2] + z_offset * ez[2]);
+            const Xform xf = Xform::frame_to_world(org, ex, ey, ez);
+            frame.push_back(make_box_brick(
+                xf, {brick_len, brick_dims[1], brick_dims[2]}, mortar, "F", layer, es.course_id, k, ez, z_centered
+            ));
+        }
+    }
+
+    if (!patch.boundary_planes.empty()) {
+        frame = Cutter::cut_borders(frame, patch.boundary_planes, 0.0, 0.08);
+    }
+    // Exact 45-degree mitres at the 4 corners of the support/border frame!
+    auto [clean_frame, rep] = CullIntersection::resolve(frame, "bisect", mortar, true, 0.10, 4);
+    (void)rep;
+    return clean_frame;
+}
+
+std::pair<std::vector<BrickSolid>, CullReport> merge_with_border_frame(
+    const std::vector<BrickSolid>& frame_bricks,
+    const std::vector<BrickSolid>& interior_bricks,
+    const SurfacePatch& patch,
+    double mortar,
+    double min_volume_ratio
+) {
+    // 1. Clip interior bricks cleanly to surface boundary planes
+    std::vector<BrickSolid> interior = patch.boundary_planes.empty()
+        ? interior_bricks
+        : Cutter::cut_borders(interior_bricks, patch.boundary_planes, 0.0, min_volume_ratio);
+
+    // 2. Build Laika SpatialRTree over the whole border frame bricks (keepers!)
+    SpatialRTree<int, double, 3> frame_rtree;
+    for (size_t i = 0; i < frame_bricks.size(); ++i) {
+        auto [lo, hi] = frame_bricks[i].aabb_bounds();
+        frame_rtree.insert(lo.data(), hi.data(), static_cast<int>(i));
+    }
+
+    // 3. Priority-cut every colliding interior brick cleanly against the border frame's inner faces
+    std::vector<BrickSolid> trimmed_interior;
+    trimmed_interior.reserve(interior.size());
+    const double pad = mortar + 0.005;
+
+    for (const auto& b : interior) {
+        std::optional<BrickSolid> cur = b;
+        const double nom_vol = b.nominal_volume();
+        auto [lo, hi] = cur->aabb_bounds();
+        double qmin[3] = {lo[0] - pad, lo[1] - pad, lo[2] - pad};
+        double qmax[3] = {hi[0] + pad, hi[1] + pad, hi[2] + pad};
+        std::vector<int> f_hits;
+        frame_rtree.search(qmin, qmax, [&](const int& idx) -> bool {
+            f_hits.push_back(idx);
+            return true;
+        });
+        for (int fi : f_hits) {
+            if (!cur.has_value()) break;
+            const BrickSolid& fb = frame_bricks[static_cast<size_t>(fi)];
+            const auto sat = sat_penetration(fb, *cur, 0.5 * mortar);
+            if (!sat.hit || sat.penetration < 1e-4) continue;
+            auto [anchor, cut_n] = CullIntersection::compute_priority_face_plane(fb, *cur, sat.axis);
+            const Point p_cut(anchor[0] + mortar * cut_n[0], anchor[1] + mortar * cut_n[1], anchor[2] + mortar * cut_n[2]);
+            cur = clip_brick_halfspace(*cur, p_cut, Vector(-cut_n[0], -cut_n[1], -cut_n[2]));
+            if (!cur.has_value() || cur->volume() < min_volume_ratio * nom_vol) {
+                cur.reset();
+                break;
+            }
+        }
+        if (cur.has_value()) {
+            trimmed_interior.push_back(std::move(*cur));
+        }
+    }
+
+    // 4. Resolve any remaining interior-vs-interior overlaps symmetrically (zero holes!)
+    auto [clean_int, rep] = CullIntersection::resolve(trimmed_interior, "bisect", mortar, true, min_volume_ratio, 4);
+
+    std::vector<BrickSolid> combined;
+    combined.reserve(frame_bricks.size() + clean_int.size());
+    combined.insert(combined.end(), frame_bricks.begin(), frame_bricks.end());
+    combined.insert(combined.end(), clean_int.begin(), clean_int.end());
+    rep.initial_count = static_cast<int>(frame_bricks.size() + interior_bricks.size());
+    rep.final_count = static_cast<int>(combined.size());
+    rep.remaining_collisions = count_collisions_rtree(combined, true, 1e-4);
+    return {std::move(combined), rep};
 }
 
 } // namespace stereotomy

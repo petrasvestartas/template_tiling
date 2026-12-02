@@ -216,3 +216,14 @@ def test_tier3_sota_family_and_precision_audit():
     assert len(r_asym) > 40 and r_asym.count_collisions() == 0
     assert len(r_asym.curves) >= 5
 
+    # 6. Support-anchored start + whole-brick perimeter border_frame (clean flush borders, 0 collisions!)
+    r_sup = tile_bond("freeform_dome", "stretcher", anchor="support", border_frame=True)
+    frame_bricks = [m for m in r_sup.bricks if m.attributes["brick_type"] == "F"]
+    assert len(frame_bricks) >= 30 and len(r_sup) > 150 and r_sup.count_collisions() == 0
+
+    r_herr_f = tile_bond("hypar_saddle", "herringbone", yaw=45.0, border_frame=True, n_rows=14, n_cols=14)
+    assert len(r_herr_f) > 80 and r_herr_f.count_collisions() == 0
+
+    r_cheb_f = tile_chebyshev("freeform_dome", edge_length=0.24, max_steps=9, border_frame=True)
+    assert len(r_cheb_f) > 80 and r_cheb_f.count_collisions() == 0
+

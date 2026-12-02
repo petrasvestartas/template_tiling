@@ -110,4 +110,25 @@ PrecisionAudit audit_tiling_precision(
     double k_set_tol_m = 0.002
 );
 
+/// Build a clean, whole-brick support/perimeter framing ring flush along all 4 vault borders
+/// (exact integer brick distribution per edge + 45-deg corner mitres, cf. SailVault / MADA / Guastavino).
+std::vector<BrickSolid> build_border_frame(
+    const SurfacePatch& patch,
+    const std::array<double, 3>& brick_dims = {0.24, 0.115, 0.025},
+    double mortar = 0.010,
+    int layer = 0,
+    double z_offset = 0.0,
+    bool z_centered = true
+);
+
+/// Merge a priority support/border frame with an interior tiling: keeps every border brick 100% whole
+/// and cleanly saw-cuts interior bricks flush against the frame's inner edge with exact mortar clearance.
+std::pair<std::vector<BrickSolid>, CullReport> merge_with_border_frame(
+    const std::vector<BrickSolid>& frame_bricks,
+    const std::vector<BrickSolid>& interior_bricks,
+    const SurfacePatch& patch,
+    double mortar = 0.010,
+    double min_volume_ratio = 0.08
+);
+
 } // namespace stereotomy
