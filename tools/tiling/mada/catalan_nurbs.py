@@ -224,12 +224,10 @@ def build_dome_ochsendorf():
     hole_uv = np.column_stack([(r_oculus / r_max) * np.cos(th[::-1]), (r_oculus / r_max) * np.sin(th[::-1])])
 
     def src_fn(s, V, UV, F):
-        rim_vs = [int(i) for i in np.where(np.linalg.norm(UV, axis=1) > 0.985)[0]]
-        phi = np.asarray(_mada_cpp.exact_geodesic_distance_gc(
-            np.ascontiguousarray(V, dtype=np.float64),
-            np.ascontiguousarray(F, dtype=np.int32),
-            rim_vs,
-        ))
+        # Exact smooth analytical meridional arc-length from springing rim to oculus (zero mesh ripples -> 100% whole hoop bricks!)
+        r_xy = np.linalg.norm(V[:, :2], axis=1)
+        phi_max_arc = R * np.arcsin(np.clip(r_max / R, 0.0, 0.9999))
+        phi = phi_max_arc - R * np.arcsin(np.clip(r_xy / R, 0.0, 0.9999))
         return _mada_cpp.evaluate_scalar_field_gradients(
             np.ascontiguousarray(V, dtype=np.float64),
             np.ascontiguousarray(F, dtype=np.int32),
@@ -239,8 +237,8 @@ def build_dome_ochsendorf():
     planes = np.array([[0.0, 0.0, 1.0, 0.0]])
     out = _tile_patch_layers(
         surf, outer_uv, [hole_uv], src_fn,
-        tile_L=0.305, tile_W=0.152, tile_T=0.020, joint_nom=0.008, bed=0.012,
-        n_layers=2, l2_cross=False, clip_planes=planes, h_uv=0.045, h_edge_uv=0.030, name="dome_guastavino",
+        tile_L=0.305, tile_W=0.152, tile_T=0.020, joint_nom=0.010, bed=0.013,
+        n_layers=2, l2_cross=False, clip_planes=planes, h_uv=0.036, h_edge_uv=0.024, name="dome_guastavino",
     )
     return _pack_vault_result(
         "02_dome_ochsendorf",
@@ -265,13 +263,19 @@ def build_sail_vault_iwlab():
     outer_uv = np.array([[-1.0, -1.0], [1.0, -1.0], [1.0, 1.0], [-1.0, 1.0]])
 
     def src_fn(s, V, UV, F):
-        t = np.linspace(-1.0, 1.0, 80)
-        b0 = np.column_stack([t, np.full_like(t, -1.0)])
-        b1 = np.column_stack([np.ones_like(t), t])
-        b2 = np.column_stack([t[::-1], np.ones_like(t)])
-        b3 = np.column_stack([-np.ones_like(t), t[::-1]])
-        loop = np.vstack([b0, b1[1:], b2[1:], b3[1:]])
-        return solve_boundary_chain_field(V, F, [(s.eval_points(loop), 1.0)])
+        # Smooth concentric rings from the 4 corner piers into elliptical crown hoops (zero 90 deg diagonal kinks!)
+        crown_v = int(np.argmin(V[:, 0] ** 2 + V[:, 1] ** 2))
+        d_crown = np.asarray(_mada_cpp.exact_geodesic_distance_gc(
+            np.ascontiguousarray(V, dtype=np.float64),
+            np.ascontiguousarray(F, dtype=np.int32),
+            [crown_v],
+        ))
+        phi = float(d_crown.max()) - d_crown
+        return _mada_cpp.evaluate_scalar_field_gradients(
+            np.ascontiguousarray(V, dtype=np.float64),
+            np.ascontiguousarray(F, dtype=np.int32),
+            np.ascontiguousarray(phi, dtype=np.float64),
+        )
 
     planes = np.array([
         [0.0, 0.0, 1.0, 0.0],
@@ -282,8 +286,8 @@ def build_sail_vault_iwlab():
     ])
     out = _tile_patch_layers(
         surf, outer_uv, [], src_fn,
-        tile_L=0.280, tile_W=0.140, tile_T=0.015, joint_nom=0.007, bed=0.011,
-        n_layers=2, l2_cross=False, clip_planes=planes, h_uv=0.045, h_edge_uv=0.028, name="sail_iwlab",
+        tile_L=0.280, tile_W=0.140, tile_T=0.015, joint_nom=0.009, bed=0.012,
+        n_layers=2, l2_cross=False, clip_planes=planes, h_uv=0.038, h_edge_uv=0.025, name="sail_iwlab",
     )
 
     # Extruded 2-layer catenary edge-arch lips on all 4 sides (Al Asali / IW Lab 2021 & wood SailVault)
@@ -359,15 +363,15 @@ def build_pendentive_dome():
     outer_uv = np.array([[-1.0, -1.0], [1.0, -1.0], [1.0, 1.0], [-1.0, 1.0]])
 
     def src_fn(s, V, UV, F):
-        # Smooth Signed Heat harmonic-geodesic blend from the 4 corner pendentives into circular dome hoops!
-        corners = [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)]
-        chains = []
-        for cu, cv in corners:
-            ang = np.linspace(0.0, 2.0 * np.pi, 32)
-            uv_c = np.column_stack([np.clip(cu + 0.10 * np.cos(ang), -1.0, 1.0),
-                                    np.clip(cv + 0.10 * np.sin(ang), -1.0, 1.0)])
-            chains.append((s.eval_points(uv_c), 1.0))
-        return solve_boundary_chain_field(V, F, chains, t_coef=12.0, eikonal_iters=2)
+        # Authentic Guastavino St. Paul's Chapel horizontal circular courses: exact spherical arc-length from pendentives to crown!
+        r_xy = np.linalg.norm(V[:, :2], axis=1)
+        phi_max_arc = R * np.arcsin(np.clip(np.sqrt(2.0) * half / R, 0.0, 0.9999))
+        phi = phi_max_arc - R * np.arcsin(np.clip(r_xy / R, 0.0, 0.9999))
+        return _mada_cpp.evaluate_scalar_field_gradients(
+            np.ascontiguousarray(V, dtype=np.float64),
+            np.ascontiguousarray(F, dtype=np.int32),
+            np.ascontiguousarray(phi, dtype=np.float64),
+        )
 
     planes = np.array([
         [0.0, 0.0, 1.0, 0.0],
@@ -378,8 +382,8 @@ def build_pendentive_dome():
     ])
     out = _tile_patch_layers(
         surf, outer_uv, [], src_fn,
-        tile_L=0.280, tile_W=0.140, tile_T=0.018, joint_nom=0.008, bed=0.012,
-        n_layers=2, l2_cross=False, clip_planes=planes, h_uv=0.050, h_edge_uv=0.032, name="pendentive_dome",
+        tile_L=0.280, tile_W=0.140, tile_T=0.018, joint_nom=0.010, bed=0.013,
+        n_layers=2, l2_cross=False, clip_planes=planes, h_uv=0.038, h_edge_uv=0.026, name="pendentive_dome",
     )
     return _pack_vault_result(
         "04_pendentive_dome",
@@ -418,11 +422,11 @@ def build_cross_groin_vault():
         surf = _mada_cpp.NurbsSurface3DCpp(2, 1, ku, kv, Px, Py, Pz, W)
 
         # Exact UV trim of web y >= |x|: x(u) in [-half, +half], y(v) = half * v
-        us = np.linspace(0.02, 0.98, 65)
+        us = np.linspace(0.01, 0.99, 65)
         pts_u = surf.eval_points(np.column_stack([us, np.full_like(us, 0.5)]))
         # Rotate back to local (x_loc, y_loc) to get exact v_min(u) = |x(u)| / half
         x_loc = ca * pts_u[:, 0] + sa * pts_u[:, 1]
-        v_diag = np.clip(np.abs(x_loc) / half, 0.02, 1.0)
+        v_diag = np.clip(np.abs(x_loc) / half - 0.015, 0.002, 1.0)
         outer_uv = np.vstack([
             np.column_stack([us, v_diag]),
             np.column_stack([us[::-1], np.ones_like(us)]),
@@ -491,7 +495,8 @@ def build_cloister_vault():
         # Ensure Su x Sv points +Z: in local coords S_u = (+x), S_v = (+y), Su x Sv = +Z!
         surf = fit_bicubic_nurbs_3d(ug, vg, Xg, Yg, Z_loc, nu=16, nv=16)
 
-        outer_uv = np.array([[-1.0, 1.0], [0.0, 0.02], [1.0, 1.0]])
+        # Extend outer_uv slightly past the hip diagonal so exact 3D mitre planes (n_g1, n_g2) clip both L1 & L2 flush at 7 mm!
+        outer_uv = np.array([[-1.04, 1.02], [0.0, -0.02], [1.04, 1.02]])
 
         g_off = 0.0035
         n_g1 = np.array([-ca - sa, -sa + ca, 0.0]) / np.sqrt(2.0)
@@ -571,43 +576,95 @@ def build_gaudi_conoid():
 
 
 def build_helicoidal_stair():
-    """8. Guastavino / Valencian Helicoidal Vaulted Staircase (Ochsendorf 2010, Union Club / St. John the Divine):
-    True 3D curving NURBS arch-soffit ramp: R_in = 1.15 m, R_out = 2.25 m, 155 deg turn rising 1.85 m."""
-    R_in, R_out = 1.15, 2.25
-    sweep = np.radians(155.0)
-    H_rise = 1.85
-    camber = 0.14
-    ug = np.linspace(-0.04, 1.04, 49)   # along helical climb
-    vg = np.linspace(-0.04, 1.04, 29)   # radial across tread width
+    """8. Guastavino / Valencian Helicoidal Vaulted Staircase (Ochsendorf 2010, Union Club Fig. 5.3 & St. John the Divine Fig. 5.6):
+    Authentic 270 deg rising helical Catalan tile soffit vault (R_in = 0.85 m, R_out = 2.15 m, H = 2.90 m, 8 cm transverse arch camber)
+    with parallel helical courses (constant pitch, zero pinching) in 2 staggered tile layers + 17 radial masonry steps seated atop."""
+    R_in, R_out = 0.85, 2.15
+    sweep = np.radians(270.0)
+    H_rise = 2.90
+    camber = 0.08
+    # Extend u slightly below 0 and above 1 so bottom (z=0) and top (z=H_rise) floor cuts are crisp and full!
+    ug = np.linspace(-0.06, 1.06, 73)   # along 270 deg helical climb
+    vg = np.linspace(-0.06, 1.06, 29)   # radial across 1.30 m stair width (v=0 outer drum, v=1 inner eye -> Su x Sv points +Z!)
     U, Vg = np.meshgrid(ug, vg, indexing="ij")
     ang = sweep * U
-    rad = R_in + (R_out - R_in) * Vg
-    # Choose (u=ang, v=rad): S_u = (-r sin, r cos, H), S_v = (cos, sin, 0) -> S_u x S_v = (-H sin, H cos, -r)
-    # Swap u/v order via v -> 1 - v so S_u x S_v points UPWARD (+Z)!
-    rad_flip = R_out - (R_out - R_in) * Vg
-    X = rad_flip * np.cos(ang)
-    Y = rad_flip * np.sin(ang)
-    Z = np.maximum(-0.15, H_rise * U + camber * 4.0 * Vg * (1.0 - Vg))
-    surf = fit_bicubic_nurbs_3d(ug, vg, X, Y, Z, nu=22, nv=14)
+    rad = R_out - (R_out - R_in) * Vg
+    X = rad * np.cos(ang)
+    Y = rad * np.sin(ang)
+    Z = H_rise * U + camber * 4.0 * Vg * (1.0 - Vg)
+    surf = fit_bicubic_nurbs_3d(ug, vg, X, Y, Z, nu=34, nv=14)
 
     outer_uv = np.array([[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]])
 
     def src_fn(s, V, UV, F):
-        vs = np.linspace(0.0, 1.0, 40)
-        p_bot = s.eval_points(np.column_stack([np.zeros_like(vs), vs]))
-        return solve_boundary_chain_field(V, F, [(p_bot, 1.0)])
+        # Intrinsic radial distance from outer wall (v=0) to inner eye (v=1):
+        # produces true parallel helical courses (Union Club Fig. 5.3) with constant course width all around the 270 deg spiral!
+        phi = (R_out - R_in) * np.asarray(UV[:, 1], dtype=np.float64)
+        return _mada_cpp.evaluate_scalar_field_gradients(
+            np.ascontiguousarray(V, dtype=np.float64),
+            np.ascontiguousarray(F, dtype=np.int32),
+            np.ascontiguousarray(phi, dtype=np.float64),
+        )
 
-    planes = np.array([[0.0, 0.0, 1.0, 0.0]])
+    planes = np.array([
+        [0.0, 0.0, 1.0, 0.0],          # crisp horizontal floor cut at z >= 0
+    ])
     out = _tile_patch_layers(
         surf, outer_uv, [], src_fn,
-        tile_L=0.260, tile_W=0.130, tile_T=0.015, joint_nom=0.007, bed=0.010,
-        n_layers=2, l2_cross=False, clip_planes=planes, h_uv=0.028, h_edge_uv=0.020, name="helicoid_stair",
+        tile_L=0.250, tile_W=0.125, tile_T=0.015, joint_nom=0.008, bed=0.012,
+        n_layers=2, l2_cross=False, clip_planes=planes, h_uv=0.022, h_edge_uv=0.015, name="helicoid_stair",
     )
+
+    # Layer 3: 17 full-wedge radial masonry steps (5 trapezoidal stone/brick tread blocks per step) seated cleanly above Layer 2!
+    n_steps = 17
+    dz_step = H_rise / n_steps
+    d_ang = sweep / n_steps
+    tread_T = 0.055
+    l2_all = out["layers_cpp"][1]
+    step_tiles = []
+    vs_chk = np.linspace(0.0, 1.0, 11)
+    for k in range(n_steps):
+        a0 = k * d_ang + 0.004
+        a1 = (k + 1) * d_ang - 0.004
+        u1 = (k + 1.0) / n_steps
+        # Sample Layer 2 extrados along the higher back edge of step k so tread clears the curved soffit by >= 10 mm
+        p_ext = surf.eval_offset_points(np.column_stack([np.full_like(vs_chk, u1), vs_chk]), 0.048)
+        z_tread_top = max((k + 1) * dz_step + 0.11, float(p_ext[:, 2].max()) + tread_T + 0.010)
+        z_mid = z_tread_top - 0.5 * tread_T
+
+        # Construct flat horizontal planar NURBS wedge covering the full tread [a0, a1] x [R_in, R_out]
+        us_k = np.linspace(-0.25, 1.25, 8)
+        vs_k = np.linspace(-0.08, 1.08, 10)
+        Uk, Vk = np.meshgrid(us_k, vs_k, indexing="ij")
+        th_k = a0 + (a1 - a0) * Uk
+        rk = R_out - (R_out - R_in) * Vk
+        Xk = rk * np.cos(th_k)
+        Yk = rk * np.sin(th_k)
+        Zk = np.full_like(Xk, z_mid)
+        s_step = fit_bicubic_nurbs_3d(us_k, vs_k, Xk, Yk, Zk, nu=6, nv=6)
+        dom_k = [(np.array([[-0.20, 0.0], [1.20, 0.0], [1.20, 1.0], [-0.20, 1.0]]), [])]
+        n_a0 = np.array([-np.sin(a0), np.cos(a0), 0.0])
+        n_a1 = np.array([np.sin(a1), -np.cos(a1), 0.0])
+        pl_k = np.array([
+            [0.0, 0.0, 1.0, 0.0],
+            [n_a0[0], n_a0[1], 0.0, 0.003],
+            [n_a1[0], n_a1[1], 0.0, 0.003],
+        ])
+        # Single radial centerline spine with tile_W = 0.66 m -> pl_k trims every block into a crisp trapezoidal step wedge!
+        sp_uv = np.column_stack([np.full(28, 0.5), np.linspace(0.0, 1.0, 28)])
+        ph = 0.12 if (k % 2 == 1) else 0.0
+        cts_k = _mada_cpp.tile_nurbs_spine_rib_cpp(
+            s_step, 0.0, sp_uv, dom_k, pl_k,
+            0.250, 0.660, tread_T, 0.008, 0.005, float(ph), 0.0,
+            step_tiles, l2_all, 0.006, 3, f"stair_step_{k}",
+        )
+        step_tiles.extend(cts_k)
+
     return _pack_vault_result(
         "08_helicoidal_stair",
         "Guastavino Helicoidal Vaulted Staircase (Ochsendorf 2010)",
-        "R = 1.15..2.25 m, 155 deg sweep, 1.85 m rise | 260x130x15 mm self-supporting helical arch courses",
-        [surf], [out["mesh"]], [out["field"]], out["layers_cpp"],
+        "R = 0.85..2.15 m, 270 deg spiral, 2.90 m rise | 2-layer helical tile soffit + 17 radial masonry treads",
+        [surf], [out["mesh"]], [out["field"]], [out["layers_cpp"][0], out["layers_cpp"][1], step_tiles],
     )
 
 
@@ -674,11 +731,12 @@ def build_gothic_ribbed_catalan():
     ku = np.array([0.0, 0.0, 0.0, 1.0, 1.0, 1.0], dtype=np.float64)
     kv = np.array([0.0, 0.0, 1.0, 1.0], dtype=np.float64)
 
-    # Smooth global reference canopy for the protruding intrados diagonal & wall ribs
+    # Smooth global reference canopy for the protruding intrados diagonal groin & arched wall ribs
+    # Groin vault height = sqrt(R^2 - min(|X|, |Y|)^2) -> matches both the 2 diagonal groins AND the 4 arched wall ribs!
     ug = np.linspace(-1.04, 1.04, 41)
     U, Vg = np.meshgrid(ug, ug, indexing="ij")
     X_m, Y_m = half * U, half * Vg
-    rho = np.maximum(np.abs(X_m), np.abs(Y_m))
+    rho = np.minimum(np.abs(X_m), np.abs(Y_m))
     Z_m = np.sqrt(np.clip(R ** 2 - rho ** 2, 0.05, R ** 2)) - (R - rise)
     rib_surf = fit_bicubic_nurbs_3d(ug, ug, X_m, Y_m, Z_m, nu=20, nv=20)
 
@@ -721,10 +779,10 @@ def build_gothic_ribbed_catalan():
         W = np.ascontiguousarray(np.column_stack([wc, wc]), dtype=np.float64)
         surf = _mada_cpp.NurbsSurface3DCpp(2, 1, ku, kv, Px, Py, Pz, W)
 
-        us = np.linspace(0.02, 0.98, 65)
+        us = np.linspace(0.01, 0.99, 65)
         pts_u = surf.eval_points(np.column_stack([us, np.full_like(us, 0.5)]))
         x_loc = ca * pts_u[:, 0] + sa * pts_u[:, 1]
-        v_diag = np.clip(np.abs(x_loc) / half, 0.02, 1.0)
+        v_diag = np.clip(np.abs(x_loc) / half - 0.015, 0.002, 1.0)
         outer_uv = np.vstack([np.column_stack([us, v_diag]), np.column_stack([us[::-1], np.ones_like(us)])])
 
         g_off = 0.004
@@ -808,7 +866,7 @@ def build_herringbone_dome():
         a0 = m * (2.0 * np.pi / n_sec)
         a1 = (m + 1) * (2.0 * np.pi / n_sec)
         amid = 0.5 * (a0 + a1)
-        for half_id, (aa, ab, tilt_sgn) in enumerate(((a0 + 0.035, amid - 0.004, 1.0), (amid + 0.004, a1 - 0.035, -1.0))):
+        for half_id, (aa, ab, tilt_sgn) in enumerate(((a0 + 0.020, amid - 0.003, 1.0), (amid + 0.003, a1 - 0.020, -1.0))):
             angs = np.linspace(aa, ab, 20)
             r_lo = r_oc / r_max + 0.01
             gore_uv = np.vstack([
@@ -844,17 +902,15 @@ def build_herringbone_dome():
 
     # Layer 2: Continuous concentric compression rings locking the dome structurally from springing to oculus!
     Vf, UVf, Ff = np.asarray(md_full.V), np.asarray(md_full.UV), np.asarray(md_full.F, dtype=np.int32)
-    rim_vs = [int(i) for i in np.where(np.linalg.norm(UVf, axis=1) > 0.985)[0]]
-    phi_f = np.asarray(_mada_cpp.exact_geodesic_distance_gc(
-        np.ascontiguousarray(Vf, dtype=np.float64), np.ascontiguousarray(Ff, dtype=np.int32), rim_vs,
-    ))
+    r_xy_f = np.linalg.norm(Vf[:, :2], axis=1)
+    phi_f = R * np.arcsin(np.clip(r_max / R, 0.0, 0.9999)) - R * np.arcsin(np.clip(r_xy_f / R, 0.0, 0.9999))
     fld_f = _mada_cpp.evaluate_scalar_field_gradients(
         np.ascontiguousarray(Vf, dtype=np.float64), np.ascontiguousarray(Ff, dtype=np.int32),
         np.ascontiguousarray(phi_f, dtype=np.float64),
     )
     l2_tiles = _mada_cpp.tile_nurbs_courses_cpp(
-        surf, 0.036, surf.eval_offset_points(UVf, 0.036), UVf, Ff, fld_f, full_dom, base_planes,
-        0.260, 0.130, 0.016, 0.007, 0.005, 0.5, False,
+        surf, 0.038, surf.eval_offset_points(UVf, 0.038), UVf, Ff, fld_f, full_dom, base_planes,
+        0.260, 0.130, 0.016, 0.010, 0.005, 0.5, False,
         [], l1_tiles, 0.0055, 2, "herringbone_dome_hoops_L2",
     )
 
@@ -1026,14 +1082,18 @@ def build_vaulted_floor_lunettes():
     outer_uv = np.array([[-1.0, -1.0], [1.0, -1.0], [1.0, 1.0], [-1.0, 1.0]])
 
     def src_fn(s, V, UV, F):
-        corners = [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)]
-        chains = []
-        for cu, cv in corners:
-            ang = np.linspace(0.0, 2.0 * np.pi, 28)
-            uv_c = np.column_stack([np.clip(cu + 0.10 * np.cos(ang), -1.0, 1.0),
-                                    np.clip(cv + 0.10 * np.sin(ang), -1.0, 1.0)])
-            chains.append((s.eval_points(uv_c), 1.0))
-        return solve_boundary_chain_field(V, F, chains, t_coef=10.0, eikonal_iters=2)
+        crown_v = int(np.argmin(V[:, 0] ** 2 + V[:, 1] ** 2))
+        d_crown = np.asarray(_mada_cpp.exact_geodesic_distance_gc(
+            np.ascontiguousarray(V, dtype=np.float64),
+            np.ascontiguousarray(F, dtype=np.int32),
+            [crown_v],
+        ))
+        phi = float(d_crown.max()) - d_crown
+        return _mada_cpp.evaluate_scalar_field_gradients(
+            np.ascontiguousarray(V, dtype=np.float64),
+            np.ascontiguousarray(F, dtype=np.int32),
+            np.ascontiguousarray(phi, dtype=np.float64),
+        )
 
     planes = np.array([
         [0.0, 0.0, 1.0, 0.0],
@@ -1042,8 +1102,8 @@ def build_vaulted_floor_lunettes():
     ])
     out = _tile_patch_layers(
         surf, outer_uv, [], src_fn,
-        tile_L=0.260, tile_W=0.130, tile_T=0.014, joint_nom=0.007, bed=0.010,
-        n_layers=2, l2_cross=False, clip_planes=planes, h_uv=0.045, h_edge_uv=0.028, name="floor_lunettes",
+        tile_L=0.260, tile_W=0.130, tile_T=0.014, joint_nom=0.009, bed=0.011,
+        n_layers=2, l2_cross=False, clip_planes=planes, h_uv=0.038, h_edge_uv=0.025, name="floor_lunettes",
     )
     return _pack_vault_result(
         "15_vaulted_floor_lunettes",

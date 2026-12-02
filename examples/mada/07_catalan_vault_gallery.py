@@ -37,12 +37,13 @@ import catalan_nurbs as cn
 print("7. Catalan & Guastavino 3D NURBS vaulting gallery (15 typologies, C++20 3D GJK verified):")
 vaults = cn.build_all_catalan_vaults(log=print)
 
-total_tiles = sum(v["audit"][1]["total"] + v["audit"][2]["total"] for v in vaults)
+total_tiles = sum(sum(v["audit"][lid]["total"] for lid in v["layers"]) for v in vaults)
 total_cols = sum(
-    v["audit"][1]["collisions"] + v["audit"][2]["collisions"] + v["audit"]["inter_layer"][0]["collisions"]
+    sum(v["audit"][lid]["collisions"] for lid in v["layers"])
+    + sum(il["collisions"] for il in v["audit"]["inter_layer"])
     for v in vaults
 )
-print(f"7. summary: {len(vaults)} NURBS vaults, {total_tiles} tiles across 2 layers each, {total_cols} total 3D collisions")
+print(f"7. summary: {len(vaults)} NURBS vaults, {total_tiles} tiles across all layers, {total_cols} total 3D collisions")
 
 if SHOW:
     import numpy as np
@@ -66,6 +67,8 @@ if SHOW:
         "l1_c": Color(0.76, 0.36, 0.24),
         "l2_w": Color(0.80, 0.46, 0.29),
         "l2_c": Color(0.68, 0.22, 0.16),
+        "l3_w": Color(0.84, 0.78, 0.68),
+        "l3_c": Color(0.76, 0.66, 0.54),
     }
 
     for idx, v in enumerate(vaults):
@@ -80,7 +83,7 @@ if SHOW:
             Fm = np.asarray(md.F, dtype=int).tolist()
             s_grp.add(Mesh.from_vertices_and_faces(Vm, Fm), facecolor=c_surf, opacity=0.25, show_lines=False)
 
-        for lid in (1, 2):
+        for lid in sorted(v["layers"]):
             l_grp = viewer.scene.add_group(name=f"{v['key']}_layer{lid}")
             buckets = {"rib": ([], []), f"l{lid}_w": ([], []), f"l{lid}_c": ([], [])}
             for t in v["layers"][lid]:

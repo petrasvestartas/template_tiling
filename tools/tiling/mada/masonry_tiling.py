@@ -149,11 +149,22 @@ def build_tiling_domain(M, foot_ext=0.14):
             d_out = d_out / max(float(np.linalg.norm(d_out)), 1e-12)
             d_leg = d_in + d_out
             d_leg = d_leg / max(float(np.linalg.norm(d_leg)), 1e-12)
+            # Taper the floor-foot extension cleanly along the leg edges (never flaring wider than the leg!)
+            d_a = 0.65 * d_in + 0.35 * d_leg
+            d_a = d_a / max(float(np.linalg.norm(d_a)), 1e-12)
+            d_b = 0.65 * d_out + 0.35 * d_leg
+            d_b = d_b / max(float(np.linalg.norm(d_b)), 1e-12)
+            pa_ext = pa + foot_ext * d_a
+            pb_ext = pb + foot_ext * d_b
+            # Guard against crossing on very narrow feet
+            if float((pb_ext - pa_ext) @ (pb - pa)) <= 0.04 * float(np.linalg.norm(pb - pa)) ** 2:
+                pa_ext = pa + foot_ext * d_leg
+                pb_ext = pb + foot_ext * d_leg
             tab_ring = np.vstack([
-                pa - 0.02 * d_in,
-                pa + foot_ext * d_leg,
-                pb + foot_ext * d_leg,
-                pb - 0.02 * d_out,
+                pa - 0.015 * d_in,
+                pa_ext,
+                pb_ext,
+                pb - 0.015 * d_out,
                 sup_chain[::-1],
             ])
             tab = Polygon(tab_ring).buffer(0)
@@ -164,6 +175,12 @@ def build_tiling_domain(M, foot_ext=0.14):
             i = j
         else:
             i += 1
+
+    # Also extend the z=0 foundation at node 91 (right octagonal opening floor foot) so Layers 2 & 3 reach z=0 cleanly!
+    X = M["X"]
+    if len(X) > 91 and M["cls"][91] == "S" and M["Z"][91] < 0.02:
+        from shapely.geometry import Point
+        tabs.append(Point(X[91, 0], X[91, 1]).buffer(0.085))
 
     if not tabs:
         return M["Omega"]
@@ -392,11 +409,11 @@ def build_three_layer_tiling(M, log=print):
     X = M["X"]
     x_min, y_min = X.min(axis=0)
     x_max, y_max = X.max(axis=0)
-    Omega_tiling = build_tiling_domain(M, foot_ext=0.135)
+    Omega_tiling = build_tiling_domain(M, foot_ext=0.145)
 
-    # 1. C++ geometry-central Signed Heat Method course fields
-    top_field = sd.compute_top_course_field(M)
-    patch_fields = sd.compute_patch_course_fields(M)
+    # 1. C++ geometry-central Signed Heat Method course fields on the foot-extended carrier meshes
+    top_field = sd.compute_top_course_field(M, domain_poly=Omega_tiling)
+    patch_fields = sd.compute_patch_course_fields(M, Omega_tiling=Omega_tiling)
 
     # 2. Layer 1: crosswise whole tiles along hierarchical rib chains
     tiles_l1 = tile_ribs_layer1(M, Omega_tiling)
@@ -412,23 +429,24 @@ def build_three_layer_tiling(M, log=print):
 
     tiles_l2_ribs, rib2_footprint = tile_ribs_layer2(M, Omega_tiling, surf_l2=surf_l2, lower_tiles_cpp=cpp_l1)
     cpp_l2_all = [t["_cpp"] for t in tiles_l2_ribs]
-    rib2_excl = rib2_footprint.buffer(JOINT + 0.0030, join_style=2)
+    rib2_excl = rib2_footprint.buffer(JOINT + 0.0005, join_style=2)
 
     tiles_l2_patches = []
     for f in sorted(M["patches"]):
         p = M["patches"][f]
         vs = [v for v in p["poly_idx"] if M["cls"][v] in "VS"]
         has_floor_sup = any(M["cls"][v] == "S" and M["Z"][v] < 0.02 for v in vs)
-        if has_floor_sup:
-            p_dom = p["poly"].buffer(0.11, join_style=2).intersection(Omega_tiling).difference(rib2_excl)
-            geoms = [p_dom] if p_dom.geom_type == "Polygon" else list(getattr(p_dom, "geoms", []))
-            p_dom = max(geoms, key=lambda g: g.area) if geoms else p["poly"].difference(rib2_excl)
-        else:
-            p_dom = p["poly"].intersection(Omega_tiling).difference(rib2_excl)
+        buf_d = 0.12 if has_floor_sup else 0.038
+        p_dom = p["poly"].buffer(buf_d, join_style=2).intersection(Omega_tiling).difference(rib2_excl)
+        geoms = [p_dom] if p_dom.geom_type == "Polygon" else [g for g in getattr(p_dom, "geoms", []) if g.geom_type == "Polygon"]
+        p_dom = max(geoms, key=lambda g: g.area) if geoms else p["poly"].difference(rib2_excl)
 
-        Vp = np.asarray(surf_l2.offset_point(np.ascontiguousarray(p["V"][:, :2], dtype=np.float64)))
+        pf = patch_fields[f]
+        Vp_base = pf.get("V_carrier", p["V"])
+        Tp_base = pf.get("T_carrier", p["T"])
+        Vp = np.asarray(surf_l2.offset_point(np.ascontiguousarray(Vp_base[:, :2], dtype=np.float64)))
         ptiles = tile_field_domain(
-            S, surf_l2, Vp, p["T"], patch_fields[f], p_dom,
+            S, surf_l2, Vp, Tp_base, pf, p_dom,
             layer_id=2, group_name=f"patch_{f}", hard_obstacles_cpp=cpp_l2_all, lower_tiles_cpp=cpp_l1,
         )
         tiles_l2_patches.extend(ptiles)
@@ -442,9 +460,10 @@ def build_three_layer_tiling(M, log=print):
         float(x_min), float(x_max), float(y_min), float(y_max), 0.0058, dom_polys_cpp,
     )
 
-    Vt_xy = np.ascontiguousarray(M["top_surface"]["V"][:, :2], dtype=np.float64)
+    Vt_base = top_field.get("V_carrier", M["top_surface"]["V"])
+    Tt = top_field.get("T_carrier", M["top_surface"]["T"])
+    Vt_xy = np.ascontiguousarray(Vt_base[:, :2], dtype=np.float64)
     Vt = np.asarray(surf_l3.offset_point(Vt_xy))
-    Tt = M["top_surface"]["T"]
     tiles_l3 = tile_field_domain(
         S, surf_l3, Vt, Tt, top_field, Omega_tiling,
         layer_id=3, group_name="top_shell", hard_obstacles_cpp=(), lower_tiles_cpp=cpp_l2_all,

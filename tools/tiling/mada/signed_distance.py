@@ -104,23 +104,41 @@ def compute_top_course_field(M, domain_poly=None):
         pts_seg = [LineString([X[u], X[v]]) for u, v in pairs]
         d_ref = X[pairs[0][1]] - X[pairs[0][0]]
         d_ref = d_ref / np.linalg.norm(d_ref)
-        matched_v = set()
+        n_in_ref = np.array([-d_ref[1], d_ref[0]])
+        mid_ref = 0.5 * (X[pairs[0][0]] + X[pairs[0][1]])
+        if not chk_poly.contains(Point(*(mid_ref + 0.15 * n_in_ref))):
+            n_in_ref = -n_in_ref
+        # Collect candidate boundary edges parallel to the foot line near the original segment
+        cand_b = []
         for idx_b in range(len(bnd_he)):
             if min(ls.distance(Point(*emid_xy[idx_b])) for ls in pts_seg) < dist_tol:
                 u_v, v_v = int(bnd_he[idx_b, 0]), int(bnd_he[idx_b, 1])
                 de = V[v_v, :2] - V[u_v, :2]
                 de_n = float(np.linalg.norm(de))
-                if de_n > 1e-8 and abs((de / de_n) @ d_ref) > 0.85:
-                    matched_v.add(u_v)
-                    matched_v.add(v_v)
-                    n2 = np.array([-de[1], de[0]]) / de_n
-                    if not chk_poly.contains(Point(*(emid_xy[idx_b] + 0.02 * n2))):
-                        n2 = -n2
-                    g2 = sign * n2
-                    eu_list.append(u_v)
-                    ev_list.append(v_v)
-                    eg_list.append(_lift_dir(N_f[bnd_fi[idx_b]], g2))
-                    ew_list.append(500.0)
+                if de_n > 1e-8 and abs((de / de_n) @ d_ref) > 0.88:
+                    proj_in = float((emid_xy[idx_b] - mid_ref) @ n_in_ref)
+                    cand_b.append((idx_b, proj_in))
+        matched_v = set()
+        if cand_b:
+            # Keep only the outermost straight foot edge (minimum inward projection, within 3 cm)
+            min_proj = min(p for _, p in cand_b)
+            for idx_b, proj_in in cand_b:
+                if proj_in > min_proj + 0.03:
+                    continue
+                u_v, v_v = int(bnd_he[idx_b, 0]), int(bnd_he[idx_b, 1])
+                de = V[v_v, :2] - V[u_v, :2]
+                de_n = float(np.linalg.norm(de))
+                matched_v.add(u_v)
+                matched_v.add(v_v)
+                nf = N_f[bnd_fi[idx_b]]
+                n2 = np.array([-de[1], de[0]]) / de_n
+                if not chk_poly.contains(Point(*(emid_xy[idx_b] + 0.02 * n2))):
+                    n2 = -n2
+                g3 = _lift_dir(nf, sign * n2)
+                eu_list.append(u_v)
+                ev_list.append(v_v)
+                eg_list.append(g3)
+                ew_list.append(500.0)
         verts_set = sorted(matched_v, key=lambda vi: V[vi, :2] @ d_ref)
         foot_chains[name] = verts_set
         if len(verts_set) > 4:
@@ -144,7 +162,7 @@ def compute_top_course_field(M, domain_poly=None):
     return res
 
 
-def compute_patch_course_fields(M):
+def compute_patch_course_fields(M, Omega_tiling=None):
     """C++ `geometry-central` Guided Signed Heat course fields on all 16 infill patches between ribs:
     courses start level at each foot (or lower transverse rib) and climb upward across every patch."""
     X = M["X"]
@@ -152,9 +170,19 @@ def compute_patch_course_fields(M):
 
     for f in sorted(M["patches"]):
         p = M["patches"][f]
-        Vp = np.ascontiguousarray(p["V"], dtype=np.float64)
-        Tp = np.ascontiguousarray(p["T"], dtype=np.int32)
-        poly_p = p["poly"]
+        vs_p = [v for v in p["poly_idx"] if M["cls"][v] in "VS"]
+        has_floor = any(M["cls"][v] == "S" and M["Z"][v] < 0.02 for v in vs_p)
+        if Omega_tiling is not None and has_floor:
+            poly_ext = p["poly"].buffer(0.11, join_style=2).intersection(Omega_tiling)
+            geoms = [poly_ext] if poly_ext.geom_type == "Polygon" else [g for g in getattr(poly_ext, "geoms", []) if g.geom_type == "Polygon"]
+            poly_p = max(geoms, key=lambda g: g.area) if geoms else p["poly"]
+            Vp_r, Tp_r, _, _ = surfaces.mesh_polygon_on_shell(poly_p, M["S"], offset=0.0, h_mesh=0.030, h_edge=0.018)
+            Vp = np.ascontiguousarray(Vp_r, dtype=np.float64)
+            Tp = np.ascontiguousarray(Tp_r, dtype=np.int32)
+        else:
+            Vp = np.ascontiguousarray(p["V"], dtype=np.float64)
+            Tp = np.ascontiguousarray(p["T"], dtype=np.int32)
+            poly_p = p["poly"]
 
         bnd_he, bnd_fi, N_f = _boundary_edges_and_normals(Vp, Tp)
         emid_xy = 0.5 * (Vp[bnd_he[:, 0], :2] + Vp[bnd_he[:, 1], :2])
@@ -175,12 +203,13 @@ def compute_patch_course_fields(M):
                     n_foot = -n_foot
                 g2 = sign * n_foot
                 dists = np.array([seg_ls.distance(Point(*xy)) for xy in emid_xy])
-                near_idx = np.flatnonzero(dists < max(float(dists.min()) + 0.16, 0.16))
+                near_idx = np.flatnonzero(dists < max(float(dists.min()) + 0.16, 0.20))
                 for ib in near_idx:
+                    nf = N_f[bnd_fi[ib]]
                     eu_list.append(int(bnd_he[ib, 0]))
                     ev_list.append(int(bnd_he[ib, 1]))
-                    eg_list.append(_lift_dir(N_f[bnd_fi[ib]], g2))
-                    ew_list.append(400.0)
+                    eg_list.append(_lift_dir(nf, g2))
+                    ew_list.append(420.0)
                 direct = [
                     ib for ib in near_idx
                     if dists[ib] < 0.09
@@ -218,7 +247,10 @@ def compute_patch_course_fields(M):
             level_chains,
             t_mult=3.0, iso_weight=8.0, eikonal_iters=4,
         )
-        out[f] = _wrap_cpp_field(cpp_res)
+        res_p = _wrap_cpp_field(cpp_res)
+        res_p["V_carrier"] = Vp
+        res_p["T_carrier"] = Tp
+        out[f] = res_p
     return out
 
 
