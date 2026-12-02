@@ -1337,52 +1337,175 @@ std::tuple<std::vector<BrickSolid>, std::vector<SurfaceCurve>, CullReport> tile_
     const double nom_step = std::max(brick_dims[0] + mortar, 0.06);
     const double thick = std::max(brick_dims[2], 0.01);
 
-    auto raw_curves = trace_curvature_curves(patch, family, nom_w, 520);
+    auto raw_curves = trace_curvature_curves(patch, family, nom_w, 720);
     CullReport rep;
-    if (raw_curves.size() < 2) {
+    if (raw_curves.empty()) {
         return {{}, std::move(raw_curves), rep};
     }
 
-    // Order streamlines strictly along the transverse axis at patch center & orient consistently
+    // Build constant-width surface-parallel offsets from the central master curvature streamline raw_curves[0]:
+    // preserves exact asymptotic / principal trajectory at patch spine while guaranteeing 100% uniform course width
+    // (eliminating umbilic convergence crushes and discard-margin global strip-halving).
+    struct OffsetSample {
+        Point p;
+        std::pair<double, double> uv;
+        Vector tan;
+        Vector nrm;
+    };
+
     auto [u0, u1] = patch.domain_u();
     auto [v0, v1] = patch.domain_v();
-    const Point p_ctr = patch.eval(0.5 * (u0 + u1), 0.5 * (v0 + v1));
-    const Vector n_ctr = patch.normal(0.5 * (u0 + u1), 0.5 * (v0 + v1));
-    Vector ref_tan = raw_curves[0].points.back() - raw_curves[0].points.front();
-    if (vec_len(ref_tan) < 1e-6) ref_tan = Vector(1.0, 0.0, 0.0);
-    ref_tan = vec_unit(ref_tan);
-    const Vector trans_dir = vec_unit(vec_cross(n_ctr, ref_tan));
+    const double ds_crv = std::max(0.022, 0.25 * nom_w);
 
-    struct OrderedCrv {
-        double coord = 0.0;
-        std::vector<Point> pts;
-        SurfaceCurve sc;
-    };
-    std::vector<OrderedCrv> ordered;
-    ordered.reserve(raw_curves.size());
-    for (auto& c : raw_curves) {
-        if (c.points.size() < 3) continue;
-        Vector dir = c.points.back() - c.points.front();
-        if (vec_dot(dir, ref_tan) < 0.0) {
-            std::reverse(c.points.begin(), c.points.end());
-            std::reverse(c.uv.begin(), c.uv.end());
+    auto enrich_samples = [&](const std::vector<std::pair<double, double>>& uv_in) -> std::vector<OffsetSample> {
+        std::vector<OffsetSample> out;
+        if (uv_in.size() < 3) return out;
+        out.reserve(uv_in.size());
+        for (const auto& [uu, vv] : uv_in) {
+            out.push_back({patch.eval(uu, vv), {uu, vv}, Vector(1.0, 0.0, 0.0), patch.normal(uu, vv)});
         }
-        // Closest point on polyline to p_ctr gives monotonic transverse coordinate
-        double best_d2 = 1e30;
-        Point closest = c.points[c.points.size() / 2];
-        for (const auto& q : c.points) {
-            const double d2 = vec_dot(q - p_ctr, q - p_ctr);
-            if (d2 < best_d2) {
-                best_d2 = d2;
-                closest = q;
+        for (size_t i = 0; i < out.size(); ++i) {
+            Vector t = (i + 1 < out.size())
+                ? ((i > 0) ? (out[i + 1].p - out[i - 1].p) : (out[i + 1].p - out[i].p))
+                : (out[i].p - out[i - 1].p);
+            const double pr = vec_dot(t, out[i].nrm);
+            t = Vector(t[0] - pr * out[i].nrm[0], t[1] - pr * out[i].nrm[1], t[2] - pr * out[i].nrm[2]);
+            out[i].tan = (vec_len(t) > 1e-10) ? vec_unit(t) : Vector(1.0, 0.0, 0.0);
+        }
+        return out;
+    };
+
+    auto extend_ends = [&](std::vector<OffsetSample>& crv) {
+        if (crv.size() < 3) return;
+        auto march_end = [&](OffsetSample seed, double dir_sign) -> std::vector<OffsetSample> {
+            std::vector<OffsetSample> ext;
+            OffsetSample cur = seed;
+            for (int k = 0; k < 220; ++k) {
+                const Vector d = Vector(dir_sign * cur.tan[0], dir_sign * cur.tan[1], dir_sign * cur.tan[2]);
+                const Point tgt(cur.p[0] + ds_crv * d[0], cur.p[1] + ds_crv * d[1], cur.p[2] + ds_crv * d[2]);
+                auto [un, vn, pn] = patch.closest_uv(tgt, cur.uv);
+                if (!patch.is_inside(un, vn, 1e-4)) break;
+                if (vec_len(pn - cur.p) < 0.35 * ds_crv) break;
+                const bool at_dom_edge = (un <= u0 + 1e-5 || un >= u1 - 1e-5 || vn <= v0 + 1e-5 || vn >= v1 - 1e-5);
+                const Vector nn = patch.normal(un, vn);
+                Vector tn = pn - cur.p;
+                tn = Vector(tn[0] * dir_sign, tn[1] * dir_sign, tn[2] * dir_sign);
+                const double pr = vec_dot(tn, nn);
+                tn = vec_unit(Vector(tn[0] - pr * nn[0], tn[1] - pr * nn[1], tn[2] - pr * nn[2]));
+                cur = {pn, {un, vn}, tn, nn};
+                ext.push_back(cur);
+                if (at_dom_edge) break;
+            }
+            return ext;
+        };
+        auto ext_back = march_end(crv.front(), -1.0);
+        auto ext_fwd = march_end(crv.back(), +1.0);
+        std::reverse(ext_back.begin(), ext_back.end());
+        ext_back.insert(ext_back.end(), crv.begin(), crv.end());
+        ext_back.insert(ext_back.end(), ext_fwd.begin(), ext_fwd.end());
+        crv = std::move(ext_back);
+    };
+
+    auto step_offset_curve = [&](const std::vector<OffsetSample>& prev, double dy_off) -> std::vector<OffsetSample> {
+        std::vector<OffsetSample> raw;
+        raw.reserve(prev.size());
+        for (const auto& s : prev) {
+            const Vector ey = vec_unit(vec_cross(s.nrm, s.tan));
+            const Point tgt(s.p[0] + dy_off * ey[0], s.p[1] + dy_off * ey[1], s.p[2] + dy_off * ey[2]);
+            auto [un, vn, pn] = patch.closest_uv(tgt, s.uv);
+            if (!patch.is_inside(un, vn, 1e-4)) continue;
+            if (vec_len(pn - s.p) < 0.35 * std::abs(dy_off)) continue;
+            if (!raw.empty() && vec_len(pn - raw.back().p) < 0.25 * ds_crv) continue;
+            raw.push_back({pn, {un, vn}, s.tan, patch.normal(un, vn)});
+        }
+        if (raw.size() < 4) return {};
+        for (int it = 0; it < 3; ++it) {
+            std::vector<Point> sm(raw.size());
+            sm.front() = raw.front().p;
+            sm.back() = raw.back().p;
+            for (size_t i = 1; i + 1 < raw.size(); ++i) {
+                sm[i] = Point(
+                    0.25 * raw[i - 1].p[0] + 0.50 * raw[i].p[0] + 0.25 * raw[i + 1].p[0],
+                    0.25 * raw[i - 1].p[1] + 0.50 * raw[i].p[1] + 0.25 * raw[i + 1].p[1],
+                    0.25 * raw[i - 1].p[2] + 0.50 * raw[i].p[2] + 0.25 * raw[i + 1].p[2]
+                );
+            }
+            for (size_t i = 1; i + 1 < raw.size(); ++i) {
+                auto [un, vn, pn] = patch.closest_uv(sm[i], raw[i].uv);
+                if (patch.is_inside(un, vn, 1e-4)) {
+                    raw[i].p = pn;
+                    raw[i].uv = {un, vn};
+                    raw[i].nrm = patch.normal(un, vn);
+                }
             }
         }
-        const double tc = vec_dot(closest - p_ctr, trans_dir);
-        ordered.push_back({tc, c.points, std::move(c)});
+        for (size_t i = 0; i < raw.size(); ++i) {
+            Vector t = (i + 1 < raw.size())
+                ? ((i > 0) ? (raw[i + 1].p - raw[i - 1].p) : (raw[i + 1].p - raw[i].p))
+                : (raw[i].p - raw[i - 1].p);
+            const double pr = vec_dot(t, raw[i].nrm);
+            t = Vector(t[0] - pr * raw[i].nrm[0], t[1] - pr * raw[i].nrm[1], t[2] - pr * raw[i].nrm[2]);
+            raw[i].tan = (vec_len(t) > 1e-10) ? vec_unit(t) : prev.front().tan;
+        }
+        extend_ends(raw);
+        return raw;
+    };
+
+    auto c_master = enrich_samples(raw_curves[0].uv);
+    if (c_master.size() < 4) {
+        return {{}, std::move(raw_curves), rep};
     }
-    std::sort(ordered.begin(), ordered.end(), [](const OrderedCrv& a, const OrderedCrv& b) {
-        return a.coord < b.coord;
-    });
+    extend_ends(c_master);
+
+    std::vector<std::vector<OffsetSample>> neg_lines, pos_lines;
+    {
+        auto cur = step_offset_curve(c_master, -0.5 * nom_w);
+        if (cur.size() >= 4) {
+            neg_lines.push_back(cur);
+            for (int r = 0; r < 64; ++r) {
+                auto nxt = step_offset_curve(cur, -nom_w);
+                if (nxt.size() < 4) break;
+                neg_lines.push_back(nxt);
+                cur = std::move(nxt);
+            }
+        }
+    }
+    {
+        auto cur = step_offset_curve(c_master, +0.5 * nom_w);
+        if (cur.size() >= 4) {
+            pos_lines.push_back(cur);
+            for (int r = 0; r < 64; ++r) {
+                auto nxt = step_offset_curve(cur, +nom_w);
+                if (nxt.size() < 4) break;
+                pos_lines.push_back(nxt);
+                cur = std::move(nxt);
+            }
+        }
+    }
+
+    std::reverse(neg_lines.begin(), neg_lines.end());
+    std::vector<std::vector<Point>> lines;
+    std::vector<SurfaceCurve> out_curves;
+    int cid = 0;
+    auto push_line = [&](const std::vector<OffsetSample>& os) {
+        std::vector<Point> pts;
+        std::vector<std::pair<double, double>> uvs;
+        pts.reserve(os.size());
+        uvs.reserve(os.size());
+        for (const auto& s : os) {
+            pts.push_back(s.p);
+            uvs.push_back(s.uv);
+        }
+        lines.push_back(std::move(pts));
+        if (auto sc = make_laika_surface_curve(patch, uvs, cid++)) {
+            out_curves.push_back(std::move(*sc));
+        }
+    };
+    for (const auto& nl : neg_lines) push_line(nl);
+    for (const auto& pl : pos_lines) push_line(pl);
+    if (lines.size() < 2) {
+        return {{}, std::move(raw_curves), rep};
+    }
 
     // Helper: closest point onto a polyline
     auto project_to_polyline = [](const std::vector<Point>& poly, const Point& q) -> std::pair<Point, double> {
@@ -1402,38 +1525,6 @@ std::tuple<std::vector<BrickSolid>, std::vector<SurfaceCurve>, CullReport> tile_
         return {best_p, std::sqrt(best_d2)};
     };
 
-    // Extract dense resampled polylines and adaptively subdivide any strip that fans wider than 1.65 * nom_w!
-    std::vector<std::vector<Point>> lines;
-    lines.reserve(ordered.size() * 2);
-    for (const auto& oc : ordered) lines.push_back(oc.pts);
-
-    for (int pass = 0; pass < 2; ++pass) {
-        std::vector<std::vector<Point>> next_lines;
-        for (size_t j = 0; j < lines.size(); ++j) {
-            next_lines.push_back(lines[j]);
-            if (j + 1 >= lines.size()) break;
-            const auto& ca = lines[j];
-            const auto& cb = lines[j + 1];
-            double max_w = 0.0;
-            std::vector<std::pair<double, double>> mid_uv;
-            for (const auto& pa : ca) {
-                auto [pb, d] = project_to_polyline(cb, pa);
-                max_w = std::max(max_w, d);
-                const Point pm(0.5 * (pa[0] + pb[0]), 0.5 * (pa[1] + pb[1]), 0.5 * (pa[2] + pb[2]));
-                auto [um, vm, ps] = patch.closest_uv(pm);
-                (void)ps;
-                if (patch.is_inside(um, vm, 1e-4)) mid_uv.emplace_back(um, vm);
-            }
-            if (max_w > 2.05 * nom_w && mid_uv.size() >= 4) {
-                std::vector<Point> mid_pts;
-                mid_pts.reserve(mid_uv.size());
-                for (auto [um, vm] : mid_uv) mid_pts.push_back(patch.eval(um, vm));
-                next_lines.push_back(std::move(mid_pts));
-            }
-        }
-        lines = std::move(next_lines);
-    }
-
     // Prepare shifted boundary planes for border_inset
     std::vector<BoundaryPlane> eff_planes = patch.boundary_planes;
     if (std::abs(border_inset) > 1e-9) {
@@ -1451,8 +1542,6 @@ std::tuple<std::vector<BrickSolid>, std::vector<SurfaceCurve>, CullReport> tile_
     };
 
     std::vector<BrickSolid> bricks;
-    std::vector<SurfaceCurve> out_curves;
-    for (size_t j = 0; j < ordered.size(); ++j) out_curves.push_back(std::move(ordered[j].sc));
 
     for (size_t j = 0; j + 1 < lines.size(); ++j) {
         const auto& ca = lines[j];
