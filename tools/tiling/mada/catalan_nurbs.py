@@ -829,28 +829,52 @@ def build_funicular_pavilion():
     hole_uv = np.column_stack([(0.15 + 0.44 * np.cos(th_h)) / 3.10, (-0.10 + 0.44 * np.sin(th_h)) / 3.10])
 
     def src_fn(s, V, UV, F):
-        # Exact intrinsic geodesic distance from the circular oculus rim (|grad phi| == 1 everywhere -> zero pinching/interior cuts!)
+        # Exact intrinsic geodesic compression rings radiating OUTWARD from ONLY the 1D circular oculus boundary vertices:
+        # phi == 0 identically on the oculus rim and |grad phi| == 1 everywhere -> full key-ring around oculus, zero broken slivers!
+        edge_counts = {}
+        for tri in F:
+            for k_e in range(3):
+                a_e, b_e = int(tri[k_e]), int(tri[(k_e + 1) % 3])
+                ek = (min(a_e, b_e), max(a_e, b_e))
+                edge_counts[ek] = edge_counts.get(ek, 0) + 1
+        bnd_vset = {u_e for (u_e, v_e), cnt in edge_counts.items() if cnt == 1 for u_e in (u_e, v_e)}
         r_oc = np.hypot(V[:, 0] - 0.15, V[:, 1] + 0.10)
-        oc_vs = [int(i) for i in np.where(r_oc < 0.49)[0]]
+        oc_vs = [int(i) for i in sorted(bnd_vset) if r_oc[i] < 0.46]
         if not oc_vs:
             oc_vs = [int(np.argmin(r_oc))]
         d_oc = np.asarray(_mada_cpp.exact_geodesic_distance_gc(
             np.ascontiguousarray(V, dtype=np.float64),
             np.ascontiguousarray(F, dtype=np.int32),
             oc_vs,
-        ))
-        phi = float(d_oc.max()) - d_oc
+        ), dtype=np.float64)
+        # Light boundary-pinned vertex smoothing eliminates discrete 72-gon scallop ripples so the innermost oculus
+        # compression ring extracts as a single closed integer-brick hoop (zero ring-closure gaps!)
+        adj_oc: list[list[int]] = [[] for _ in range(len(V))]
+        for tri in F:
+            a_t, b_t, c_t = int(tri[0]), int(tri[1]), int(tri[2])
+            adj_oc[a_t].extend((b_t, c_t))
+            adj_oc[b_t].extend((a_t, c_t))
+            adj_oc[c_t].extend((a_t, b_t))
+        adj_oc = [sorted(set(nb)) for nb in adj_oc]
+        oc_mask = np.zeros(len(V), dtype=bool)
+        oc_mask[oc_vs] = True
+        for _ in range(4):
+            nxt_oc = d_oc.copy()
+            for vi in range(len(V)):
+                if not oc_mask[vi] and adj_oc[vi]:
+                    nxt_oc[vi] = 0.50 * d_oc[vi] + 0.50 * float(np.mean(d_oc[adj_oc[vi]]))
+            d_oc = nxt_oc
         return _mada_cpp.evaluate_scalar_field_gradients(
             np.ascontiguousarray(V, dtype=np.float64),
             np.ascontiguousarray(F, dtype=np.int32),
-            np.ascontiguousarray(phi, dtype=np.float64),
+            np.ascontiguousarray(d_oc, dtype=np.float64),
         )
 
     planes = np.array([[0.0, 0.0, 1.0, 0.0]])
     out = _tile_patch_layers(
         surf, outer_uv, [hole_uv], src_fn,
         tile_L=0.280, tile_W=0.140, tile_T=0.015, joint_nom=0.008, bed=0.012,
-        n_layers=2, l2_cross=False, clip_planes=planes, h_uv=0.040, h_edge_uv=0.024, name="funicular_tripod",
+        n_layers=2, l2_cross=False, clip_planes=planes, h_uv=0.028, h_edge_uv=0.018, name="funicular_tripod",
     )
     return _pack_vault_result(
         "09_funicular_pavilion",

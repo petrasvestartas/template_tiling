@@ -290,6 +290,17 @@ def extrude_paired_bricks(
             n_q /= np.maximum(np.linalg.norm(n_q, axis=1, keepdims=True), 1e-12)
             return np.column_stack([xy_q, z_q]), n_q
 
+        # Estimate characteristic quad edge length so boundary-facing brick edges extend cleanly across arch margins
+        sample_elens = [
+            float(np.linalg.norm(vcoords[int(u)][:2] - vcoords[int(v)][:2]))
+            for u, v in list(mesh.edges())[:64]
+        ]
+        ext_reach = 0.82 * float(np.median(sample_elens)) if sample_elens else 0.09
+        bnd_edge_set: set[tuple[int, int]] = set()
+        for u_e, v_e in mesh.edges():
+            if mesh.is_edge_on_boundary((u_e, v_e)):
+                bnd_edge_set.add((min(int(u_e), int(v_e)), max(int(u_e), int(v_e))))
+
         bricks = []
         items: list[tuple[list[int], bool, str]] = []
         for f1, f2 in pairing.paired_edges:
@@ -313,6 +324,8 @@ def extrude_paired_bricks(
         for f in pairing.monomer_faces:
             items.append(([int(v) for v in mesh.face_vertices(f)], True, "M"))
 
+        from shapely.geometry import box as sh_box
+
         for mv, is_mono, bt in items:
             xy_raw = np.array([vcoords[u][:2] for u in mv], dtype=np.float64)
             raw_poly = Polygon(xy_raw)
@@ -321,19 +334,54 @@ def extrude_paired_bricks(
             if raw_poly.is_empty or raw_poly.area < 1e-8:
                 continue
             _, nc = _eval_surf_and_normal(xy_raw.mean(axis=0, keepdims=True))
-            # Scale 2D XY joint inset by 1/nz so 3D surface mortar width stays constant on steep slopes
+            # Scale 2D XY joint inset by 1/nz on interior shared edges ONLY; keep boundary-facing edges unshrunk
+            # so `domain_poly.intersection` clips 100% razor-flush around curved oculi & arches (zero notches!).
             inset_xy = (0.55 * float(mortar)) / max(float(nc[0, 2]), 0.38) if mortar > 0.0 else 0.0
-            poly_in = raw_poly.buffer(-inset_xy, join_style=2) if inset_xy > 0.0 else raw_poly
+            sa_mv = 0.5 * float(
+                np.sum(xy_raw[:, 0] * np.roll(xy_raw[:, 1], -1) - np.roll(xy_raw[:, 0], -1) * xy_raw[:, 1])
+            )
+            mv_ccw = list(mv) if sa_mv >= 0.0 else list(mv)[::-1]
+            xy_ccw = xy_raw if sa_mv >= 0.0 else xy_raw[::-1]
+            m_v = len(mv_ccw)
+            poly_in = sh_box(
+                float(xy_ccw[:, 0].min() - 0.5),
+                float(xy_ccw[:, 1].min() - 0.5),
+                float(xy_ccw[:, 0].max() + 0.5),
+                float(xy_ccw[:, 1].max() + 0.5),
+            )
+            for ke in range(m_v):
+                ua, ub = int(mv_ccw[ke]), int(mv_ccw[(ke + 1) % m_v])
+                pa, pb = xy_ccw[ke], xy_ccw[(ke + 1) % m_v]
+                de = pb - pa
+                le = float(np.linalg.norm(de))
+                if le < 1e-9:
+                    continue
+                t_hat = de / le
+                n_in = np.array([-t_hat[1], t_hat[0]], dtype=np.float64)
+                is_bnd_e = (min(ua, ub), max(ua, ub)) in bnd_edge_set
+                off_e = -0.015 if is_bnd_e else inset_xy
+                p0_hp = pa + off_e * n_in
+                hp = Polygon(
+                    [
+                        p0_hp - 2.0 * t_hat,
+                        p0_hp + 2.0 * t_hat,
+                        p0_hp + 2.0 * t_hat + 2.0 * n_in,
+                        p0_hp - 2.0 * t_hat + 2.0 * n_in,
+                    ]
+                )
+                poly_in = poly_in.intersection(hp)
+                if poly_in.is_empty:
+                    break
             if poly_in.is_empty:
                 continue
             inter = domain_poly.intersection(poly_in)
             if inter.is_empty:
                 continue
-            was_clipped = inter.area < 0.96 * poly_in.area
+            was_clipped = inter.area < 0.985 * poly_in.area
             geoms = list(inter.geoms) if inter.geom_type == "MultiPolygon" else [inter]
             for g in geoms:
                 hull = g.convex_hull
-                if hull.geom_type != "Polygon" or hull.area < 1.5e-4:
+                if hull.geom_type != "Polygon" or hull.area < 2.5e-5:
                     continue
                 c2 = np.asarray(hull.exterior.coords[:-1], dtype=np.float64)
                 sa = 0.5 * float(np.sum(c2[:, 0] * np.roll(c2[:, 1], -1) - np.roll(c2[:, 0], -1) * c2[:, 1]))
@@ -422,9 +470,8 @@ def extrude_paired_bricks(
     if cull_collisions and count_brick_collisions(bricks) > 0:
         from stereotomy import cull_bricks
 
-        first_mode = "priority" if (domain_poly is not None and surf_rbf is not None) else "bisect"
         meta_by_idx = {int(m.attributes["brick_idx"]): dict(m.attributes) for m in bricks}
-        res_cull = cull_bricks(bricks, mode=first_mode, mortar=0.002, same_layer=False, min_volume_ratio=0.01)
+        res_cull = cull_bricks(bricks, mode="bisect", mortar=0.002, same_layer=False, min_volume_ratio=0.01)
         bricks = []
         for cm in res_cull.bricks:
             bi = int(cm.attributes.get("brick_idx", -1))

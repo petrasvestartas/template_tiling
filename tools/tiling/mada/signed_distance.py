@@ -117,19 +117,103 @@ def compute_top_course_field(M, domain_poly=None, mode="arm_guides"):
     X = M["X"]
 
     if mode == "arm_guides":
-        ribs = M["ribs"]
+        import scipy.sparse as sp
+        import scipy.sparse.linalg as spla
+
+        P0, kinds_0, owners_0 = M["outer_loop"]
+        n_p0 = len(P0)
+
+        # Boundary vertices of carrier mesh (V, T)
+        he_all = np.vstack([T[:, [0, 1]], T[:, [1, 2]], T[:, [2, 0]]])
+        undir_all = np.sort(he_all, axis=1)
+        _, idx_f, cnts_f = np.unique(undir_all, axis=0, return_index=True, return_counts=True)
+        bnd_v = np.unique(he_all[idx_f[cnts_f == 1]])
+
+        # Intrinsic 3D cotan Laplacian & vector-diffusion operator on (V, T) for C2 caustic-free unit-gradient offsets
+        p0, p1, p2 = V[T[:, 0]], V[T[:, 1]], V[T[:, 2]]
+        e0, e1, e2 = p2 - p1, p0 - p2, p1 - p0
+        n_raw = np.cross(p1 - p0, p2 - p0)
+        dblA = np.maximum(np.linalg.norm(n_raw, axis=1), 1e-14)
+        N_f = n_raw / dblA[:, None]
+        A_f = 0.5 * dblA
+
+        cot0 = -np.sum(e1 * e2, axis=1) / dblA
+        cot1 = -np.sum(e2 * e0, axis=1) / dblA
+        cot2 = -np.sum(e0 * e1, axis=1) / dblA
+
+        nV = len(V)
+        I_l = np.concatenate([T[:, 1], T[:, 2], T[:, 2], T[:, 0], T[:, 0], T[:, 1]])
+        J_l = np.concatenate([T[:, 2], T[:, 1], T[:, 0], T[:, 2], T[:, 1], T[:, 0]])
+        W_l = 0.5 * np.concatenate([cot0, cot0, cot1, cot1, cot2, cot2])
+        L_off = sp.coo_matrix((-W_l, (I_l, J_l)), shape=(nV, nV)).tocsc()
+        L_cot = (sp.diags(-np.asarray(L_off.sum(axis=1)).ravel()) + L_off).tocsc()
+
+        M_v = np.zeros(nV, dtype=np.float64)
+        for k_c in range(3):
+            np.add.at(M_v, T[:, k_c], A_f / 3.0)
+        M_v = np.maximum(M_v, 1e-12)
+        l_vec = 0.30
+        solve_vec = spla.factorized((sp.diags(M_v) + (l_vec ** 2) * L_cot).tocsc())
+
         D_arms = []
         guide_polylines = []
         for g in TOP_GUIDES:
-            lines_2d = []
-            for k in g:
-                a, _, b_n = ribs[k]["seg"]
-                lines_2d.append(LineString([X[a], X[b_n]]))
-                seg_xy = np.linspace(0.0, 1.0, 24)[:, None] * (X[b_n] - X[a])[None, :] + X[a][None, :]
-                guide_polylines.append(M["S"].offset_point(seg_xy, top["offset"] + 0.014))
-            dists = np.min([[ls.distance(Point(xy[0], xy[1])) for xy in V[:, :2]] for ls in lines_2d], axis=0)
-            src = np.flatnonzero(dists < 0.085)
-            d_gi = geodesic.heat_idt_far(V, T, src, log=None)[0]
+            mask_g = np.array(
+                [owners_0[a] is not None and int(owners_0[a]) in g and kinds_0[a] == "edge" for a in range(n_p0)],
+                dtype=bool,
+            )
+            idx_g = np.flatnonzero(mask_g)
+            # Handle potential cyclic wrap on outer_loop
+            if len(idx_g) > 2 and idx_g[0] == 0 and idx_g[-1] == n_p0 - 1:
+                gaps = np.flatnonzero(np.diff(idx_g) > 1)
+                if len(gaps) > 0:
+                    sp_i = int(gaps[0]) + 1
+                    idx_g = np.concatenate([idx_g[sp_i:], idx_g[:sp_i]])
+            pts_g = P0[idx_g]
+            guide_polylines.append(M["S"].offset_point(pts_g, top["offset"] + 0.014))
+
+            # Extend guide tangent straight by 0.22 m at both ends so floor-foot tabs on Omega_tiling stay 100% straight
+            k_tan = min(8, len(pts_g) - 1)
+            d_s = pts_g[0] - pts_g[k_tan]
+            d_s /= max(float(np.linalg.norm(d_s)), 1e-12)
+            d_e = pts_g[-1] - pts_g[-1 - k_tan]
+            d_e /= max(float(np.linalg.norm(d_e)), 1e-12)
+            ls_ext = LineString(np.vstack([pts_g[0] + 0.22 * d_s, pts_g, pts_g[-1] + 0.22 * d_e]))
+
+            # Seed strictly on 1D outer boundary vertices (zero interior plateau -> |grad phi| == 1 right from the arch!)
+            d_bnd = np.array([ls_ext.distance(Point(V[vi, 0], V[vi, 1])) for vi in bnd_v])
+            src = bnd_v[d_bnd < 0.022]
+            if len(src) < 2:
+                src = bnd_v[np.argsort(d_bnd)[:4]]
+
+            d_raw = np.asarray(_mada_cpp.exact_geodesic_distance_gc(V, T, src.tolist()), dtype=np.float64)
+
+            # C2 eikonal polish: diffuse face gradients across reflex caustics (nodes 84, 95, 91), renormalize to unit
+            # surface-tangent speed |X| == 1, and integrate via cotan Poisson with d_gi == 0 pinned strictly on src.
+            grad_raw = (
+                d_raw[T[:, 0], None] * np.cross(N_f, e0)
+                + d_raw[T[:, 1], None] * np.cross(N_f, e1)
+                + d_raw[T[:, 2], None] * np.cross(N_f, e2)
+            ) / dblA[:, None]
+            gv = np.zeros((nV, 3), dtype=np.float64)
+            for k_c in range(3):
+                np.add.at(gv, T[:, k_c], (A_f[:, None] / 3.0) * grad_raw)
+            gv_sm = np.column_stack([solve_vec(gv[:, c]) for c in range(3)])
+            gf_sm = (gv_sm[T[:, 0]] + gv_sm[T[:, 1]] + gv_sm[T[:, 2]]) / 3.0
+            gf_sm -= np.sum(gf_sm * N_f, axis=1, keepdims=True) * N_f
+            X_u = gf_sm / np.maximum(np.linalg.norm(gf_sm, axis=1, keepdims=True), 1e-12)
+
+            rhs = np.zeros(nV, dtype=np.float64)
+            np.add.at(rhs, T[:, 0], 0.5 * np.sum(X_u * np.cross(N_f, e0), axis=1))
+            np.add.at(rhs, T[:, 1], 0.5 * np.sum(X_u * np.cross(N_f, e1), axis=1))
+            np.add.at(rhs, T[:, 2], 0.5 * np.sum(X_u * np.cross(N_f, e2), axis=1))
+
+            free = np.ones(nV, dtype=bool)
+            free[src] = False
+            d_gi = np.zeros(nV, dtype=np.float64)
+            d_gi[free] = spla.spsolve(L_cot[free][:, free], -rhs[free])
+            if float(np.mean(d_gi)) < 0.0:
+                d_gi = -d_gi
             D_arms.append(np.ascontiguousarray(d_gi, dtype=np.float64))
         D_arr = np.asarray(D_arms, dtype=np.float64)
         phi_min = np.ascontiguousarray(np.min(D_arr, axis=0), dtype=np.float64)
