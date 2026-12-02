@@ -187,6 +187,10 @@ def build_tiling_domain(M, foot_ext=0.14):
     merged = shapely.union_all([M["Omega"]] + tabs).buffer(0)
     if merged.geom_type == "MultiPolygon":
         merged = max(merged.geoms, key=lambda g: g.area)
+    # Strip tiny hairline sliver holes created along foot-extension union seams;
+    # keep only genuine architectural openings (area > 0.05 m^2).
+    real_holes = [r for r in merged.interiors if Polygon(r).area > 0.05]
+    merged = Polygon(merged.exterior, real_holes).buffer(0)
     return merged
 
 

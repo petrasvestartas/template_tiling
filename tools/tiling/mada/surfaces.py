@@ -227,6 +227,48 @@ def _canonical_resample_ring(coords, h_edge=0.02):
     return np.array(out)
 
 
+def _weld_triangle_mesh(V, F, tol=5e-4):
+    """Weld coincident/near-coincident vertices (within tol) and remove degenerate triangles."""
+    V = np.asarray(V, dtype=np.float64)
+    F = np.asarray(F, dtype=np.int64)
+    if len(V) == 0 or len(F) == 0:
+        return V, F
+    from scipy.spatial import cKDTree
+    tree = cKDTree(V)
+    pairs = tree.query_pairs(tol)
+    if not pairs:
+        return V, F
+    parent = np.arange(len(V), dtype=np.int64)
+
+    def find(x):
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    for a, b in pairs:
+        ra, rb = find(a), find(b)
+        if ra != rb:
+            if ra < rb:
+                parent[rb] = ra
+            else:
+                parent[ra] = rb
+
+    roots = np.array([find(i) for i in range(len(V))], dtype=np.int64)
+    uniq, inv = np.unique(roots, return_inverse=True)
+    # Average welded vertex positions for smooth continuity
+    V_new = np.zeros((len(uniq), 3), dtype=np.float64)
+    counts = np.zeros(len(uniq), dtype=np.int64)
+    np.add.at(V_new, inv, V)
+    np.add.at(counts, inv, 1)
+    V_new /= counts[:, None]
+
+    F_new = inv[F]
+    valid = (F_new[:, 0] != F_new[:, 1]) & (F_new[:, 1] != F_new[:, 2]) & (F_new[:, 2] != F_new[:, 0])
+    F_new = F_new[valid]
+    return V_new, F_new
+
+
 def mesh_polygon_on_shell(poly, S, offset=0.0, h_mesh=0.03, h_edge=0.02):
     """Triangulate a 2D Shapely Polygon (with optional holes) via C++20 CGAL Constrained Delaunay Triangulation."""
     poly = orient(poly, sign=1.0)
@@ -234,11 +276,13 @@ def mesh_polygon_on_shell(poly, S, offset=0.0, h_mesh=0.03, h_edge=0.02):
     holes_xy = [
         np.ascontiguousarray(np.asarray(r.coords, dtype=np.float64)[:, :2])
         for r in poly.interiors
+        if Polygon(r).area > 1e-4
     ]
     md = _mada_cpp.mesh_polygon_cgal(outer_xy, holes_xy, S._cpp, float(offset), float(h_mesh), float(h_edge))
+    V_w, F_w = _weld_triangle_mesh(np.asarray(md.V), np.asarray(md.F, dtype=np.int64), tol=5e-4)
     return (
-        np.asarray(md.V),
-        np.asarray(md.F, dtype=np.int64),
+        V_w,
+        F_w,
         np.asarray(md.outer_resampled),
         [np.asarray(hr) for hr in md.holes_resampled],
     )
