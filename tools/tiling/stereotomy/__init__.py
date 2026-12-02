@@ -53,6 +53,23 @@ from .guastavino_stairs import (
     StairPart,
     build_all_guastavino_stairs,
 )
+from .cpp_ext import is_cpp_available, load_stereotomy_cpp
+from .compas_bridge import (
+    CompasTilingResult,
+    brick_dict_to_compas_mesh,
+    bricks_to_compas_meshes,
+    bricks_to_merged_compas_mesh,
+    compas_meshes_to_brick_dicts,
+    compas_nurbs_to_cpp_args,
+    compas_planes_to_cpp,
+    count_compas_brick_collisions,
+    cull_compas_bricks,
+    sample_preset_surface_to_compas,
+    tile_compas_nurbs_brick_pattern,
+    tile_compas_nurbs_polibrick,
+    tile_preset_brick_pattern_to_compas,
+    tile_preset_polibrick_to_compas,
+)
 
 __all__ = [
     "NURBSSurface",
@@ -84,4 +101,23 @@ __all__ = [
     "export_dem_3dec",
     "export_limit_analysis",
     "export_robotic_json",
+    "GuastavinoStairModel",
+    "StairPart",
+    "build_all_guastavino_stairs",
+    "is_cpp_available",
+    "load_stereotomy_cpp",
+    "CompasTilingResult",
+    "brick_dict_to_compas_mesh",
+    "bricks_to_compas_meshes",
+    "bricks_to_merged_compas_mesh",
+    "compas_meshes_to_brick_dicts",
+    "compas_nurbs_to_cpp_args",
+    "compas_planes_to_cpp",
+    "count_compas_brick_collisions",
+    "cull_compas_bricks",
+    "sample_preset_surface_to_compas",
+    "tile_compas_nurbs_brick_pattern",
+    "tile_compas_nurbs_polibrick",
+    "tile_preset_brick_pattern_to_compas",
+    "tile_preset_polibrick_to_compas",
 ]
