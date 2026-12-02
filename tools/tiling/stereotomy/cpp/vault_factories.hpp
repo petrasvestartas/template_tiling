@@ -60,4 +60,10 @@ SurfacePatch make_freeform_dome(double span_x = 3.2, double span_y = 2.8, double
 /// Hyperbolic paraboloid saddle (K < 0 negative Gaussian curvature test).
 SurfacePatch make_hypar_saddle(double half_x = 1.4, double half_y = 1.4, double rise = 0.65, double z_base = 0.85);
 
+/// Catenary sail / pendentive vault over a rectangular plan (classic Catalan / IW-Lab topology).
+SurfacePatch make_sail_vault(double span_x = 3.4, double span_y = 3.0, double rise = 1.25);
+
+/// Doubly-curved sinusoidal wave shell with mixed K > 0 and K < 0 regions across an inflection line.
+SurfacePatch make_wave_shell(double span_x = 3.6, double span_y = 2.6, double amp = 0.45, double rise = 0.65);
+
 } // namespace stereotomy

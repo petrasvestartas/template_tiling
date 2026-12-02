@@ -48,6 +48,7 @@ add_library(stereotomy_core STATIC
     polyhedron.cpp
     polibrick.cpp
     brick_pattern.cpp
+    sota_tiling.cpp
     vault_factories.cpp
     exporters.cpp
 )

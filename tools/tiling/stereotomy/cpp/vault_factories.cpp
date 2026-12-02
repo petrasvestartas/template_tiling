@@ -391,4 +391,50 @@ SurfacePatch make_hypar_saddle(double half_x, double half_y, double rise, double
     return patch;
 }
 
+SurfacePatch make_sail_vault(double span_x, double span_y, double rise) {
+    // Catenary sail / pendentive vault standing on its 4 corners (cf. SailVault / IW-Lab)
+    const double hx = 0.5 * span_x;
+    const double hy = 0.5 * span_y;
+    const double c_k = 1.15;
+    const double c_den = std::cosh(c_k) - 1.0;
+    auto cat = [=](double t) { return (std::cosh(c_k) - std::cosh(c_k * t)) / c_den; };
+    auto fn = [=](double u, double v) -> Point {
+        const double s = 2.0 * u - 1.0;
+        const double t = 2.0 * v - 1.0;
+        const double z = 0.5 * rise * (cat(s) + cat(t));
+        return Point(hx * s, hy * t, z);
+    };
+    const std::vector<BoundaryPlane> bps = {
+        {Point(-hx, 0.0, 0.0), Vector(-1.0, 0.0, 0.0)},
+        {Point(+hx, 0.0, 0.0), Vector(+1.0, 0.0, 0.0)},
+        {Point(0.0, -hy, 0.0), Vector(0.0, -1.0, 0.0)},
+        {Point(0.0, +hy, 0.0), Vector(0.0, +1.0, 0.0)},
+    };
+    auto patch = fit_bicubic_laika_surface(fn, 11, 11, false, bps);
+    orient_upward(patch);
+    return patch;
+}
+
+SurfacePatch make_wave_shell(double span_x, double span_y, double amp, double rise) {
+    // Mixed-curvature shell: transitions smoothly between synclastic (K > 0) and anticlastic (K < 0)
+    const double hx = 0.5 * span_x;
+    const double hy = 0.5 * span_y;
+    auto fn = [=](double u, double v) -> Point {
+        const double s = 2.0 * u - 1.0;
+        const double t = 2.0 * v - 1.0;
+        const double arch = rise * (1.0 - t * t);
+        const double wave = amp * std::cos(kPi * s) * (1.0 - 0.35 * t * t);
+        return Point(hx * s, hy * t, arch + wave + amp);
+    };
+    const std::vector<BoundaryPlane> bps = {
+        {Point(-hx, 0.0, 0.0), Vector(-1.0, 0.0, 0.0)},
+        {Point(+hx, 0.0, 0.0), Vector(+1.0, 0.0, 0.0)},
+        {Point(0.0, -hy, 0.0), Vector(0.0, -1.0, 0.0)},
+        {Point(0.0, +hy, 0.0), Vector(0.0, +1.0, 0.0)},
+    };
+    auto patch = fit_bicubic_laika_surface(fn, 13, 11, false, bps);
+    orient_upward(patch);
+    return patch;
+}
+
 } // namespace stereotomy

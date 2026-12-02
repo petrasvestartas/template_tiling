@@ -20,6 +20,7 @@ if TOOLS_TILING not in sys.path:
 from stereotomy import (
     Brick,
     Layer,
+    audit_tiling,
     barrel_vault,
     count_collisions,
     cull_bricks,
@@ -27,9 +28,13 @@ from stereotomy import (
     expand_pattern,
     load_stereotomy_cpp,
     surface_mesh,
+    tile_abeille,
     tile_bond,
     tile_chain,
+    tile_chebyshev,
     tile_courses,
+    tile_hexagonal,
+    tile_voussoirs,
 )
 from stereotomy.compas_bridge import _surface_to_cpp_args
 
@@ -184,3 +189,30 @@ def test_compas_nurbs_equivalence_and_mesh_ops(tmp_path: Path):
     res.export_obj(str(obj))
     res.export_dem(str(dem))
     assert la.stat().st_size > 400 and obj.stat().st_size > 400 and dem.stat().st_size > 400
+
+
+def test_tier3_sota_family_and_precision_audit():
+    # 1. Tapered cut-stone voussoirs on catenary sail vault
+    r_vous = tile_voussoirs("sail_vault", nu=10, nv=10, thickness=0.12, mortar=0.002)
+    assert len(r_vous) > 70 and r_vous.count_collisions() == 0
+    aud = audit_tiling("sail_vault", r_vous)
+    assert aud["collisions"] == 0 and aud["bedding_p95_mm"] < 15.0 and aud["unique_k_types"] >= 1
+
+    # 2. Curved Abeille topological interlocking on barrel vault
+    r_abe = tile_abeille("barrel", nu=8, nv=8, thickness=0.09, tilt=18.0, mortar=0.002)
+    assert len(r_abe) >= 60 and r_abe.count_collisions() == 0
+
+    # 3. Equal-edge-length Chebyshev net on freeform dome
+    r_cheb = tile_chebyshev("freeform_dome", edge_length=0.24, max_steps=7)
+    assert len(r_cheb) > 25 and r_cheb.count_collisions() == 0
+    assert r_cheb.report["max_edge_error_mm"] < 6.0
+
+    # 4. Curved hexagonal / Lloyd-relaxed Voronoi masonry on mixed-curvature wave shell
+    r_hex = tile_hexagonal("wave_shell", radius=0.16, lloyd_iters=4)
+    assert len(r_hex) > 50 and r_hex.count_collisions() == 0
+
+    # 5. Asymptotic-curve aligned courses on hyperbolic paraboloid (K < 0)
+    r_asym = tile_courses("hypar_saddle", courses="asymptotic_1", bricks=Brick(0.22, 0.11, 0.035), spacing=0.16)
+    assert len(r_asym) > 40 and r_asym.count_collisions() == 0
+    assert len(r_asym.curves) >= 5
+

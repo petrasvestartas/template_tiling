@@ -9,6 +9,7 @@
 #include "exporters.hpp"
 #include "polibrick.hpp"
 #include "polyhedron.hpp"
+#include "sota_tiling.hpp"
 #include "stereotomy_types.hpp"
 #include "vault_factories.hpp"
 
@@ -239,6 +240,21 @@ std::vector<SurfacePatch> build_preset_patches(const std::string& preset_name, c
             dict_get_double(params, "z_base", 0.85)
         )};
     }
+    if (preset_name == "sail_vault") {
+        return {make_sail_vault(
+            dict_get_double(params, "span_x", 3.4),
+            dict_get_double(params, "span_y", 3.0),
+            dict_get_double(params, "rise", 1.25)
+        )};
+    }
+    if (preset_name == "wave_shell") {
+        return {make_wave_shell(
+            dict_get_double(params, "span_x", 3.6),
+            dict_get_double(params, "span_y", 2.6),
+            dict_get_double(params, "amp", 0.45),
+            dict_get_double(params, "rise", 0.65)
+        )};
+    }
     throw std::invalid_argument("Unknown vault preset: " + preset_name);
 }
 
@@ -284,6 +300,15 @@ std::vector<SurfaceCurve> generate_curves_for_patch(
             dict_get_double(cp, "intercept", 0.5),
             dict_get_int(cp, "n_samples", 120),
             dict_get_int(cp, "course_idx", 0)
+        );
+    }
+    if (curve_mode == "principal_1" || curve_mode == "principal_2" ||
+        curve_mode == "asymptotic_1" || curve_mode == "asymptotic_2") {
+        return trace_curvature_curves(
+            patch,
+            curve_mode,
+            dict_get_double(cp, "spacing", 0.14),
+            dict_get_int(cp, "n_samples", 120)
         );
     }
     throw std::invalid_argument("Unknown curve_mode: " + curve_mode);
@@ -922,4 +947,180 @@ NB_MODULE(_stereotomy_cpp, m) {
     "uv_list"_a = std::vector<std::pair<double, double>>{},
     "flip_normal"_a = false,
     "Evaluate points and unit normals on a NURBS surface using Laika C++.");
+
+    // 7. SOTA Stereotomy Family (Voussoirs, Abeille Interlocking, Chebyshev Net, Hexagonal Voronoi, Precision Audit)
+    auto run_sota = [](const SurfacePatch& patch, const std::string& method, const nb::dict& opts) -> nb::dict {
+        nb::dict rep;
+        std::vector<BrickSolid> bricks;
+        if (method == "voussoirs") {
+            auto [b, cr] = tile_voussoirs(
+                patch,
+                dict_get_int(opts, "nu", 12),
+                dict_get_int(opts, "nv", 14),
+                dict_get_double(opts, "thickness", 0.12),
+                dict_get_double(opts, "mortar", 0.002),
+                dict_get_double(opts, "stagger", 0.5),
+                dict_get_bool(opts, "closed_u", false),
+                dict_get_bool(opts, "z_centered", true)
+            );
+            bricks = std::move(b);
+            rep["initial_count"] = cr.initial_count;
+            rep["final_count"] = cr.final_count;
+            rep["remaining_collisions"] = cr.remaining_collisions;
+        } else if (method == "abeille") {
+            auto [b, cr] = tile_abeille(
+                patch,
+                dict_get_int(opts, "nu", 10),
+                dict_get_int(opts, "nv", 10),
+                dict_get_double(opts, "thickness", 0.09),
+                dict_get_double(opts, "tilt_deg", 18.0),
+                dict_get_double(opts, "mortar", 0.002),
+                dict_get_bool(opts, "z_centered", true)
+            );
+            bricks = std::move(b);
+            rep["initial_count"] = cr.initial_count;
+            rep["final_count"] = cr.final_count;
+            rep["remaining_collisions"] = cr.remaining_collisions;
+        } else if (method == "chebyshev") {
+            std::pair<double, double> suv{0.5, 0.5};
+            if (opts.contains("start_uv")) suv = nb::cast<std::pair<double, double>>(opts["start_uv"]);
+            auto [b, chr] = tile_chebyshev(
+                patch,
+                dict_get_double(opts, "edge_length", 0.22),
+                dict_get_double(opts, "thickness", 0.035),
+                dict_get_double(opts, "mortar", 0.008),
+                suv,
+                dict_get_double(opts, "yaw_deg", 45.0),
+                dict_get_int(opts, "max_steps", 12)
+            );
+            bricks = std::move(b);
+            rep["cells"] = chr.cells;
+            rep["remaining_collisions"] = chr.remaining_collisions;
+            rep["max_edge_error_mm"] = chr.max_edge_error_mm;
+            rep["min_shear_deg"] = chr.min_shear_deg;
+            rep["max_shear_deg"] = chr.max_shear_deg;
+        } else if (method == "hexagonal") {
+            auto [b, cr] = tile_hexagonal(
+                patch,
+                dict_get_double(opts, "cell_radius", 0.14),
+                dict_get_double(opts, "thickness", 0.045),
+                dict_get_double(opts, "mortar", 0.008),
+                dict_get_int(opts, "lloyd_iters", 4)
+            );
+            bricks = std::move(b);
+            rep["initial_count"] = cr.initial_count;
+            rep["final_count"] = cr.final_count;
+            rep["remaining_collisions"] = cr.remaining_collisions;
+        } else {
+            throw std::invalid_argument("Unknown SOTA tiling method: " + method);
+        }
+        nb::dict out;
+        out["bricks"] = serialize_bricks(bricks);
+        out["curves"] = nb::list();
+        out["report"] = rep;
+        return out;
+    };
+
+    auto serialize_audit = [](const PrecisionAudit& a) -> nb::dict {
+        nb::dict d;
+        d["total_bricks"] = a.total_bricks;
+        d["cut_bricks"] = a.cut_bricks;
+        d["cut_fraction"] = a.cut_fraction;
+        d["collisions"] = a.collisions;
+        d["unique_k_types"] = a.unique_k_types;
+        d["bedding_p50_mm"] = a.bedding_p50_mm;
+        d["bedding_p95_mm"] = a.bedding_p95_mm;
+        d["bedding_max_mm"] = a.bedding_max_mm;
+        d["total_volume_m3"] = a.total_volume_m3;
+        return d;
+    };
+
+    m.def("sota_tile_preset", [run_sota](
+        const std::string& preset_name,
+        const nb::dict& preset_params,
+        const std::string& method,
+        const nb::dict& opts
+    ) {
+        auto patches = build_preset_patches(preset_name, preset_params);
+        if (patches.empty()) throw std::runtime_error("Preset produced no patches");
+        return run_sota(patches[0], method, opts);
+    }, "preset_name"_a, "preset_params"_a = nb::dict(), "method"_a = "voussoirs", "opts"_a = nb::dict(),
+       "Run SOTA tiling (voussoirs, abeille, chebyshev, hexagonal) on a Laika NURBS vault preset.");
+
+    m.def("sota_tile_nurbs", [run_sota](
+        const std::vector<std::array<double, 3>>& cvs,
+        int nu, int nv, int deg_u, int deg_v,
+        const std::vector<double>& weights,
+        const std::vector<double>& knots_u, const std::vector<double>& knots_v,
+        const std::vector<int>& mults_u, const std::vector<int>& mults_v,
+        bool flip_normal, const nb::list& boundary_planes,
+        const std::string& method, const nb::dict& opts
+    ) {
+        SurfacePatch patch = make_nurbs_patch_from_grid(
+            parse_points(cvs), nu, nv, deg_u, deg_v,
+            weights, knots_u, knots_v, mults_u, mults_v,
+            flip_normal, parse_boundary_planes(boundary_planes)
+        );
+        return run_sota(patch, method, opts);
+    }, "cvs"_a, "nu"_a, "nv"_a, "deg_u"_a = 3, "deg_v"_a = 3,
+       "weights"_a = std::vector<double>{}, "knots_u"_a = std::vector<double>{}, "knots_v"_a = std::vector<double>{},
+       "mults_u"_a = std::vector<int>{}, "mults_v"_a = std::vector<int>{},
+       "flip_normal"_a = false, "boundary_planes"_a = nb::list(),
+       "method"_a = "voussoirs", "opts"_a = nb::dict(),
+       "Run SOTA tiling (voussoirs, abeille, chebyshev, hexagonal) on an arbitrary NURBS surface.");
+
+    m.def("audit_tiling_preset", [serialize_audit](
+        const std::string& preset_name,
+        const nb::dict& preset_params,
+        const nb::list& bricks_in,
+        bool z_centered,
+        double k_set_tol_m
+    ) {
+        auto patches = build_preset_patches(preset_name, preset_params);
+        return serialize_audit(audit_tiling_precision(patches[0], parse_bricks(bricks_in), z_centered, k_set_tol_m));
+    }, "preset_name"_a, "preset_params"_a = nb::dict(), "bricks"_a = nb::list(),
+       "z_centered"_a = true, "k_set_tol_m"_a = 0.002,
+       "Audit bedding error, cut fraction, K-set unique types, and R-tree collisions against a Laika NURBS preset.");
+
+    m.def("audit_tiling_nurbs", [serialize_audit](
+        const std::vector<std::array<double, 3>>& cvs,
+        int nu, int nv, int deg_u, int deg_v,
+        const std::vector<double>& weights,
+        const std::vector<double>& knots_u, const std::vector<double>& knots_v,
+        const std::vector<int>& mults_u, const std::vector<int>& mults_v,
+        bool flip_normal, const nb::list& bricks_in,
+        bool z_centered, double k_set_tol_m
+    ) {
+        SurfacePatch patch = make_nurbs_patch_from_grid(
+            parse_points(cvs), nu, nv, deg_u, deg_v,
+            weights, knots_u, knots_v, mults_u, mults_v, flip_normal
+        );
+        return serialize_audit(audit_tiling_precision(patch, parse_bricks(bricks_in), z_centered, k_set_tol_m));
+    }, "cvs"_a, "nu"_a, "nv"_a, "deg_u"_a = 3, "deg_v"_a = 3,
+       "weights"_a = std::vector<double>{}, "knots_u"_a = std::vector<double>{}, "knots_v"_a = std::vector<double>{},
+       "mults_u"_a = std::vector<int>{}, "mults_v"_a = std::vector<int>{},
+       "flip_normal"_a = false, "bricks"_a = nb::list(),
+       "z_centered"_a = true, "k_set_tol_m"_a = 0.002,
+       "Audit bedding error, cut fraction, K-set unique types, and R-tree collisions against a NURBS surface.");
+
+    m.def("surface_curvature_preset", [](
+        const std::string& preset_name,
+        const nb::dict& preset_params,
+        double u, double v
+    ) {
+        auto patches = build_preset_patches(preset_name, preset_params);
+        const auto c = surface_curvature_at(patches[0], u, v);
+        nb::dict d;
+        d["k1"] = c.k1;
+        d["k2"] = c.k2;
+        d["gaussian_K"] = c.gaussian_K;
+        d["mean_H"] = c.mean_H;
+        d["d1"] = std::array<double, 3>{c.d1[0], c.d1[1], c.d1[2]};
+        d["d2"] = std::array<double, 3>{c.d2[0], c.d2[1], c.d2[2]};
+        d["has_asymptotic"] = c.has_asymptotic;
+        d["asym1"] = std::array<double, 3>{c.asym1[0], c.asym1[1], c.asym1[2]};
+        d["asym2"] = std::array<double, 3>{c.asym2[0], c.asym2[1], c.asym2[2]};
+        return d;
+    }, "preset_name"_a, "preset_params"_a = nb::dict(), "u"_a = 0.5, "v"_a = 0.5,
+       "Evaluate exact 1st/2nd fundamental form curvatures and principal/asymptotic directions.");
 }

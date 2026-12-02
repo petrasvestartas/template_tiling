@@ -2,6 +2,7 @@
 #include "exporters.hpp"
 #include "polibrick.hpp"
 #include "polyhedron.hpp"
+#include "sota_tiling.hpp"
 #include "stereotomy_types.hpp"
 #include "vault_factories.hpp"
 
@@ -334,6 +335,61 @@ void test_exporters() {
               << "B, DEM=" << std::filesystem::file_size(p_dem) << "B)\n";
 }
 
+void test_sota_curved_tiling_family() {
+    std::cout << "[7/7] Testing SOTA curved-surface stereotomy (Curvature, Voussoirs, Abeille, Chebyshev, Hexagonal, Audit)...\n";
+
+    // 1. Exact analytical Gaussian curvature K verification on dome (K = +1/R^2) and hypar (K < 0)
+    const auto dome = make_hemispherical_dome(2.4, 15.0, 75.0);
+    const auto c_dome = surface_curvature_at(dome, 0.5, 0.5);
+    const double expected_K = 1.0 / (2.4 * 2.4);
+    check(std::abs(c_dome.gaussian_K - expected_K) < 0.02,
+          "Dome Gaussian K mismatch: got " + std::to_string(c_dome.gaussian_K) + " vs " + std::to_string(expected_K));
+
+    const auto hypar = make_hypar_saddle(1.4, 1.4, 0.65, 0.85);
+    const auto c_hypar = surface_curvature_at(hypar, 0.5, 0.5);
+    check(c_hypar.gaussian_K < -0.1 && c_hypar.has_asymptotic, "Hypar must have K < 0 and real asymptotic directions");
+
+    // 2. SOTA 1: Tapered cut-stone voussoirs on catenary sail vault (Rippmann & Block 2018)
+    const auto sail = make_sail_vault(3.4, 3.0, 1.25);
+    auto [vous, vrep] = tile_voussoirs(sail, 10, 10, 0.12, 0.002, 0.5, false, true);
+    check(vous.size() > 70 && vrep.remaining_collisions == 0, "Sail vault voussoirs failed");
+    const auto vaudit = audit_tiling_precision(sail, vous, true);
+    check(vaudit.collisions == 0 && vaudit.bedding_p95_mm < 15.0, "Voussoir precision audit failed");
+
+    // 3. SOTA 2: Curved Abeille topological interlocking on barrel & sail vault (Wang & Pauly 2019)
+    const auto barrel = make_barrel_vault(2.6, 0.85, 2.8);
+    auto [abe, arep] = tile_abeille(barrel, 8, 8, 0.09, 18.0, 0.002, true);
+    check(abe.size() >= 60 && arep.remaining_collisions == 0, "Abeille interlocking failed");
+
+    // 4. SOTA 3: Equal-edge-length discrete Chebyshev net on freeform dome (Garg 2014 / Adiels 2021)
+    const auto free_dome = make_freeform_dome(3.2, 2.8, 1.25);
+    auto [cheb, crep] = tile_chebyshev(free_dome, 0.24, 0.035, 0.008, {0.5, 0.5}, 45.0, 7);
+    check(cheb.size() > 25 && crep.remaining_collisions == 0, "Chebyshev net tiling failed");
+    check(crep.max_edge_error_mm < 6.0, "Chebyshev edge-length error too large: " + std::to_string(crep.max_edge_error_mm));
+
+    // 5. SOTA 4: Curved hexagonal / Lloyd-relaxed Voronoi masonry on wave shell (Panozzo & Block 2013)
+    const auto wave = make_wave_shell(3.6, 2.6, 0.42, 0.65);
+    auto [hex, hrep] = tile_hexagonal(wave, 0.16, 0.045, 0.008, 4);
+    check(hex.size() > 50 && hrep.remaining_collisions == 0, "Hexagonal Voronoi masonry failed");
+
+    // 6. SOTA 5: Asymptotic curves on hypar saddle -> PoliBrick tiling (Schling 2018 / Pottmann 2008)
+    auto acrvs = trace_curvature_curves(hypar, "asymptotic_1", 0.16, 80);
+    check(acrvs.size() >= 5, "Asymptotic curve tracing produced too few curves");
+    std::unordered_map<std::string, BrickData> lib;
+    lib["A"] = BrickData{"A", 0.22, 0.11, 0.035, 0.010};
+    auto ab_raw = Solver::solve(acrvs, {"A"}, lib, 0, 0.0, {0.0, 0.115});
+    ab_raw = Cutter::cut_borders(ab_raw, hypar.boundary_planes, 0.0, 0.08);
+    auto [ab_res, ab_rep] = CullIntersection::resolve(ab_raw, "bisect", -1.0, true, 0.10);
+    check(ab_res.size() > 40 && ab_rep.remaining_collisions == 0, "Asymptotic-curve tiling failed");
+
+    std::cout << "  OK (K_dome=" << c_dome.gaussian_K
+              << ", Voussoirs=" << vous.size() << " [bed_p95=" << vaudit.bedding_p95_mm << "mm]"
+              << ", Abeille=" << abe.size()
+              << ", Chebyshev=" << cheb.size() << " [edge_err=" << crep.max_edge_error_mm << "mm, shear=" << crep.min_shear_deg << ".." << crep.max_shear_deg << "deg]"
+              << ", Hexagonal=" << hex.size()
+              << ", Asymptotic=" << ab_res.size() << ", ALL 0 collisions)\n";
+}
+
 } // namespace
 
 int main() {
@@ -344,6 +400,7 @@ int main() {
         test_brick_pattern_2017();
         test_10k_rtree_scalability();
         test_exporters();
+        test_sota_curved_tiling_family();
         std::cout << "\nALL C++23 LAIKA STEREOTOMY TESTS PASSED!\n";
         return 0;
     } catch (const std::exception& ex) {

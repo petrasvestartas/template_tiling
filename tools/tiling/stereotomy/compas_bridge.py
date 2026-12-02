@@ -29,7 +29,10 @@ from compas.geometry import Plane, Point, Polyline, Vector
 from .cpp_ext import load_stereotomy_cpp
 
 BondType = Literal["single", "line", "stack", "stretcher", "flemish", "herringbone"]
-CourseType = Literal["parallel", "diagonal", "rhombus", "helicoidal"]
+CourseType = Literal[
+    "parallel", "diagonal", "rhombus", "helicoidal",
+    "principal_1", "principal_2", "asymptotic_1", "asymptotic_2",
+]
 CullMode = Literal["bisect", "priority", "none"]
 SurfaceInput = Union[str, Any]
 
@@ -721,3 +724,138 @@ def surface_mesh(preset: str, *, nu: int = 25, nv: int = 25, **params: Any) -> l
         ]
         meshes.append(m)
     return meshes
+
+
+# ---------------------------------------------------------------------------
+# Tier 3 — SOTA Stereotomy Family (Voussoirs, Abeille, Chebyshev, Hexagonal)
+# ---------------------------------------------------------------------------
+
+
+def _run_sota(
+    surface: SurfaceInput,
+    method: str,
+    opts: dict[str, Any],
+    planes: Optional[Sequence[Any]] = None,
+    preset_params: Optional[dict[str, Any]] = None,
+) -> TilingResult:
+    cpp = load_stereotomy_cpp()
+    if isinstance(surface, str):
+        return _wrap(cpp.sota_tile_preset(surface, dict(preset_params or {}), method, opts))
+    return _wrap(cpp.sota_tile_nurbs(**_surface_to_cpp_args(surface, planes=planes), method=method, opts=opts))
+
+
+def tile_voussoirs(
+    surface: SurfaceInput,
+    *,
+    nu: int = 12,
+    nv: int = 14,
+    thickness: float = 0.12,
+    mortar: float = 0.002,
+    stagger: float = 0.5,
+    closed_u: bool = False,
+    z_centered: bool = True,
+    planes: Optional[Sequence[Any]] = None,
+    preset_params: Optional[dict[str, Any]] = None,
+) -> TilingResult:
+    """Generate tapered, planar-faced cut-stone voussoirs (Rippmann & Block 2018 / Armadillo Vault)."""
+    return _run_sota(
+        surface,
+        "voussoirs",
+        dict(nu=nu, nv=nv, thickness=thickness, mortar=mortar, stagger=stagger, closed_u=closed_u, z_centered=z_centered),
+        planes=planes,
+        preset_params=preset_params,
+    )
+
+
+def tile_abeille(
+    surface: SurfaceInput,
+    *,
+    nu: int = 10,
+    nv: int = 10,
+    thickness: float = 0.09,
+    tilt: float = 18.0,
+    mortar: float = 0.002,
+    z_centered: bool = True,
+    planes: Optional[Sequence[Any]] = None,
+    preset_params: Optional[dict[str, Any]] = None,
+) -> TilingResult:
+    """Generate curved Abeille topological interlocking blocks (Abeille 1699 / Wang & Pauly 2019)."""
+    return _run_sota(
+        surface,
+        "abeille",
+        dict(nu=nu, nv=nv, thickness=thickness, tilt_deg=tilt, mortar=mortar, z_centered=z_centered),
+        planes=planes,
+        preset_params=preset_params,
+    )
+
+
+def tile_chebyshev(
+    surface: SurfaceInput,
+    *,
+    edge_length: float = 0.22,
+    thickness: float = 0.035,
+    mortar: float = 0.008,
+    start_uv: Tuple[float, float] = (0.5, 0.5),
+    yaw: float = 45.0,
+    max_steps: int = 12,
+    planes: Optional[Sequence[Any]] = None,
+    preset_params: Optional[dict[str, Any]] = None,
+) -> TilingResult:
+    """Generate an equal-edge-length discrete Chebyshev net tiling (Garg et al. 2014 / Adiels & Williams 2021)."""
+    return _run_sota(
+        surface,
+        "chebyshev",
+        dict(
+            edge_length=edge_length,
+            thickness=thickness,
+            mortar=mortar,
+            start_uv=(float(start_uv[0]), float(start_uv[1])),
+            yaw_deg=yaw,
+            max_steps=max_steps,
+        ),
+        planes=planes,
+        preset_params=preset_params,
+    )
+
+
+def tile_hexagonal(
+    surface: SurfaceInput,
+    *,
+    radius: float = 0.14,
+    thickness: float = 0.045,
+    mortar: float = 0.008,
+    lloyd_iters: int = 4,
+    planes: Optional[Sequence[Any]] = None,
+    preset_params: Optional[dict[str, Any]] = None,
+) -> TilingResult:
+    """Generate curved hexagonal / Lloyd-relaxed Voronoi masonry (Panozzo, Block & Sorkine-Hornung 2013)."""
+    return _run_sota(
+        surface,
+        "hexagonal",
+        dict(cell_radius=radius, thickness=thickness, mortar=mortar, lloyd_iters=lloyd_iters),
+        planes=planes,
+        preset_params=preset_params,
+    )
+
+
+def audit_tiling(
+    surface: SurfaceInput,
+    result_or_bricks: Union[TilingResult, Sequence[Mesh]],
+    *,
+    z_centered: bool = True,
+    k_set_tol: float = 0.002,
+    preset_params: Optional[dict[str, Any]] = None,
+) -> dict[str, Any]:
+    """Audit bedding error (mm), cut fraction, K-set unique tile count, and R-tree collisions."""
+    cpp = load_stereotomy_cpp()
+    raw = result_or_bricks._raw_bricks if isinstance(result_or_bricks, TilingResult) else _meshes_to_raw(result_or_bricks)
+    if isinstance(surface, str):
+        return dict(cpp.audit_tiling_preset(surface, dict(preset_params or {}), raw, bool(z_centered), float(k_set_tol)))
+    args = _surface_to_cpp_args(surface)
+    return dict(
+        cpp.audit_tiling_nurbs(
+            args["cvs"], args["nu"], args["nv"], args["deg_u"], args["deg_v"],
+            args["weights"], args["knots_u"], args["knots_v"], args["mults_u"], args["mults_v"],
+            args["flip_normal"], raw, bool(z_centered), float(k_set_tol),
+        )
+    )
