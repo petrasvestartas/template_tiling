@@ -1584,7 +1584,7 @@ std::pair<std::vector<BrickSolid>, MarchingReport> BrickPatternMarcher::herringb
                         {q[0], q[1], q[2], q[3]}, {nrm[0], nrm[1], nrm[2], nrm[3]},
                         dims[2], mortar, z_centered, is_b ? "B" : "A", layer, r, k, patch.boundary_planes
                     )) {
-                    if (blk->volume() >= 0.06 * (2.0 * a) * dims[1] * dims[2]) {
+                    if (blk->volume() >= 0.015 * (2.0 * a) * dims[1] * dims[2]) {
                         if (blk->clipped) ++rep.special_cuts;
                         bricks.push_back(std::move(*blk));
                     }
