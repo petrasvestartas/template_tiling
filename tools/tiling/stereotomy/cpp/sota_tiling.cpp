@@ -856,22 +856,52 @@ std::vector<SurfaceCurve> trace_curvature_curves(
 
     auto field_dir = [&](double u, double v, const Vector& prev_dir) -> std::optional<Vector> {
         const auto ci = surface_curvature_at(patch, u, v);
+        const bool has_prev = vec_len(prev_dir) > 0.5;
+        auto pick_best = [&](const Vector& a, const Vector& b) -> Vector {
+            const Vector cand[4] = {
+                a, Vector(-a[0], -a[1], -a[2]),
+                b, Vector(-b[0], -b[1], -b[2]),
+            };
+            double best = -2.0;
+            Vector out = a;
+            for (const auto& c : cand) {
+                const double dot = vec_dot(c, prev_dir);
+                if (dot > best) {
+                    best = dot;
+                    out = c;
+                }
+            }
+            return out;
+        };
+
         Vector d;
         if (family == "principal_1") {
-            d = ci.d1;
+            if (has_prev && std::abs(ci.k1 - ci.k2) < 0.05 * (std::abs(ci.k1) + std::abs(ci.k2) + 1e-3)) {
+                // Near an umbilic point (k1 ≈ k2), transport smoothly without flipping branch
+                const double p = vec_dot(prev_dir, ci.normal);
+                d = vec_unit(Vector(prev_dir[0] - p * ci.normal[0], prev_dir[1] - p * ci.normal[1], prev_dir[2] - p * ci.normal[2]));
+            } else {
+                d = ci.d1;
+                if (has_prev && vec_dot(d, prev_dir) < 0.0) d = Vector(-d[0], -d[1], -d[2]);
+            }
         } else if (family == "principal_2") {
-            d = ci.d2;
-        } else if (family == "asymptotic_1") {
+            if (has_prev && std::abs(ci.k1 - ci.k2) < 0.05 * (std::abs(ci.k1) + std::abs(ci.k2) + 1e-3)) {
+                const double p = vec_dot(prev_dir, ci.normal);
+                d = vec_unit(Vector(prev_dir[0] - p * ci.normal[0], prev_dir[1] - p * ci.normal[1], prev_dir[2] - p * ci.normal[2]));
+            } else {
+                d = ci.d2;
+                if (has_prev && vec_dot(d, prev_dir) < 0.0) d = Vector(-d[0], -d[1], -d[2]);
+            }
+        } else if (family == "asymptotic_1" || family == "asymptotic_2") {
             if (!ci.has_asymptotic) return std::nullopt;
-            d = ci.asym1;
-        } else if (family == "asymptotic_2") {
-            if (!ci.has_asymptotic) return std::nullopt;
-            d = ci.asym2;
+            if (has_prev) {
+                // Continuous branch tracking: prevents swapping asym1 <-> asym2 when |L| crosses |N|
+                d = pick_best(ci.asym1, ci.asym2);
+            } else {
+                d = (family == "asymptotic_1") ? ci.asym1 : ci.asym2;
+            }
         } else {
             throw std::invalid_argument("Unknown curvature curve family: " + family);
-        }
-        if (vec_len(prev_dir) > 0.5 && vec_dot(d, prev_dir) < 0.0) {
-            d = Vector(-d[0], -d[1], -d[2]);
         }
         return d;
     };
@@ -882,22 +912,29 @@ std::vector<SurfaceCurve> trace_curvature_curves(
     const Vector n_center = patch.normal(um, vm);
     const Vector seed_dir = vec_unit(vec_cross(n_center, *d0_opt));
 
-    // Step seeds outward in both +/- seed_dir at exact `spacing`
-    std::vector<std::pair<double, double>> seeds = {{um, vm}};
+    // Step seeds outward in both +/- seed_dir at exact `spacing`, preserving orientation continuously
+    std::vector<std::tuple<double, double, Vector>> seeds = {{um, vm, *d0_opt}};
     auto march_seeds = [&](Vector dir) {
         double cu = um, cv = vm;
         Point cp = patch.eval(cu, cv);
         Vector cd = dir;
+        Vector prev_field = *d0_opt;
         for (int k = 0; k < 60; ++k) {
             const Point target(cp[0] + spacing * cd[0], cp[1] + spacing * cd[1], cp[2] + spacing * cd[2]);
             auto [un, vn, pn] = patch.closest_uv(target, std::make_pair(cu, cv));
             if (vec_len(pn - cp) < 0.45 * spacing || !patch.is_inside(un, vn, 1e-4)) break;
             if (un <= u0 + 1e-4 || un >= u1 - 1e-4 || vn <= v0 + 1e-4 || vn >= v1 - 1e-4) break;
-            cd = vec_unit(pn - cp);
+            auto f_here = field_dir(un, vn, prev_field);
+            if (!f_here.has_value()) break;
+            const Vector n_here = patch.normal(un, vn);
+            Vector next_cd = vec_unit(vec_cross(n_here, *f_here));
+            if (vec_dot(next_cd, cd) < 0.0) next_cd = Vector(-next_cd[0], -next_cd[1], -next_cd[2]);
+            cd = next_cd;
+            prev_field = *f_here;
             cu = un;
             cv = vn;
             cp = pn;
-            seeds.emplace_back(cu, cv);
+            seeds.emplace_back(cu, cv, *f_here);
         }
     };
     march_seeds(seed_dir);
@@ -909,13 +946,10 @@ std::vector<SurfaceCurve> trace_curvature_curves(
     std::vector<SurfaceCurve> curves;
     int cidx = 0;
 
-    for (const auto& sd : seeds) {
-        const auto init_d = field_dir(sd.first, sd.second, *d0_opt);
-        if (!init_d.has_value()) continue;
-
+    for (const auto& [su_s, sv_s, init_d] : seeds) {
         auto integrate = [&](Vector start_d) -> std::vector<std::pair<double, double>> {
             std::vector<std::pair<double, double>> pts;
-            double u = sd.first, v = sd.second;
+            double u = su_s, v = sv_s;
             Vector cur_d = start_d;
             for (int st = 0; st < max_half; ++st) {
                 auto vel = [&](double uu, double vv, const Vector& hint) -> std::optional<std::pair<double, double>> {
@@ -949,10 +983,10 @@ std::vector<SurfaceCurve> trace_curvature_curves(
             return pts;
         };
 
-        auto back = integrate(Vector(-(*init_d)[0], -(*init_d)[1], -(*init_d)[2]));
-        auto fwd = integrate(*init_d);
+        auto back = integrate(Vector(-init_d[0], -init_d[1], -init_d[2]));
+        auto fwd = integrate(init_d);
         std::reverse(back.begin(), back.end());
-        back.push_back(sd);
+        back.emplace_back(su_s, sv_s);
         back.insert(back.end(), fwd.begin(), fwd.end());
         if (back.size() >= 3) {
             if (auto crv = make_laika_surface_curve(patch, back, cidx++)) {
