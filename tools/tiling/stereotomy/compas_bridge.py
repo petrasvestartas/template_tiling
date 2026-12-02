@@ -1,16 +1,26 @@
-"""COMPAS bridge wrapping the C++23 Laika-kernel `_stereotomy_cpp` nanobind entry functions.
+"""COMPAS-style API for C++23 masonry stereotomy backed by the Laika geometry kernel.
 
-All heavy geometry operations (NURBS evaluation, B-spline curve fitting, Laika SpatialRTree
-broad-phase culling, exact 3D convex half-space clipping, PoliBrick Figs. 3-7 bisect cutting,
-and Rajabzadeh & Sassone 2017 Table 1 tangent-plane marching) execute in C++23 on `laika_cpp`.
-This module converts seamlessly between COMPAS objects (`NurbsSurface`, `Point`, `Plane`,
-`Polyline`, `Mesh`) and the simple nanobind entry functions.
+Organizes masonry tiling into a clean family from simple to complex:
+
+* **Tier 1 — Direct Surface Marching** (decompiled ``Brick Pattern.rhp`` + Rajabzadeh & Sassone 2017):
+  :func:`tile_bond` (``"single"``, ``"line"``, ``"stack"``, ``"stretcher"``, ``"flemish"``, ``"herringbone"``)
+  and :func:`tile_chain` (``SmartStain`` waypoint chains) using exact plane-plane intersection transport.
+* **Tier 2 — Curve-Driven Stereotomy** (PoliBrick, Pourfouladi et al. 2025):
+  :func:`tile_courses` supporting parallel, diagonal, rhombus, and helicoidal courses, alphabetic
+  shorthand patterns, 5-DOF brick rotations with ``T/F`` masks, multi-layer offsets, border clipping,
+  and exact Figs. 3-7 bisect or Fig. 2b-e priority intersection culling.
+* **Mesh & Analysis Utilities**:
+  :func:`cull_bricks`, :func:`cut_bricks`, :func:`count_collisions`, :func:`surface_mesh`,
+  and :func:`expand_pattern`.
+
+All heavy geometry operations execute in C++23 via ``_stereotomy_cpp`` (``laika_cpp``) and return
+native :class:`compas.datastructures.Mesh` and :class:`compas.geometry.Polyline` objects.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple, Union
+from typing import Any, Literal, Optional, Sequence, Tuple, Union
 
 import numpy as np
 from compas.datastructures import Mesh
@@ -18,24 +28,179 @@ from compas.geometry import Plane, Point, Polyline, Vector
 
 from .cpp_ext import load_stereotomy_cpp
 
+BondType = Literal["single", "line", "stack", "stretcher", "flemish", "herringbone"]
+CourseType = Literal["parallel", "diagonal", "rhombus", "helicoidal"]
+CullMode = Literal["bisect", "priority", "none"]
+SurfaceInput = Union[str, Any]
+
+
+@dataclass(frozen=True)
+class Brick:
+    """Brick unit dimensions, mortar thickness, and optional PoliBrick 5-DOF local transforms.
+
+    Parameters
+    ----------
+    length : float
+        Brick dimension along the course direction (m).
+    width : float
+        Brick dimension across the course direction (m).
+    height : float
+        Brick thickness along the surface normal (m).
+    mortar : float
+        Nominal mortar joint clearance (m).
+    alpha, beta, gamma : float
+        Local Euler rotations (deg) about normal ``z``, lateral ``y``, and tangent ``x``.
+    delta, epsilon : float
+        Local lateral ``y`` and tangential ``x`` translations (m).
+    z_offset : float
+        Additional normal offset (m).
+    alpha_mask, beta_mask, gamma_mask, delta_mask, epsilon_mask : str
+        Cyclic ``T``/``F`` application masks (PoliBrick Fig. 10).
+    is_gap : bool
+        If ``True``, advances cursor without placing a solid brick.
+    step : float
+        Explicit arc-length advance along a course (``<= 0`` uses ``length + mortar``).
+    """
+
+    length: float = 0.24
+    width: float = 0.115
+    height: float = 0.025
+    mortar: float = 0.010
+    alpha: float = 0.0
+    beta: float = 0.0
+    gamma: float = 0.0
+    delta: float = 0.0
+    epsilon: float = 0.0
+    z_offset: float = 0.0
+    alpha_mask: str = "T"
+    beta_mask: str = "T"
+    gamma_mask: str = "T"
+    delta_mask: str = "T"
+    epsilon_mask: str = "T"
+    is_gap: bool = False
+    step: float = -1.0
+
+    @property
+    def dims(self) -> Tuple[float, float, float]:
+        """Return ``(length, width, height)`` tuple."""
+        return (float(self.length), float(self.width), float(self.height))
+
+    def to_cpp_dict(self, name: str = "A") -> dict[str, Any]:
+        """Serialize to the dictionary format expected by ``_stereotomy_cpp``."""
+        return {
+            "name": name,
+            "u": float(self.length),
+            "v": float(self.width),
+            "w": float(self.height),
+            "mortar": float(self.mortar),
+            "alpha": float(self.alpha),
+            "beta": float(self.beta),
+            "gamma": float(self.gamma),
+            "delta": float(self.delta),
+            "epsilon": float(self.epsilon),
+            "z_offset": float(self.z_offset),
+            "alpha_pattern": self.alpha_mask,
+            "beta_pattern": self.beta_mask,
+            "gamma_pattern": self.gamma_mask,
+            "delta_pattern": self.delta_mask,
+            "epsilon_pattern": self.epsilon_mask,
+            "is_gap": bool(self.is_gap),
+            "curve_step": float(self.step),
+        }
+
+
+@dataclass(frozen=True)
+class Layer:
+    """One masonry layer specification for multi-layer vaults in :func:`tile_courses`.
+
+    Parameters
+    ----------
+    pattern : str or sequence of str
+        PoliBrick pattern expression(s) cycled per course (e.g. ``"((A*2+B)*5+AA)*2"``).
+    z_offset : float
+        Radial offset along the surface normal (m).
+    stagger : sequence of float
+        Course-by-course starting shifts along arc length (m).
+    index : int
+        Layer identifier stored on emitted brick meshes.
+    tile_to_end : bool
+        Repeat pattern to the end of each course curve.
+    """
+
+    pattern: Union[str, Sequence[str]] = "A"
+    z_offset: float = 0.0
+    stagger: Sequence[float] = (0.0,)
+    index: int = 0
+    tile_to_end: bool = True
+
+    def to_cpp_dict(self) -> dict[str, Any]:
+        """Serialize to the layer dictionary expected by ``_stereotomy_cpp``."""
+        patterns = [self.pattern] if isinstance(self.pattern, str) else list(self.pattern)
+        return {
+            "layer": int(self.index),
+            "z_offset": float(self.z_offset),
+            "patterns": patterns,
+            "stagger_shifts": [float(s) for s in self.stagger],
+            "tile_to_curve_end": bool(self.tile_to_end),
+        }
+
 
 @dataclass
-class CompasTilingResult:
-    """Structured COMPAS result returned by the C++23 Laika stereotomy engine."""
+class TilingResult:
+    """COMPAS-native output of any stereotomy tiling or culling operation.
 
-    brick_meshes: List[Mesh]
-    merged_mesh: Mesh
-    curves: List[Polyline]
-    raw_bricks: List[Dict[str, Any]]
-    report: Dict[str, Any]
+    Attributes
+    ----------
+    bricks : list[:class:`compas.datastructures.Mesh`]
+        Individual watertight brick meshes with metadata in ``mesh.attributes``.
+    mesh : :class:`compas.datastructures.Mesh`
+        Single merged COMPAS mesh containing all bricks.
+    curves : list[:class:`compas.geometry.Polyline`]
+        Base course curves on the surface (empty for curve-free marching bonds).
+    report : dict[str, Any]
+        Diagnostic counts (bricks placed, cuts, pairs checked, remaining collisions).
+    """
+
+    bricks: list[Mesh]
+    mesh: Mesh
+    curves: list[Polyline]
+    report: dict[str, Any]
+    _raw_bricks: list[dict[str, Any]]
+
+    def __len__(self) -> int:
+        return len(self.bricks)
+
+    def count_collisions(self, same_layer: bool = True, tol: float = 1e-4) -> int:
+        """Count colliding brick pairs in O(n log n) via Laika SpatialRTree."""
+        return int(load_stereotomy_cpp().count_collisions(self._raw_bricks, same_layer, float(tol)))
+
+    def cull(self, mode: CullMode = "bisect", mortar: Optional[float] = None) -> TilingResult:
+        """Resolve any remaining collisions among this result's bricks."""
+        return cull_bricks(self.bricks, mode=mode, mortar=mortar)
+
+    def export_obj(self, path: str) -> str:
+        """Export triangulated FEM Wavefront OBJ mesh (PoliBrick Table 5)."""
+        return str(load_stereotomy_cpp().export_fem_obj(self._raw_bricks, str(path)))
+
+    def export_limit_analysis(self, path: str, interface_tol: float = 0.020) -> str:
+        """Export Limit Analysis nodes, elements, and R-tree contact interfaces (PoliBrick Table 5)."""
+        return str(load_stereotomy_cpp().export_limit_analysis(self._raw_bricks, str(path), float(interface_tol)))
+
+    def export_dem(self, path: str) -> str:
+        """Export 3DEC-compatible DEM rigid blocks (PoliBrick Table 5)."""
+        return str(load_stereotomy_cpp().export_dem(self._raw_bricks, str(path)))
 
 
-def _extract_knots_and_mults(knotvector: Sequence[float], tol: float = 1e-10) -> Tuple[List[float], List[int]]:
-    """Convert a full non-decreasing knot vector into (distinct_knots, multiplicities)."""
+# ---------------------------------------------------------------------------
+# Internal COMPAS <-> _stereotomy_cpp marshalling helpers
+# ---------------------------------------------------------------------------
+
+
+def _knots_and_mults(knotvector: Optional[Sequence[float]], tol: float = 1e-10) -> Tuple[list[float], list[int]]:
     if knotvector is None or len(knotvector) == 0:
         return [], []
-    knots: List[float] = [float(knotvector[0])]
-    mults: List[int] = [1]
+    knots = [float(knotvector[0])]
+    mults = [1]
     for k in knotvector[1:]:
         kf = float(k)
         if abs(kf - knots[-1]) <= tol:
@@ -46,202 +211,170 @@ def _extract_knots_and_mults(knotvector: Sequence[float], tol: float = 1e-10) ->
     return knots, mults
 
 
-def compas_planes_to_cpp(
-    planes: Optional[Sequence[Union[Plane, Tuple[Sequence[float], Sequence[float]], Dict[str, Any]]]]
-) -> List[Dict[str, List[float]]]:
-    """Convert COMPAS `Plane` objects or `(origin, normal)` pairs to C++ boundary plane dicts."""
+def _planes_to_cpp(planes: Optional[Sequence[Any]]) -> list[dict[str, list[float]]]:
     if not planes:
         return []
-    out: List[Dict[str, List[float]]] = []
+    out: list[dict[str, list[float]]] = []
     for pl in planes:
         if isinstance(pl, Plane):
-            out.append(
-                {
-                    "origin": [float(pl.point.x), float(pl.point.y), float(pl.point.z)],
-                    "outward_normal": [float(pl.normal.x), float(pl.normal.y), float(pl.normal.z)],
-                }
-            )
+            out.append({"origin": list(pl.point), "outward_normal": list(pl.normal)})
         elif isinstance(pl, dict):
-            out.append(
-                {
-                    "origin": [float(v) for v in pl["origin"]],
-                    "outward_normal": [float(v) for v in pl["outward_normal"]],
-                }
-            )
+            out.append({"origin": [float(v) for v in pl["origin"]], "outward_normal": [float(v) for v in pl["outward_normal"]]})
         else:
             origin, normal = pl
-            out.append(
-                {
-                    "origin": [float(v) for v in origin],
-                    "outward_normal": [float(v) for v in normal],
-                }
-            )
+            out.append({"origin": [float(v) for v in origin], "outward_normal": [float(v) for v in normal]})
     return out
 
 
-def compas_nurbs_to_cpp_args(
+def _surface_to_cpp_args(
     surface: Any,
     flip_normal: bool = False,
-    boundary_planes: Optional[Sequence[Any]] = None,
-) -> Dict[str, Any]:
-    """Extract Laika-compatible NURBS arguments from a COMPAS `NurbsSurface`, our `NURBSSurface`,
-    or a 2D grid of `compas.geometry.Point` / `(x, y, z)` control points.
+    planes: Optional[Sequence[Any]] = None,
+) -> dict[str, Any]:
+    """Extract NURBS control grid, weights, knots, and boundary planes from COMPAS/native surfaces."""
+    cvs: list[list[float]] = []
+    weights: list[float] = []
+    knots_u: list[float] = []
+    knots_v: list[float] = []
+    mults_u: list[int] = []
+    mults_v: list[int] = []
+    inferred_planes = list(planes) if planes is not None else []
 
-    Supports:
-      * `compas.geometry.NurbsSurface` (e.g. `compas_occ` / `compas_rhino` / duck-typed)
-      * `tools.tiling.stereotomy.nurbs.NURBSSurface`
-      * A 2D list/array of control points `pts[iu][iv]` (clamped bicubic by default)
-    """
-    cvs_flat: List[List[float]] = []
-    weights_flat: List[float] = []
-    knots_u: List[float] = []
-    knots_v: List[float] = []
-    mults_u: List[int] = []
-    mults_v: List[int] = []
-    deg_u = 3
-    deg_v = 3
-    nu = 0
-    nv = 0
-    inferred_planes = list(boundary_planes) if boundary_planes is not None else []
-
-    if hasattr(surface, "ctrl") and hasattr(surface, "degree_u") and hasattr(surface, "degree_v"):
-        # Our native stereotomy.nurbs.NURBSSurface (shape: (nu, nv, 3))
+    if hasattr(surface, "ctrl") and hasattr(surface, "degree_u"):
         cp = np.asarray(surface.ctrl, dtype=float)
         nu, nv = int(cp.shape[0]), int(cp.shape[1])
         deg_u, deg_v = int(surface.degree_u), int(surface.degree_v)
-        for iu in range(nu):
-            for iv in range(nv):
-                cvs_flat.append([float(cp[iu, iv, 0]), float(cp[iu, iv, 1]), float(cp[iu, iv, 2])])
+        cvs = [[float(cp[i, j, 0]), float(cp[i, j, 1]), float(cp[i, j, 2])] for i in range(nu) for j in range(nv)]
         if getattr(surface, "weights", None) is not None:
             w = np.asarray(surface.weights, dtype=float)
-            for iu in range(nu):
-                for iv in range(nv):
-                    weights_flat.append(float(w[iu, iv]))
-        if getattr(surface, "knots_u", None) is not None:
-            knots_u, mults_u = _extract_knots_and_mults(surface.knots_u)
-        if getattr(surface, "knots_v", None) is not None:
-            knots_v, mults_v = _extract_knots_and_mults(surface.knots_v)
+            weights = [float(w[i, j]) for i in range(nu) for j in range(nv)]
+        knots_u, mults_u = _knots_and_mults(getattr(surface, "knots_u", None))
+        knots_v, mults_v = _knots_and_mults(getattr(surface, "knots_v", None))
         if not inferred_planes and getattr(surface, "boundary_planes", None):
             inferred_planes = list(surface.boundary_planes)
         flip_normal = bool(flip_normal or getattr(surface, "flip_normal", False))
-
     elif hasattr(surface, "points") and (hasattr(surface, "degree_u") or hasattr(surface, "u_degree")):
-        # COMPAS 2.x NurbsSurface (points is 2D grid indexed [iu][iv] or [iv][iu]; COMPAS uses [iu][iv])
         pts = surface.points
-        nu = len(pts)
-        nv = len(pts[0])
+        nu, nv = len(pts), len(pts[0])
         deg_u = int(getattr(surface, "degree_u", getattr(surface, "u_degree", min(3, nu - 1))))
         deg_v = int(getattr(surface, "degree_v", getattr(surface, "v_degree", min(3, nv - 1))))
-        for iu in range(nu):
-            for iv in range(nv):
-                p = pts[iu][iv]
-                cvs_flat.append([float(p[0]), float(p[1]), float(p[2])])
-        w_attr = getattr(surface, "weights", None)
-        if w_attr is not None:
-            for iu in range(nu):
-                for iv in range(nv):
-                    weights_flat.append(float(w_attr[iu][iv]))
-        ku_attr = getattr(surface, "knots_u", getattr(surface, "u_knots", None))
-        kv_attr = getattr(surface, "knots_v", getattr(surface, "v_knots", None))
-        mu_attr = getattr(surface, "mults_u", getattr(surface, "u_mults", None))
-        mv_attr = getattr(surface, "mults_v", getattr(surface, "v_mults", None))
-        if ku_attr is not None and mu_attr is not None:
-            knots_u = [float(k) for k in ku_attr]
-            mults_u = [int(m) for m in mu_attr]
-        elif getattr(surface, "knotvector_u", None) is not None:
-            knots_u, mults_u = _extract_knots_and_mults(surface.knotvector_u)
-        if kv_attr is not None and mv_attr is not None:
-            knots_v = [float(k) for k in kv_attr]
-            mults_v = [int(m) for m in mv_attr]
-        elif getattr(surface, "knotvector_v", None) is not None:
-            knots_v, mults_v = _extract_knots_and_mults(surface.knotvector_v)
-
+        cvs = [[float(pts[i][j][0]), float(pts[i][j][1]), float(pts[i][j][2])] for i in range(nu) for j in range(nv)]
+        if getattr(surface, "weights", None) is not None:
+            weights = [float(surface.weights[i][j]) for i in range(nu) for j in range(nv)]
+        ku = getattr(surface, "knots_u", getattr(surface, "u_knots", None))
+        mu = getattr(surface, "mults_u", getattr(surface, "u_mults", None))
+        kv = getattr(surface, "knots_v", getattr(surface, "v_knots", None))
+        mv = getattr(surface, "mults_v", getattr(surface, "v_mults", None))
+        if ku is not None and mu is not None:
+            knots_u, mults_u = [float(k) for k in ku], [int(m) for m in mu]
+        else:
+            knots_u, mults_u = _knots_and_mults(getattr(surface, "knotvector_u", None))
+        if kv is not None and mv is not None:
+            knots_v, mults_v = [float(k) for k in kv], [int(m) for m in mv]
+        else:
+            knots_v, mults_v = _knots_and_mults(getattr(surface, "knotvector_v", None))
     else:
-        # Plain 2D grid of COMPAS Points or (x, y, z) coordinates
         grid = list(surface)
-        nu = len(grid)
-        nv = len(grid[0])
-        deg_u = min(3, nu - 1)
-        deg_v = min(3, nv - 1)
-        for iu in range(nu):
-            for iv in range(nv):
-                p = grid[iu][iv]
-                cvs_flat.append([float(p[0]), float(p[1]), float(p[2])])
+        nu, nv = len(grid), len(grid[0])
+        deg_u, deg_v = min(3, nu - 1), min(3, nv - 1)
+        cvs = [[float(grid[i][j][0]), float(grid[i][j][1]), float(grid[i][j][2])] for i in range(nu) for j in range(nv)]
 
     return {
-        "cvs": cvs_flat,
+        "cvs": cvs,
         "nu": nu,
         "nv": nv,
         "deg_u": deg_u,
         "deg_v": deg_v,
-        "weights": weights_flat,
+        "weights": weights,
         "knots_u": knots_u,
         "knots_v": knots_v,
         "mults_u": mults_u,
         "mults_v": mults_v,
         "flip_normal": bool(flip_normal),
-        "boundary_planes": compas_planes_to_cpp(inferred_planes),
+        "boundary_planes": _planes_to_cpp(inferred_planes),
     }
 
 
-def brick_dict_to_compas_mesh(brick: Dict[str, Any]) -> Mesh:
-    """Convert a single C++ brick dictionary into a `compas.datastructures.Mesh` with metadata."""
-    mesh = Mesh.from_vertices_and_faces(brick["vertices"], brick["faces"])
+def _normalize_library(bricks: Optional[Union[Brick, dict[str, Any]]]) -> dict[str, dict[str, Any]]:
+    if bricks is None:
+        return {"A": Brick().to_cpp_dict("A")}
+    if isinstance(bricks, Brick):
+        return {"A": bricks.to_cpp_dict("A")}
+    out: dict[str, dict[str, Any]] = {}
+    for k, v in bricks.items():
+        if isinstance(v, Brick):
+            out[str(k)] = v.to_cpp_dict(str(k))
+        elif isinstance(v, dict):
+            out[str(k)] = dict(v)
+        else:
+            # Duck-type compatibility with polibrick.BrickData
+            out[str(k)] = Brick(
+                length=getattr(v, "u", 0.25),
+                width=getattr(v, "v", 0.12),
+                height=getattr(v, "w", 0.055),
+                mortar=getattr(v, "mortar", 0.010),
+                alpha=getattr(v, "alpha", 0.0),
+                beta=getattr(v, "beta", 0.0),
+                gamma=getattr(v, "gamma", 0.0),
+                delta=getattr(v, "delta", 0.0),
+                epsilon=getattr(v, "epsilon", 0.0),
+                z_offset=getattr(v, "z_offset", 0.0),
+                alpha_mask=getattr(v, "alpha_pattern", "T"),
+                beta_mask=getattr(v, "beta_pattern", "T"),
+                gamma_mask=getattr(v, "gamma_pattern", "T"),
+                delta_mask=getattr(v, "delta_pattern", "T"),
+                epsilon_mask=getattr(v, "epsilon_pattern", "T"),
+                is_gap=bool(getattr(v, "is_gap", False)),
+                step=float(getattr(v, "curve_step", -1.0) or -1.0),
+            ).to_cpp_dict(str(k))
+    return out
+
+
+def _brick_to_mesh(b: dict[str, Any]) -> Mesh:
+    mesh = Mesh.from_vertices_and_faces(b["vertices"], b["faces"])
     mesh.attributes.update(
         {
-            "brick_type": brick.get("brick_type", "A"),
-            "layer": int(brick.get("layer", 0)),
-            "course_idx": int(brick.get("course_idx", 0)),
-            "brick_idx": int(brick.get("brick_idx", 0)),
-            "clipped": bool(brick.get("clipped", False)),
-            "mortar": float(brick.get("mortar", 0.010)),
-            "dims": list(brick.get("dims", [0.25, 0.12, 0.055])),
-            "surface_normal": Vector(*brick.get("surface_normal", [0.0, 0.0, 1.0])),
-            "volume": float(brick.get("volume", 0.0)),
-            "centroid": Point(*brick.get("centroid", [0.0, 0.0, 0.0])),
+            "brick_type": b.get("brick_type", "A"),
+            "layer": int(b.get("layer", 0)),
+            "course_idx": int(b.get("course_idx", 0)),
+            "brick_idx": int(b.get("brick_idx", 0)),
+            "clipped": bool(b.get("clipped", False)),
+            "mortar": float(b.get("mortar", 0.010)),
+            "dims": list(b.get("dims", [0.24, 0.115, 0.025])),
+            "surface_normal": Vector(*b.get("surface_normal", [0.0, 0.0, 1.0])),
+            "volume": float(b.get("volume", 0.0)),
+            "centroid": Point(*b.get("centroid", [0.0, 0.0, 0.0])),
         }
     )
     return mesh
 
 
-def bricks_to_compas_meshes(bricks: Sequence[Dict[str, Any]]) -> List[Mesh]:
-    """Convert a list of C++ brick dicts into a list of individual COMPAS `Mesh` objects."""
-    return [brick_dict_to_compas_mesh(b) for b in bricks]
-
-
-def bricks_to_merged_compas_mesh(bricks: Sequence[Dict[str, Any]]) -> Mesh:
-    """Merge all brick polyhedra into a single COMPAS `Mesh` (fast viewer/export representation)."""
-    all_verts: List[List[float]] = []
-    all_faces: List[List[int]] = []
+def _merge_bricks(raw_bricks: Sequence[dict[str, Any]]) -> Mesh:
+    verts: list[list[float]] = []
+    faces: list[list[int]] = []
     offset = 0
-    for b in bricks:
-        verts = b["vertices"]
-        all_verts.extend(verts)
-        for f in b["faces"]:
-            all_faces.append([int(i) + offset for i in f])
-        offset += len(verts)
-    mesh = Mesh.from_vertices_and_faces(all_verts, all_faces)
-    mesh.attributes["brick_count"] = len(bricks)
+    for b in raw_bricks:
+        bv = b["vertices"]
+        verts.extend(bv)
+        faces.extend([[int(i) + offset for i in f] for f in b["faces"]])
+        offset += len(bv)
+    mesh = Mesh.from_vertices_and_faces(verts, faces)
+    mesh.attributes["brick_count"] = len(raw_bricks)
     return mesh
 
 
-def compas_meshes_to_brick_dicts(meshes: Sequence[Mesh]) -> List[Dict[str, Any]]:
-    """Convert COMPAS brick `Mesh` objects back into C++ brick dicts for R-tree culling or export."""
-    out: List[Dict[str, Any]] = []
+def _meshes_to_raw(meshes: Sequence[Mesh]) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
     for idx, mesh in enumerate(meshes):
         vkeys = list(mesh.vertices())
-        key_to_idx = {vk: i for i, vk in enumerate(vkeys)}
-        verts = [list(mesh.vertex_coordinates(vk)) for vk in vkeys]
-        faces = [[key_to_idx[vk] for vk in mesh.face_vertices(fk)] for fk in mesh.faces()]
+        idx_of = {vk: i for i, vk in enumerate(vkeys)}
         sn = mesh.attributes.get("surface_normal", [0.0, 0.0, 1.0])
-        if isinstance(sn, Vector):
-            sn = [float(sn.x), float(sn.y), float(sn.z)]
         out.append(
             {
-                "vertices": verts,
-                "faces": faces,
+                "vertices": [list(mesh.vertex_coordinates(vk)) for vk in vkeys],
+                "faces": [[idx_of[vk] for vk in mesh.face_vertices(fk)] for fk in mesh.faces()],
                 "surface_normal": [float(sn[0]), float(sn[1]), float(sn[2])],
-                "dims": [float(v) for v in mesh.attributes.get("dims", [0.25, 0.12, 0.055])],
+                "dims": [float(v) for v in mesh.attributes.get("dims", [0.24, 0.115, 0.025])],
                 "mortar": float(mesh.attributes.get("mortar", 0.010)),
                 "brick_type": str(mesh.attributes.get("brick_type", "A")),
                 "layer": int(mesh.attributes.get("layer", 0)),
@@ -253,262 +386,333 @@ def compas_meshes_to_brick_dicts(meshes: Sequence[Mesh]) -> List[Dict[str, Any]]
     return out
 
 
-def _wrap_result(raw: Dict[str, Any]) -> CompasTilingResult:
-    raw_bricks = raw.get("bricks", [])
-    brick_meshes = bricks_to_compas_meshes(raw_bricks)
-    merged = bricks_to_merged_compas_mesh(raw_bricks)
+def _wrap(raw: dict[str, Any]) -> TilingResult:
+    raw_bricks = list(raw.get("bricks", []))
     curves = [
         Polyline([Point(*p) for p in crv["points"]])
         for crv in raw.get("curves", [])
         if len(crv.get("points", [])) >= 2
     ]
-    return CompasTilingResult(
-        brick_meshes=brick_meshes,
-        merged_mesh=merged,
+    return TilingResult(
+        bricks=[_brick_to_mesh(b) for b in raw_bricks],
+        mesh=_merge_bricks(raw_bricks),
         curves=curves,
-        raw_bricks=raw_bricks,
         report=dict(raw.get("report", {})),
+        _raw_bricks=raw_bricks,
     )
-
-
-def _normalize_brick_library(brick_library: Optional[Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
-    if not brick_library:
-        return {}
-    out: Dict[str, Dict[str, Any]] = {}
-    for k, v in brick_library.items():
-        if isinstance(v, dict):
-            out[str(k)] = dict(v)
-        else:
-            # Support stereotomy.polibrick.BrickData dataclass seamlessly
-            out[str(k)] = {
-                "name": getattr(v, "name", str(k)),
-                "u": float(getattr(v, "u", 0.25)),
-                "v": float(getattr(v, "v", 0.12)),
-                "w": float(getattr(v, "w", 0.055)),
-                "mortar": float(getattr(v, "mortar", 0.010)),
-                "alpha": float(getattr(v, "alpha", 0.0)),
-                "beta": float(getattr(v, "beta", 0.0)),
-                "gamma": float(getattr(v, "gamma", 0.0)),
-                "delta": float(getattr(v, "delta", 0.0)),
-                "epsilon": float(getattr(v, "epsilon", 0.0)),
-                "z_offset": float(getattr(v, "z_offset", 0.0)),
-                "alpha_pattern": str(getattr(v, "alpha_pattern", "T")),
-                "beta_pattern": str(getattr(v, "beta_pattern", "T")),
-                "gamma_pattern": str(getattr(v, "gamma_pattern", "T")),
-                "delta_pattern": str(getattr(v, "delta_pattern", "T")),
-                "epsilon_pattern": str(getattr(v, "epsilon_pattern", "T")),
-                "is_gap": bool(getattr(v, "is_gap", False)),
-                "curve_step": float(getattr(v, "curve_step", -1.0) or -1.0),
-            }
-    return out
 
 
 # ---------------------------------------------------------------------------
-# High-level COMPAS entry functions backed by C++23 Laika kernel
+# Public COMPAS-style functional entry points
 # ---------------------------------------------------------------------------
 
 
-def tile_compas_nurbs_polibrick(
-    surface: Any,
+def expand_pattern(expr: str, repeat: int = 1, suffix: str = "") -> str:
+    """Expand a PoliBrick alphabetic shorthand expression (e.g. ``"((A*2+B)*5+AA)*2"``).
+
+    Parameters
+    ----------
+    expr : str
+        Shorthand pattern grammar string.
+    repeat : int, optional
+        Outer repetition factor.
+    suffix : str, optional
+        Optional shorthand suffix appended after repetition.
+
+    Returns
+    -------
+    str
+        Fully expanded character sequence.
+    """
+    return str(load_stereotomy_cpp().expand_pattern(expr, int(repeat), suffix))
+
+
+def tile_bond(
+    surface: SurfaceInput,
+    bond: BondType = "stretcher",
     *,
-    curve_mode: str = "parallel",
-    curve_params: Optional[Dict[str, Any]] = None,
-    patterns: Sequence[str] = ("A",),
-    brick_library: Optional[Dict[str, Any]] = None,
-    layers_cfg: Optional[Sequence[Dict[str, Any]]] = None,
-    cull_mode: str = "bisect",
-    mortar_clearance: float = -1.0,
-    same_layer_only: bool = True,
-    border_inset: float = 0.0,
-    min_vol_ratio: float = 0.10,
-    z_centered: bool = False,
-    flip_normal: bool = False,
-    boundary_planes: Optional[Sequence[Any]] = None,
-) -> CompasTilingResult:
-    """Run the PoliBrick (2025) 6-component pipeline in C++ (Laika) and return COMPAS Meshes."""
+    brick: Optional[Brick] = None,
+    start_uv: Tuple[float, float] = (0.5, 0.5),
+    yaw: float = 0.0,
+    z_offset: float = 0.0,
+    z_centered: bool = True,
+    auto_cut: bool = True,
+    planes: Optional[Sequence[Any]] = None,
+    preset_params: Optional[dict[str, Any]] = None,
+    **counts: int,
+) -> TilingResult:
+    """Tile a NURBS surface or vault preset with a classic surface-marching bond.
+
+    Implements the decompiled ``Brick Pattern.rhp`` + Rajabzadeh & Sassone (2017) family
+    using exact plane-plane intersection parallel transport and Laika SpatialRTree cutting.
+
+    Parameters
+    ----------
+    surface : str or NURBS surface or 2D grid of Points
+        Preset name (``"barrel"``, ``"dome"``, ``"freeform_dome"``, ``"hypar_saddle"``,
+        ``"skew_arch"``) or a COMPAS/native NURBS surface or control-point grid.
+    bond : {'single', 'line', 'stack', 'stretcher', 'flemish', 'herringbone'}
+        Bond topology to march across the surface.
+    brick : :class:`Brick`, optional
+        Brick dimensions and mortar clearance (defaults to ``0.24 x 0.115 x 0.025 m``, 10 mm joint).
+    start_uv : tuple[float, float], optional
+        Seed parameter ``(u, v)`` on ``[0, 1]^2``.
+    yaw : float, optional
+        Initial in-plane orientation angle in degrees.
+    z_offset : float, optional
+        Normal lift offset from the surface (m).
+    z_centered : bool, optional
+        Center brick thickness on the surface (``True``, matching ``Brick Pattern.rhp``).
+    auto_cut : bool, optional
+        Automatically trim colliding neighbors with ``SpecialBricks`` cutting.
+    planes : sequence of :class:`compas.geometry.Plane`, optional
+        Optional 3D border clipping planes.
+    preset_params : dict, optional
+        Optional geometric parameters when ``surface`` is a preset name.
+    **counts : int
+        Marching extents (e.g. ``courses_pos=6, courses_neg=5, bricks_pos=6, bricks_neg=5``
+        or ``n_rows=8, n_cols=8`` or ``n_forward=10, neighbor_id=1``).
+
+    Returns
+    -------
+    :class:`TilingResult`
+    """
     cpp = load_stereotomy_cpp()
-    srf_args = compas_nurbs_to_cpp_args(surface, flip_normal=flip_normal, boundary_planes=boundary_planes)
-    raw = cpp.polibrick_tile_nurbs(
-        **srf_args,
+    b = brick or Brick()
+    common = dict(
+        mode=bond,
+        start_uv=(float(start_uv[0]), float(start_uv[1])),
+        yaw_deg=float(yaw),
+        brick_dims=b.dims,
+        mortar=float(b.mortar),
+        z_offset=float(z_offset),
+        z_centered=bool(z_centered),
+        counts={k: int(v) for k, v in counts.items()},
+        auto_cut=bool(auto_cut),
+    )
+    if isinstance(surface, str):
+        return _wrap(cpp.brick_pattern_tile_preset(preset_name=surface, preset_params=dict(preset_params or {}), **common))
+    return _wrap(cpp.brick_pattern_tile_nurbs(**_surface_to_cpp_args(surface, planes=planes), **common))
+
+
+def tile_chain(
+    surface: SurfaceInput,
+    points: Sequence[Sequence[float]],
+    *,
+    brick: Optional[Brick] = None,
+    yaw: float = 0.0,
+    z_offset: float = 0.0,
+    z_centered: bool = True,
+    auto_cut: bool = True,
+    planes: Optional[Sequence[Any]] = None,
+    preset_params: Optional[dict[str, Any]] = None,
+) -> TilingResult:
+    """Place a surface-aligned brick chain along arbitrary 3D guide points (decompiled ``SmartStain``).
+
+    Parameters
+    ----------
+    surface : str or NURBS surface or 2D grid of Points
+        Target surface or preset name.
+    points : sequence of :class:`compas.geometry.Point` or ``(x, y, z)``
+        Ordered 3D guide waypoints projected onto the surface.
+    brick : :class:`Brick`, optional
+        Brick dimensions and mortar clearance.
+    yaw : float, optional
+        Initial yaw offset relative to the first guide segment (deg).
+
+    Returns
+    -------
+    :class:`TilingResult`
+    """
+    cpp = load_stereotomy_cpp()
+    b = brick or Brick()
+    pts = [[float(p[0]), float(p[1]), float(p[2])] for p in points]
+    common = dict(
+        mode="chain",
+        yaw_deg=float(yaw),
+        brick_dims=b.dims,
+        mortar=float(b.mortar),
+        z_offset=float(z_offset),
+        z_centered=bool(z_centered),
+        guide_points=pts,
+        auto_cut=bool(auto_cut),
+    )
+    if isinstance(surface, str):
+        return _wrap(cpp.brick_pattern_tile_preset(preset_name=surface, preset_params=dict(preset_params or {}), **common))
+    return _wrap(cpp.brick_pattern_tile_nurbs(**_surface_to_cpp_args(surface, planes=planes), **common))
+
+
+def tile_courses(
+    surface: SurfaceInput,
+    *,
+    pattern: Union[str, Sequence[str]] = "A",
+    bricks: Optional[Union[Brick, dict[str, Any]]] = None,
+    courses: CourseType = "parallel",
+    layers: Optional[Sequence[Layer]] = None,
+    cull: CullMode = "bisect",
+    spacing: Optional[float] = None,
+    direction: str = "v",
+    angle: float = 45.0,
+    skew: float = 32.0,
+    closed: bool = False,
+    border_inset: float = 0.0,
+    z_centered: bool = False,
+    planes: Optional[Sequence[Any]] = None,
+    preset_params: Optional[dict[str, Any]] = None,
+) -> TilingResult:
+    """Tile a NURBS surface or vault preset with curve-driven PoliBrick (2025) stereotomy.
+
+    Parameters
+    ----------
+    surface : str or NURBS surface or 2D grid of Points
+        Preset name (``"barrel"``, ``"cross_vault"``, ``"dome"``, ``"skew_arch"``,
+        ``"freeform_dome"``, ``"hypar_saddle"``) or COMPAS/native NURBS surface.
+    pattern : str or sequence of str, optional
+        Alphabetic shorthand pattern(s) per course (e.g. ``"((A*2+B)*5+AA)*2"``).
+    bricks : :class:`Brick` or dict[str, :class:`Brick`], optional
+        Single brick or character-keyed brick library.
+    courses : {'parallel', 'diagonal', 'rhombus', 'helicoidal'}, optional
+        Base curve family generated by ``CrvOnSrf`` on the Laika NURBS surface.
+    layers : sequence of :class:`Layer`, optional
+        Multi-layer configuration (overrides ``pattern`` when provided).
+    cull : {'bisect', 'priority', 'none'}, optional
+        Intersection resolution strategy (PoliBrick Figs. 2-7).
+    spacing : float, optional
+        Center-to-center course spacing (m); defaults to ``brick.width + brick.mortar``.
+    direction : {'u', 'v'}, optional
+        Iso-parameter direction for ``courses="parallel"``.
+    angle : float, optional
+        Course angle in degrees for ``courses="diagonal"`` or ``"rhombus"``.
+    skew : float, optional
+        Skew angle in degrees for ``courses="helicoidal"``.
+    closed : bool, optional
+        Treat parallel courses as closed loops (e.g. dome rings with distributed seam mortar).
+
+    Returns
+    -------
+    :class:`TilingResult`
+    """
+    cpp = load_stereotomy_cpp()
+    lib = _normalize_library(bricks)
+    first = next(iter(lib.values()))
+    eff_spacing = float(spacing) if spacing is not None else float(first["v"] + first["mortar"])
+
+    curve_mode = "diagonal" if courses == "rhombus" else courses
+    curve_params: dict[str, Any] = {"spacing": eff_spacing}
+    if curve_mode == "parallel":
+        curve_params.update({"direction": direction, "closed": bool(closed), "arclength_spacing": True})
+    elif curve_mode == "diagonal":
+        curve_params.update({"angle_deg": float(angle), "rhombus": courses == "rhombus"})
+    elif curve_mode == "helicoidal":
+        curve_params.update({"skew_deg": float(skew)})
+
+    patterns = [pattern] if isinstance(pattern, str) else list(pattern)
+    layers_cfg = [ly.to_cpp_dict() for ly in layers] if layers else []
+
+    common = dict(
         curve_mode=curve_mode,
-        curve_params=dict(curve_params or {}),
-        patterns=list(patterns),
-        brick_library=_normalize_brick_library(brick_library),
-        layers_cfg=list(layers_cfg or []),
-        cull_mode=cull_mode,
-        mortar_clearance=float(mortar_clearance),
-        same_layer_only=bool(same_layer_only),
+        curve_params=curve_params,
+        patterns=patterns,
+        brick_library=lib,
+        layers_cfg=layers_cfg,
+        cull_mode=cull,
         border_inset=float(border_inset),
-        min_vol_ratio=float(min_vol_ratio),
         z_centered=bool(z_centered),
     )
-    return _wrap_result(raw)
+    if isinstance(surface, str):
+        return _wrap(cpp.polibrick_tile_preset(preset_name=surface, preset_params=dict(preset_params or {}), **common))
+    return _wrap(cpp.polibrick_tile_nurbs(**_surface_to_cpp_args(surface, planes=planes), **common))
 
 
-def tile_preset_polibrick_to_compas(
-    preset_name: str,
+def cull_bricks(
+    bricks: Sequence[Mesh],
     *,
-    preset_params: Optional[Dict[str, Any]] = None,
-    curve_mode: str = "parallel",
-    curve_params: Optional[Dict[str, Any]] = None,
-    patterns: Sequence[str] = ("A",),
-    brick_library: Optional[Dict[str, Any]] = None,
-    layers_cfg: Optional[Sequence[Dict[str, Any]]] = None,
-    cull_mode: str = "bisect",
-    mortar_clearance: float = -1.0,
-    same_layer_only: bool = True,
-    border_inset: float = 0.0,
-    min_vol_ratio: float = 0.10,
-    z_centered: bool = False,
-) -> CompasTilingResult:
-    """Run PoliBrick (2025) on a built-in Laika NURBS preset and return COMPAS Meshes."""
-    cpp = load_stereotomy_cpp()
-    raw = cpp.polibrick_tile_preset(
-        preset_name=preset_name,
-        preset_params=dict(preset_params or {}),
-        curve_mode=curve_mode,
-        curve_params=dict(curve_params or {}),
-        patterns=list(patterns),
-        brick_library=_normalize_brick_library(brick_library),
-        layers_cfg=list(layers_cfg or []),
-        cull_mode=cull_mode,
-        mortar_clearance=float(mortar_clearance),
-        same_layer_only=bool(same_layer_only),
-        border_inset=float(border_inset),
-        min_vol_ratio=float(min_vol_ratio),
-        z_centered=bool(z_centered),
-    )
-    return _wrap_result(raw)
-
-
-def tile_compas_nurbs_brick_pattern(
-    surface: Any,
-    *,
-    mode: str = "stretcher",
-    start_uv: Tuple[float, float] = (0.5, 0.5),
-    yaw_deg: float = 0.0,
-    brick_dims: Tuple[float, float, float] = (0.24, 0.115, 0.025),
-    mortar: float = 0.010,
-    layer: int = 0,
-    z_offset: float = 0.0,
-    counts: Optional[Dict[str, int]] = None,
-    auto_cut: bool = True,
-    border_inset: float = 0.0,
-    min_vol_ratio: float = 0.08,
-    flip_normal: bool = False,
-    boundary_planes: Optional[Sequence[Any]] = None,
-) -> CompasTilingResult:
-    """Run Rajabzadeh & Sassone (2017) geodesic marching in C++ (Laika) and return COMPAS Meshes."""
-    cpp = load_stereotomy_cpp()
-    srf_args = compas_nurbs_to_cpp_args(surface, flip_normal=flip_normal, boundary_planes=boundary_planes)
-    raw = cpp.brick_pattern_tile_nurbs(
-        **srf_args,
-        mode=mode,
-        start_uv=(float(start_uv[0]), float(start_uv[1])),
-        yaw_deg=float(yaw_deg),
-        brick_dims=(float(brick_dims[0]), float(brick_dims[1]), float(brick_dims[2])),
-        mortar=float(mortar),
-        layer=int(layer),
-        z_offset=float(z_offset),
-        counts=dict(counts or {}),
-        auto_cut=bool(auto_cut),
-        border_inset=float(border_inset),
-        min_vol_ratio=float(min_vol_ratio),
-    )
-    return _wrap_result(raw)
-
-
-def tile_preset_brick_pattern_to_compas(
-    preset_name: str,
-    *,
-    preset_params: Optional[Dict[str, Any]] = None,
-    mode: str = "stretcher",
-    start_uv: Tuple[float, float] = (0.5, 0.5),
-    yaw_deg: float = 0.0,
-    brick_dims: Tuple[float, float, float] = (0.24, 0.115, 0.025),
-    mortar: float = 0.010,
-    layer: int = 0,
-    z_offset: float = 0.0,
-    counts: Optional[Dict[str, int]] = None,
-    auto_cut: bool = True,
-    border_inset: float = 0.0,
-    min_vol_ratio: float = 0.08,
-) -> CompasTilingResult:
-    """Run Brick Pattern (2017) on a built-in Laika NURBS preset and return COMPAS Meshes."""
-    cpp = load_stereotomy_cpp()
-    raw = cpp.brick_pattern_tile_preset(
-        preset_name=preset_name,
-        preset_params=dict(preset_params or {}),
-        mode=mode,
-        start_uv=(float(start_uv[0]), float(start_uv[1])),
-        yaw_deg=float(yaw_deg),
-        brick_dims=(float(brick_dims[0]), float(brick_dims[1]), float(brick_dims[2])),
-        mortar=float(mortar),
-        layer=int(layer),
-        z_offset=float(z_offset),
-        counts=dict(counts or {}),
-        auto_cut=bool(auto_cut),
-        border_inset=float(border_inset),
-        min_vol_ratio=float(min_vol_ratio),
-    )
-    return _wrap_result(raw)
-
-
-def cull_compas_bricks(
-    meshes: Sequence[Mesh],
-    *,
-    mode: str = "bisect",
-    mortar_clearance: float = -1.0,
-    same_layer_only: bool = True,
+    mode: Literal["bisect", "priority"] = "bisect",
+    mortar: Optional[float] = None,
+    same_layer: bool = True,
     min_volume_ratio: float = 0.10,
-    max_iters: int = 4,
-) -> CompasTilingResult:
-    """Resolve collisions among COMPAS brick Meshes in C++ (Laika SpatialRTree + exact clipping)."""
+) -> TilingResult:
+    """Resolve 3D collisions among COMPAS brick meshes via Laika SpatialRTree + exact clipping.
+
+    Parameters
+    ----------
+    bricks : sequence of :class:`compas.datastructures.Mesh`
+        Input brick polyhedra.
+    mode : {'bisect', 'priority'}, optional
+        ``"bisect"`` cuts both bricks symmetrically (PoliBrick Figs. 3-7);
+        ``"priority"`` keeps the earlier brick intact and trims the later one (Fig. 2b-e).
+    mortar : float, optional
+        Target mortar clearance (m). Defaults to the average mortar attribute of colliding pairs.
+    same_layer : bool, optional
+        Restrict collision checks to bricks sharing the same ``layer`` attribute.
+    min_volume_ratio : float, optional
+        Discard sliver remnants smaller than this fraction of nominal brick volume.
+
+    Returns
+    -------
+    :class:`TilingResult`
+    """
     cpp = load_stereotomy_cpp()
     raw = cpp.cull_intersections(
-        bricks=compas_meshes_to_brick_dicts(meshes),
+        bricks=_meshes_to_raw(bricks),
         mode=mode,
-        mortar_clearance=float(mortar_clearance),
-        same_layer_only=bool(same_layer_only),
+        mortar_clearance=-1.0 if mortar is None else float(mortar),
+        same_layer_only=bool(same_layer),
         min_volume_ratio=float(min_volume_ratio),
-        max_iters=int(max_iters),
     )
-    return _wrap_result(raw)
+    return _wrap(raw)
 
 
-def count_compas_brick_collisions(
-    meshes: Sequence[Mesh],
+def cut_bricks(
+    bricks: Sequence[Mesh],
+    planes: Sequence[Any],
     *,
-    same_layer_only: bool = True,
-    tol: float = 1e-4,
-) -> int:
-    """Count colliding pairs among COMPAS brick Meshes in O(n log n) via Laika SpatialRTree."""
+    inset: float = 0.0,
+    min_volume_ratio: float = 0.08,
+) -> list[Mesh]:
+    """Clip COMPAS brick meshes against 3D boundary half-space planes (PoliBrick ``Cutter``).
+
+    Parameters
+    ----------
+    bricks : sequence of :class:`compas.datastructures.Mesh`
+        Input brick polyhedra.
+    planes : sequence of :class:`compas.geometry.Plane`
+        Outward-pointing boundary planes; geometry on the positive normal side is discarded.
+    inset : float, optional
+        Additional inward mortar setback (m).
+
+    Returns
+    -------
+    list[:class:`compas.datastructures.Mesh`]
+    """
     cpp = load_stereotomy_cpp()
-    return int(
-        cpp.count_collisions(
-            bricks=compas_meshes_to_brick_dicts(meshes),
-            same_layer_only=bool(same_layer_only),
-            tol=float(tol),
-        )
-    )
+    clipped = cpp.cut_borders(_meshes_to_raw(bricks), _planes_to_cpp(planes), float(inset), float(min_volume_ratio))
+    return [_brick_to_mesh(b) for b in clipped]
 
 
-def sample_preset_surface_to_compas(
-    preset_name: str,
-    *,
-    preset_params: Optional[Dict[str, Any]] = None,
-    nu: int = 25,
-    nv: int = 25,
-) -> List[Mesh]:
-    """Sample a built-in Laika NURBS preset into COMPAS quad `Mesh` objects."""
-    cpp = load_stereotomy_cpp()
-    patches = cpp.sample_preset_surface(
-        preset_name=preset_name,
-        preset_params=dict(preset_params or {}),
-        nu=int(nu),
-        nv=int(nv),
-    )
-    meshes: List[Mesh] = []
+def count_collisions(bricks: Sequence[Mesh], *, same_layer: bool = True, tol: float = 1e-4) -> int:
+    """Count colliding pairs among COMPAS brick meshes in O(n log n) via Laika SpatialRTree."""
+    return int(load_stereotomy_cpp().count_collisions(_meshes_to_raw(bricks), bool(same_layer), float(tol)))
+
+
+def surface_mesh(preset: str, *, nu: int = 25, nv: int = 25, **params: Any) -> list[Mesh]:
+    """Sample a built-in Laika NURBS vault preset into COMPAS quad mesh(es).
+
+    Parameters
+    ----------
+    preset : {'barrel', 'cross_vault', 'dome', 'skew_arch', 'freeform_dome', 'hypar_saddle'}
+        Built-in Laika NURBS vault preset name.
+    nu, nv : int, optional
+        Surface grid resolution.
+    **params : float
+        Preset geometry parameters (e.g. ``span=3.6, rise=1.4``).
+
+    Returns
+    -------
+    list[:class:`compas.datastructures.Mesh`]
+    """
+    patches = load_stereotomy_cpp().sample_preset_surface(preset, dict(params), int(nu), int(nv))
+    meshes: list[Mesh] = []
     for p in patches:
         m = Mesh.from_vertices_and_faces(p["vertices"], p["faces"])
         m.attributes["boundary_planes"] = [

@@ -1,5 +1,6 @@
 #include "brick_pattern.hpp"
 
+#include <algorithm>
 #include <cmath>
 
 namespace stereotomy {
@@ -27,11 +28,10 @@ std::pair<std::optional<BrickSolid>, bool> insert_with_auto_cut(
     SpatialRTree<int, double, 3>& rtree,
     const BrickSolid& candidate,
     double mortar,
-    const std::array<double, 3>& dims,
     bool auto_cut,
     double min_vol_ratio = 0.18
 ) {
-    const double nom_vol = std::max(dims[0] * dims[1] * dims[2], 1e-12);
+    const double nom_vol = candidate.nominal_volume();
     std::optional<BrickSolid> cur = candidate;
     bool was_cut = false;
     const double pad = mortar + 0.002;
@@ -96,6 +96,32 @@ Vector project_direction_to_tangent_plane(const Vector& dir_in, const Vector& n_
     return vec_unit(proj);
 }
 
+Vector transport_direction_plane_intersection(
+    const Vector& prev_ex,
+    const Vector& prev_normal,
+    const Vector& new_normal
+) {
+    // Decompiled Brick Pattern.rhp (StretcherBond/SmartLine lines 331-352) & Fig. 9:
+    // firstPlane = span(prev_ex, prev_normal) -> normal n1 = prev_normal x prev_ex = prev_ey.
+    // secondPlane = new tangent plane -> normal n2 = new_normal.
+    // Intersection line direction = n2 x n1, oriented along prev_ex (zero lateral roll drift).
+    const Vector n_prev = vec_unit(prev_normal);
+    const Vector n_new = vec_unit(new_normal);
+    const Vector prev_ey = vec_cross(n_prev, prev_ex);
+    if (vec_len(prev_ey) < 1e-10) {
+        return project_direction_to_tangent_plane(prev_ex, n_new);
+    }
+    Vector line_dir = vec_cross(vec_unit(prev_ey), n_new);
+    if (vec_len(line_dir) < 1e-9) {
+        return project_direction_to_tangent_plane(prev_ex, n_new);
+    }
+    line_dir = vec_unit(line_dir);
+    if (vec_dot(line_dir, prev_ex) < 0.0) {
+        line_dir = Vector(-line_dir[0], -line_dir[1], -line_dir[2]);
+    }
+    return line_dir;
+}
+
 Xform make_surface_brick_frame(
     const SurfacePatch& patch,
     double u,
@@ -125,47 +151,73 @@ std::optional<std::pair<Xform, std::pair<double, double>>> step_to_neighbor(
     double rel_yaw_deg,
     double z_offset
 ) {
-    const Vector ex = frame_col(prev_frame, 0);
-    const Vector ey = frame_col(prev_frame, 1);
-    const Vector ez = frame_col(prev_frame, 2);
-    const Point org_full = frame_origin(prev_frame);
-    const Point origin(org_full[0] - z_offset * ez[0], org_full[1] - z_offset * ez[1], org_full[2] - z_offset * ez[2]);
+    const Point org = frame_origin(prev_frame);
+    const Vector ex_prev = frame_col(prev_frame, 0);
+    const Vector ey_prev = frame_col(prev_frame, 1);
+    const Vector ez_prev = frame_col(prev_frame, 2);
 
-    const Point target(
-        origin[0] + dx_local * ex[0] + dy_local * ey[0],
-        origin[1] + dx_local * ex[1] + dy_local * ey[1],
-        origin[2] + dx_local * ex[2] + dy_local * ey[2]
+    // Second-order (RK2 midpoint) geodesic surface step:
+    // Step half-way in tangent plane, project onto NURBS surface, transport frame to midpoint,
+    // then complete the second half-step. Eliminates chord shortening on tightly curved domes!
+    const Point mid_target(
+        org[0] + 0.5 * (dx_local * ex_prev[0] + dy_local * ey_prev[0]),
+        org[1] + 0.5 * (dx_local * ex_prev[1] + dy_local * ey_prev[1]),
+        org[2] + 0.5 * (dx_local * ex_prev[2] + dy_local * ey_prev[2])
     );
-    auto [u_new, v_new, p_new] = patch.closest_uv(target, prev_uv);
+    auto [um, vm, p_mid] = patch.closest_uv(mid_target, prev_uv);
+    Point target;
+    std::pair<double, double> hint_uv = prev_uv;
+    if (patch.is_inside(um, vm, 1e-4)) {
+        const Vector n_mid = patch.normal(um, vm);
+        const Vector ex_mid = transport_direction_plane_intersection(ex_prev, ez_prev, n_mid);
+        const Vector ey_mid = vec_unit(vec_cross(n_mid, ex_mid));
+        target = Point(
+            p_mid[0] + 0.5 * (dx_local * ex_mid[0] + dy_local * ey_mid[0]),
+            p_mid[1] + 0.5 * (dx_local * ex_mid[1] + dy_local * ey_mid[1]),
+            p_mid[2] + 0.5 * (dx_local * ex_mid[2] + dy_local * ey_mid[2])
+        );
+        hint_uv = {um, vm};
+    } else {
+        target = Point(
+            org[0] + dx_local * ex_prev[0] + dy_local * ey_prev[0],
+            org[1] + dx_local * ex_prev[1] + dy_local * ey_prev[1],
+            org[2] + dx_local * ex_prev[2] + dy_local * ey_prev[2]
+        );
+    }
+
+    auto [u, v, p_proj] = patch.closest_uv(target, hint_uv);
+
+    const Vector dp = p_proj - org;
+    const double step_dist = vec_len(dp);
+    const double desired = std::hypot(dx_local, dy_local);
+    if (step_dist < 0.25 * desired) {
+        return std::nullopt;
+    }
 
     auto [u0, u1] = patch.domain_u();
     auto [v0, v1] = patch.domain_v();
-    const bool on_edge =
-        (u_new <= u0 + 1e-5 && prev_uv.first <= u0 + 1e-4) ||
-        (u_new >= u1 - 1e-5 && prev_uv.first >= u1 - 1e-4) ||
-        (v_new <= v0 + 1e-5 && prev_uv.second <= v0 + 1e-4) ||
-        (v_new >= v1 - 1e-5 && prev_uv.second >= v1 - 1e-4);
-    if (!patch.is_inside(u_new, v_new, 1e-4)) return std::nullopt;
-    const double target_len = std::hypot(dx_local, dy_local);
-    if (on_edge && vec_len(p_new - origin) < 0.45 * target_len) return std::nullopt;
-
-    // Refine geodesic step length when high curvature foreshortens chord
-    const Vector step_vec = p_new - origin;
-    const double step_len = vec_len(step_vec);
-    if (step_len > 1e-6 && std::abs(step_len - target_len) > 0.03 * target_len) {
-        const double scale = target_len / step_len;
-        const Point refined(
-            origin[0] + step_vec[0] * scale,
-            origin[1] + step_vec[1] * scale,
-            origin[2] + step_vec[2] * scale
-        );
-        std::tie(u_new, v_new, p_new) = patch.closest_uv(refined, std::make_pair(u_new, v_new));
-        if (!patch.is_inside(u_new, v_new, 1e-4)) return std::nullopt;
-        if (vec_len(p_new - origin) < 0.55 * target_len) return std::nullopt;
+    if (!patch.is_inside(u, v, 1e-4)) {
+        return std::nullopt;
     }
 
-    const Xform nf = make_surface_brick_frame(patch, u_new, v_new, ex, rel_yaw_deg, z_offset);
-    return std::make_pair(nf, std::make_pair(u_new, v_new));
+    const bool at_edge = (u <= u0 + 1e-5 || u >= u1 - 1e-5 || v <= v0 + 1e-5 || v >= v1 - 1e-5);
+    if (at_edge && step_dist < 0.65 * desired) {
+        return std::nullopt;
+    }
+
+    // Exact decompiled plane-plane intersection transport onto new tangent plane
+    const Vector n_new = patch.normal(u, v);
+    Vector ex_new = transport_direction_plane_intersection(ex_prev, ez_prev, n_new);
+    if (std::abs(rel_yaw_deg) > 1e-9) {
+        ex_new = vec_unit(rotate_in_plane(ex_new, n_new, rel_yaw_deg));
+    }
+    const Vector ey_new = vec_unit(vec_cross(n_new, ex_new));
+    const Point p_out(
+        p_proj[0] + z_offset * n_new[0],
+        p_proj[1] + z_offset * n_new[1],
+        p_proj[2] + z_offset * n_new[2]
+    );
+    return std::make_pair(Xform::frame_to_world(p_out, ex_new, ey_new, n_new), std::make_pair(u, v));
 }
 
 std::optional<BrickSolid> special_brick_cut(
@@ -174,42 +226,49 @@ std::optional<BrickSolid> special_brick_cut(
     double mortar
 ) {
     const auto sat = sat_penetration(keeper, victim, 0.5 * mortar);
-    if (!sat.hit || sat.penetration < 1e-4) return victim;
+    if (!sat.hit || sat.penetration < 1e-5) {
+        return victim;
+    }
 
+    // Decompiled SpecialBricks.py: select clashing side face of keeper, orthogonalize against victim's
+    // bed normal (straight saw cut through brick thickness), anchor at keeper's face, offset by mortar.
     std::vector<Vector> normals;
     std::vector<Point> centers;
     keeper.face_normals_and_centers(normals, centers);
 
+    const Point ck = keeper.centroid();
+    const Point cv = victim.centroid();
+    const Vector to_v = vec_unit(cv - ck);
+    const Vector nk = vec_unit(keeper.surface_normal);
+
     double best_score = -1e30;
-    Vector best_n = sat.axis;
-    Point best_pt = keeper.centroid();
+    Vector best_n = vec_unit(sat.axis);
+    Point best_fc = ck;
     for (size_t i = 0; i < normals.size(); ++i) {
-        if (std::abs(vec_dot(normals[i], keeper.surface_normal)) > 0.72) continue;
-        const double sc = vec_dot(normals[i], sat.axis);
+        if (std::abs(vec_dot(normals[i], nk)) > 0.72) continue; // skip bed/top faces
+        const double sc = vec_dot(normals[i], sat.axis) + 0.35 * vec_dot(normals[i], to_v);
         if (sc > best_score) {
             best_score = sc;
             best_n = normals[i];
-            best_pt = centers[i];
+            best_fc = centers[i];
         }
     }
 
-    // Cutting plane strictly parallel to victim.surface_normal (Rajabzadeh Fig. 10)
-    const Vector n_out = vec_unit(victim.surface_normal);
-    const double pn = vec_dot(best_n, n_out);
-    Vector cut_n(best_n[0] - pn * n_out[0], best_n[1] - pn * n_out[1], best_n[2] - pn * n_out[2]);
+    const Vector nv = vec_unit(victim.surface_normal);
+    const double proj = vec_dot(best_n, nv);
+    Vector cut_n(best_n[0] - proj * nv[0], best_n[1] - proj * nv[1], best_n[2] - proj * nv[2]);
     cut_n = (vec_len(cut_n) > 1e-8) ? vec_unit(cut_n) : vec_unit(best_n);
     if (vec_dot(cut_n, sat.axis) < 0.0) {
         cut_n = Vector(-cut_n[0], -cut_n[1], -cut_n[2]);
     }
+
     double k_max = -1e30;
     for (const auto& v : keeper.vertices) k_max = std::max(k_max, pt_dot(v, cut_n));
-    const double shift = k_max - pt_dot(best_pt, cut_n);
-    const Point anchor(
-        best_pt[0] + (shift + mortar) * cut_n[0],
-        best_pt[1] + (shift + mortar) * cut_n[1],
-        best_pt[2] + (shift + mortar) * cut_n[2]
-    );
-    return clip_brick_halfspace(victim, anchor, Vector(-cut_n[0], -cut_n[1], -cut_n[2]));
+    const double shift = (k_max - pt_dot(best_fc, cut_n)) + mortar;
+    const Point p_cut(best_fc[0] + shift * cut_n[0], best_fc[1] + shift * cut_n[1], best_fc[2] + shift * cut_n[2]);
+
+    // Keep side where (p - p_cut) . cut_n >= 0  <=>  (p - p_cut) . (-cut_n) <= 0
+    return clip_brick_halfspace(victim, p_cut, Vector(-cut_n[0], -cut_n[1], -cut_n[2]));
 }
 
 BrickPatternMarcher::BrickPatternMarcher(
@@ -217,23 +276,43 @@ BrickPatternMarcher::BrickPatternMarcher(
     const std::array<double, 3>& brick_dims,
     double mortar_,
     int layer_,
-    double z_offset_
+    double z_offset_,
+    bool z_centered_
 )
     : patch(patch_),
       dims(brick_dims),
       mortar(mortar_),
       layer(layer_),
       z_offset(z_offset_),
+      z_centered(z_centered_),
       table(neighbor_offset_table(0.5 * brick_dims[0], 0.5 * brick_dims[1], mortar_)) {}
 
-std::vector<BrickSolid> BrickPatternMarcher::brick_line(
+BrickSolid BrickPatternMarcher::single_brick(
+    std::pair<double, double> uv,
+    double yaw_deg,
+    const std::string& brick_type,
+    int course_idx,
+    int brick_idx
+) const {
+    Point p0;
+    Vector eu0, ev0, n0;
+    patch.frame(uv.first, uv.second, p0, eu0, ev0, n0);
+    const Xform f = make_surface_brick_frame(patch, uv.first, uv.second, eu0, yaw_deg, z_offset);
+    return make_box_brick(f, dims, mortar, brick_type, layer, course_idx, brick_idx, frame_col(f, 2), z_centered);
+}
+
+std::pair<std::vector<BrickSolid>, MarchingReport> BrickPatternMarcher::brick_line(
     std::pair<double, double> start_uv,
     double yaw_deg,
     int n_forward,
     int n_backward,
+    int neighbor_id,
     int course_idx,
     bool auto_cut
 ) const {
+    const int nid = std::clamp(neighbor_id, 1, 16) - 1;
+    const int opp_nid = (nid + 8) % 16;
+
     Point p0;
     Vector eu0, ev0, n0;
     patch.frame(start_uv.first, start_uv.second, p0, eu0, ev0, n0);
@@ -241,43 +320,105 @@ std::vector<BrickSolid> BrickPatternMarcher::brick_line(
 
     std::vector<BrickSolid> bricks;
     SpatialRTree<int, double, 3> rtree;
-    auto push_brick = [&](BrickSolid b) {
-        auto [lo, hi] = b.aabb_bounds();
-        rtree.insert(lo.data(), hi.data(), static_cast<int>(bricks.size()));
-        bricks.push_back(std::move(b));
+    MarchingReport rep;
+
+    auto try_add = [&](const BrickSolid& cand) {
+        auto [ok, cut] = insert_with_auto_cut(bricks, rtree, cand, mortar, auto_cut);
+        if (ok.has_value()) {
+            auto [lo, hi] = ok->aabb_bounds();
+            rtree.insert(lo.data(), hi.data(), static_cast<int>(bricks.size()));
+            bricks.push_back(std::move(*ok));
+            if (cut) ++rep.special_cuts;
+        } else {
+            ++rep.culled_overlaps;
+        }
     };
 
-    push_brick(make_box_brick(f0, dims, mortar, "A", layer, course_idx, 0, frame_col(f0, 2)));
+    try_add(make_box_brick(f0, dims, mortar, "A", layer, course_idx, 0, frame_col(f0, 2), z_centered));
 
-    // Forward: neighbor #1 (index 0)
     Xform cf = f0;
     auto cuv = start_uv;
-    for (int k = 1; k < n_forward; ++k) {
-        auto st = step_to_neighbor(patch, cf, cuv, table[0].dx, table[0].dy, 0.0, z_offset);
+    for (int k = 1; k <= n_forward; ++k) {
+        const auto& off = table[static_cast<size_t>(nid)];
+        auto st = step_to_neighbor(patch, cf, cuv, off.dx, off.dy, off.rel_yaw_deg, z_offset);
         if (!st.has_value()) break;
         cf = st->first;
         cuv = st->second;
-        auto cand = make_box_brick(cf, dims, mortar, "A", layer, course_idx, k, frame_col(cf, 2));
-        auto [ok, _] = insert_with_auto_cut(bricks, rtree, cand, mortar, dims, auto_cut);
-        if (ok.has_value()) push_brick(std::move(*ok));
+        try_add(make_box_brick(cf, dims, mortar, "A", layer, course_idx, k, frame_col(cf, 2), z_centered));
     }
 
-    // Backward: neighbor #9 (index 8)
     cf = f0;
     cuv = start_uv;
     for (int k = 1; k <= n_backward; ++k) {
-        auto st = step_to_neighbor(patch, cf, cuv, table[8].dx, table[8].dy, 0.0, z_offset);
+        const auto& off = table[static_cast<size_t>(opp_nid)];
+        auto st = step_to_neighbor(patch, cf, cuv, off.dx, off.dy, off.rel_yaw_deg, z_offset);
         if (!st.has_value()) break;
         cf = st->first;
         cuv = st->second;
-        auto cand = make_box_brick(cf, dims, mortar, "A", layer, course_idx, -k, frame_col(cf, 2));
-        auto [ok, _] = insert_with_auto_cut(bricks, rtree, cand, mortar, dims, auto_cut);
-        if (ok.has_value()) push_brick(std::move(*ok));
+        try_add(make_box_brick(cf, dims, mortar, "A", layer, course_idx, -k, frame_col(cf, 2), z_centered));
     }
-    return bricks;
+
+    rep.placed = static_cast<int>(bricks.size());
+    rep.remaining_collisions = count_collisions_rtree(bricks, true, 1e-4);
+    return {std::move(bricks), rep};
 }
 
-std::pair<std::vector<BrickSolid>, MarchingReport> BrickPatternMarcher::stretcher_bond(
+std::pair<std::vector<BrickSolid>, MarchingReport> BrickPatternMarcher::smart_chain(
+    const std::vector<Point>& guide_points,
+    double yaw_deg,
+    bool auto_cut
+) const {
+    std::vector<BrickSolid> bricks;
+    SpatialRTree<int, double, 3> rtree;
+    MarchingReport rep;
+    if (guide_points.empty()) return {bricks, rep};
+
+    auto try_add = [&](const BrickSolid& cand) {
+        auto [ok, cut] = insert_with_auto_cut(bricks, rtree, cand, mortar, auto_cut);
+        if (ok.has_value()) {
+            auto [lo, hi] = ok->aabb_bounds();
+            rtree.insert(lo.data(), hi.data(), static_cast<int>(bricks.size()));
+            bricks.push_back(std::move(*ok));
+            if (cut) ++rep.special_cuts;
+        } else {
+            ++rep.culled_overlaps;
+        }
+    };
+
+    // SmartStain.py: place first brick on surface closest to guide_points[0], then transport frame
+    // via plane-plane intersection to each subsequent guide point.
+    auto [u0, v0, p0] = patch.closest_uv(guide_points[0]);
+    Vector dir_hint;
+    if (guide_points.size() >= 2) {
+        dir_hint = guide_points[1] - guide_points[0];
+    } else {
+        Point pd;
+        Vector eu, ev, nd;
+        patch.frame(u0, v0, pd, eu, ev, nd);
+        dir_hint = eu;
+    }
+    Xform cf = make_surface_brick_frame(patch, u0, v0, dir_hint, yaw_deg, z_offset);
+    auto cuv = std::make_pair(u0, v0);
+    try_add(make_box_brick(cf, dims, mortar, "A", layer, 0, 0, frame_col(cf, 2), z_centered));
+
+    for (size_t i = 1; i < guide_points.size(); ++i) {
+        auto [ui, vi, pi] = patch.closest_uv(guide_points[i], cuv);
+        if (!patch.is_inside(ui, vi, 1e-4)) continue;
+        const Vector n_new = patch.normal(ui, vi);
+        const Vector ex_new = transport_direction_plane_intersection(frame_col(cf, 0), frame_col(cf, 2), n_new);
+        const Vector ey_new = vec_unit(vec_cross(n_new, ex_new));
+        const Point org(pi[0] + z_offset * n_new[0], pi[1] + z_offset * n_new[1], pi[2] + z_offset * n_new[2]);
+        cf = Xform::frame_to_world(org, ex_new, ey_new, n_new);
+        cuv = {ui, vi};
+        try_add(make_box_brick(cf, dims, mortar, "A", layer, 0, static_cast<int>(i), n_new, z_centered));
+    }
+
+    rep.placed = static_cast<int>(bricks.size());
+    rep.remaining_collisions = count_collisions_rtree(bricks, true, 1e-4);
+    return {std::move(bricks), rep};
+}
+
+std::pair<std::vector<BrickSolid>, MarchingReport> BrickPatternMarcher::stack_bond(
     std::pair<double, double> start_uv,
     double yaw_deg,
     int courses_pos,
@@ -291,39 +432,216 @@ std::pair<std::vector<BrickSolid>, MarchingReport> BrickPatternMarcher::stretche
     patch.frame(start_uv.first, start_uv.second, p0, eu0, ev0, n0);
     const Xform f0 = make_surface_brick_frame(patch, start_uv.first, start_uv.second, eu0, yaw_deg, z_offset);
 
-    struct Seed { int idx; Xform f; std::pair<double, double> uv; };
-    std::vector<Seed> seeds = {{0, f0, start_uv}};
+    struct Cell { int r; int c; Xform f; std::pair<double, double> uv; };
+    std::vector<Cell> row0;
+    row0.push_back({0, 0, f0, start_uv});
 
     Xform cf = f0;
     auto cuv = start_uv;
-    for (int r = 1; r <= courses_pos; ++r) {
-        const auto& nbr = (r % 2 == 1) ? table[2] : table[6]; // #3 and #7
-        auto st = step_to_neighbor(patch, cf, cuv, nbr.dx, nbr.dy, 0.0, z_offset);
+    for (int c = 1; c <= bricks_pos; ++c) {
+        auto st = step_to_neighbor(patch, cf, cuv, table[0].dx, table[0].dy, 0.0, z_offset);
         if (!st.has_value()) break;
         cf = st->first;
         cuv = st->second;
-        seeds.push_back({r, cf, cuv});
+        row0.push_back({0, c, cf, cuv});
     }
-
     cf = f0;
     cuv = start_uv;
-    for (int r = 1; r <= courses_neg; ++r) {
-        const auto& nbr = (r % 2 == 1) ? table[14] : table[10]; // #15 and #11
-        auto st = step_to_neighbor(patch, cf, cuv, nbr.dx, nbr.dy, 0.0, z_offset);
+    for (int c = 1; c <= bricks_neg; ++c) {
+        auto st = step_to_neighbor(patch, cf, cuv, table[8].dx, table[8].dy, 0.0, z_offset);
         if (!st.has_value()) break;
         cf = st->first;
         cuv = st->second;
-        seeds.push_back({-r, cf, cuv});
+        row0.push_back({0, -c, cf, cuv});
     }
-
-    std::sort(seeds.begin(), seeds.end(), [](const Seed& a, const Seed& b) { return a.idx < b.idx; });
 
     std::vector<BrickSolid> bricks;
     SpatialRTree<int, double, 3> rtree;
     MarchingReport rep;
-
     auto try_add = [&](const BrickSolid& cand) {
-        auto [ok, cut] = insert_with_auto_cut(bricks, rtree, cand, mortar, dims, auto_cut);
+        auto [ok, cut] = insert_with_auto_cut(bricks, rtree, cand, mortar, auto_cut);
+        if (ok.has_value()) {
+            auto [lo, hi] = ok->aabb_bounds();
+            rtree.insert(lo.data(), hi.data(), static_cast<int>(bricks.size()));
+            bricks.push_back(std::move(*ok));
+            if (cut) ++rep.special_cuts;
+        } else {
+            ++rep.culled_overlaps;
+        }
+    };
+
+    for (const auto& cell : row0) {
+        try_add(make_box_brick(cell.f, dims, mortar, "A", layer, 0, cell.c, frame_col(cell.f, 2), z_centered));
+        Xform up_f = cell.f;
+        auto up_uv = cell.uv;
+        for (int r = 1; r <= courses_pos; ++r) {
+            auto st = step_to_neighbor(patch, up_f, up_uv, table[4].dx, table[4].dy, 0.0, z_offset);
+            if (!st.has_value()) break;
+            up_f = st->first;
+            up_uv = st->second;
+            try_add(make_box_brick(up_f, dims, mortar, "A", layer, r, cell.c, frame_col(up_f, 2), z_centered));
+        }
+        Xform dn_f = cell.f;
+        auto dn_uv = cell.uv;
+        for (int r = 1; r <= courses_neg; ++r) {
+            auto st = step_to_neighbor(patch, dn_f, dn_uv, table[12].dx, table[12].dy, 0.0, z_offset);
+            if (!st.has_value()) break;
+            dn_f = st->first;
+            dn_uv = st->second;
+            try_add(make_box_brick(dn_f, dims, mortar, "A", layer, -r, cell.c, frame_col(dn_f, 2), z_centered));
+        }
+    }
+
+    rep.placed = static_cast<int>(bricks.size());
+    rep.remaining_collisions = count_collisions_rtree(bricks, true, 1e-4);
+    return {std::move(bricks), rep};
+}
+
+std::pair<std::vector<BrickSolid>, MarchingReport> BrickPatternMarcher::stretcher_bond(
+    std::pair<double, double> start_uv,
+    double yaw_deg,
+    int courses_pos,
+    int courses_neg,
+    int bricks_pos,
+    int bricks_neg,
+    bool auto_cut
+) const {
+    // Decompiled StretcherBond.py topology: build Row 0 along Table #1 / #9, then march EVERY column
+    // locally upward/downward alternating Table #3 (+stagger) and #7 (-stagger) — minimizing curvature drift!
+    Point p0;
+    Vector eu0, ev0, n0;
+    patch.frame(start_uv.first, start_uv.second, p0, eu0, ev0, n0);
+    const Xform f0 = make_surface_brick_frame(patch, start_uv.first, start_uv.second, eu0, yaw_deg, z_offset);
+
+    struct Cell { int c; Xform f; std::pair<double, double> uv; };
+    std::vector<Cell> row0;
+    row0.push_back({0, f0, start_uv});
+
+    Xform cf = f0;
+    auto cuv = start_uv;
+    for (int c = 1; c <= bricks_pos; ++c) {
+        auto st = step_to_neighbor(patch, cf, cuv, table[0].dx, table[0].dy, 0.0, z_offset);
+        if (!st.has_value()) break;
+        cf = st->first;
+        cuv = st->second;
+        row0.push_back({c, cf, cuv});
+    }
+    cf = f0;
+    cuv = start_uv;
+    for (int c = 1; c <= bricks_neg; ++c) {
+        auto st = step_to_neighbor(patch, cf, cuv, table[8].dx, table[8].dy, 0.0, z_offset);
+        if (!st.has_value()) break;
+        cf = st->first;
+        cuv = st->second;
+        row0.push_back({-c, cf, cuv});
+    }
+    std::sort(row0.begin(), row0.end(), [](const Cell& a, const Cell& b) { return a.c < b.c; });
+
+    std::vector<BrickSolid> bricks;
+    SpatialRTree<int, double, 3> rtree;
+    MarchingReport rep;
+    auto try_add = [&](const BrickSolid& cand) {
+        auto [ok, cut] = insert_with_auto_cut(bricks, rtree, cand, mortar, auto_cut);
+        if (ok.has_value()) {
+            auto [lo, hi] = ok->aabb_bounds();
+            rtree.insert(lo.data(), hi.data(), static_cast<int>(bricks.size()));
+            bricks.push_back(std::move(*ok));
+            if (cut) ++rep.special_cuts;
+        } else {
+            ++rep.culled_overlaps;
+        }
+    };
+
+    // Place Row 0 first so base course is completely intact
+    for (const auto& cell : row0) {
+        try_add(make_box_brick(cell.f, dims, mortar, "A", layer, 0, cell.c, frame_col(cell.f, 2), z_centered));
+    }
+
+    // Grow +Y rows: row r steps from row r-1 alternating Table #3 (idx 2) and #7 (idx 6)
+    std::vector<Cell> cur_row = row0;
+    for (int r = 1; r <= courses_pos; ++r) {
+        std::vector<Cell> next_row;
+        const auto& off = (r % 2 == 1) ? table[2] : table[6];
+        const std::string bt = (r % 2 == 0) ? "A" : "B";
+        for (const auto& cell : cur_row) {
+            auto st = step_to_neighbor(patch, cell.f, cell.uv, off.dx, off.dy, 0.0, z_offset);
+            if (!st.has_value()) continue;
+            next_row.push_back({cell.c, st->first, st->second});
+            try_add(make_box_brick(st->first, dims, mortar, bt, layer, r, cell.c, frame_col(st->first, 2), z_centered));
+        }
+        if (next_row.empty()) break;
+        cur_row = std::move(next_row);
+    }
+
+    // Grow -Y rows: alternating Table #15 (idx 14) and #11 (idx 10)
+    cur_row = row0;
+    for (int r = 1; r <= courses_neg; ++r) {
+        std::vector<Cell> next_row;
+        const auto& off = (r % 2 == 1) ? table[14] : table[10];
+        const std::string bt = (r % 2 == 0) ? "A" : "B";
+        for (const auto& cell : cur_row) {
+            auto st = step_to_neighbor(patch, cell.f, cell.uv, off.dx, off.dy, 0.0, z_offset);
+            if (!st.has_value()) continue;
+            next_row.push_back({cell.c, st->first, st->second});
+            try_add(make_box_brick(st->first, dims, mortar, bt, layer, -r, cell.c, frame_col(st->first, 2), z_centered));
+        }
+        if (next_row.empty()) break;
+        cur_row = std::move(next_row);
+    }
+
+    rep.placed = static_cast<int>(bricks.size());
+    rep.remaining_collisions = count_collisions_rtree(bricks, true, 1e-4);
+    return {std::move(bricks), rep};
+}
+
+std::pair<std::vector<BrickSolid>, MarchingReport> BrickPatternMarcher::flemish_bond(
+    std::pair<double, double> start_uv,
+    double yaw_deg,
+    int courses_pos,
+    int courses_neg,
+    int units_pos,
+    int units_neg,
+    bool auto_cut
+) const {
+    // Classic Flemish bond: alternating Stretcher (L x W) and Header (W x W) per course,
+    // shifted by half a Flemish module (0.5*(L + W) + d) on odd courses so headers center over stretchers.
+    const std::array<double, 3> header_dims = {dims[1], dims[1], dims[2]};
+    const double step_sh = 0.5 * (dims[0] + dims[1]) + mortar; // center-to-center stretcher <-> header
+    const double dy_course = dims[1] + mortar;
+
+    Point p0;
+    Vector eu0, ev0, n0;
+    patch.frame(start_uv.first, start_uv.second, p0, eu0, ev0, n0);
+    const Xform f0 = make_surface_brick_frame(patch, start_uv.first, start_uv.second, eu0, yaw_deg, z_offset);
+
+    struct Seed { int r; bool start_header; Xform f; std::pair<double, double> uv; };
+    std::vector<Seed> seeds = {{0, false, f0, start_uv}};
+
+    Xform cf = f0;
+    auto cuv = start_uv;
+    for (int r = 1; r <= courses_pos; ++r) {
+        auto st = step_to_neighbor(patch, cf, cuv, 0.0, dy_course, 0.0, z_offset);
+        if (!st.has_value()) break;
+        cf = st->first;
+        cuv = st->second;
+        seeds.push_back({r, (r % 2) != 0, cf, cuv});
+    }
+    cf = f0;
+    cuv = start_uv;
+    for (int r = 1; r <= courses_neg; ++r) {
+        auto st = step_to_neighbor(patch, cf, cuv, 0.0, -dy_course, 0.0, z_offset);
+        if (!st.has_value()) break;
+        cf = st->first;
+        cuv = st->second;
+        seeds.push_back({-r, (r % 2) != 0, cf, cuv});
+    }
+    std::sort(seeds.begin(), seeds.end(), [](const Seed& a, const Seed& b) { return a.r < b.r; });
+
+    std::vector<BrickSolid> bricks;
+    SpatialRTree<int, double, 3> rtree;
+    MarchingReport rep;
+    auto try_add = [&](const BrickSolid& cand) {
+        auto [ok, cut] = insert_with_auto_cut(bricks, rtree, cand, mortar, auto_cut);
         if (ok.has_value()) {
             auto [lo, hi] = ok->aabb_bounds();
             rtree.insert(lo.data(), hi.data(), static_cast<int>(bricks.size()));
@@ -335,27 +653,33 @@ std::pair<std::vector<BrickSolid>, MarchingReport> BrickPatternMarcher::stretche
     };
 
     for (const auto& sd : seeds) {
-        const std::string bt = (sd.idx % 2 == 0) ? "A" : "B";
-        try_add(make_box_brick(sd.f, dims, mortar, bt, layer, sd.idx, 0, frame_col(sd.f, 2)));
+        const auto& d0 = sd.start_header ? header_dims : dims;
+        try_add(make_box_brick(sd.f, d0, mortar, sd.start_header ? "H" : "S", layer, sd.r, 0, frame_col(sd.f, 2), z_centered));
 
+        // March +X alternating stretcher <-> header
         cf = sd.f;
         cuv = sd.uv;
-        for (int k = 1; k <= bricks_pos; ++k) {
-            auto st = step_to_neighbor(patch, cf, cuv, table[0].dx, table[0].dy, 0.0, z_offset);
+        bool is_hdr = sd.start_header;
+        for (int k = 1; k <= units_pos; ++k) {
+            auto st = step_to_neighbor(patch, cf, cuv, +step_sh, 0.0, 0.0, z_offset);
             if (!st.has_value()) break;
             cf = st->first;
             cuv = st->second;
-            try_add(make_box_brick(cf, dims, mortar, bt, layer, sd.idx, k, frame_col(cf, 2)));
+            is_hdr = !is_hdr;
+            try_add(make_box_brick(cf, is_hdr ? header_dims : dims, mortar, is_hdr ? "H" : "S", layer, sd.r, k, frame_col(cf, 2), z_centered));
         }
 
+        // March -X alternating stretcher <-> header
         cf = sd.f;
         cuv = sd.uv;
-        for (int k = 1; k <= bricks_neg; ++k) {
-            auto st = step_to_neighbor(patch, cf, cuv, table[8].dx, table[8].dy, 0.0, z_offset);
+        is_hdr = sd.start_header;
+        for (int k = 1; k <= units_neg; ++k) {
+            auto st = step_to_neighbor(patch, cf, cuv, -step_sh, 0.0, 0.0, z_offset);
             if (!st.has_value()) break;
             cf = st->first;
             cuv = st->second;
-            try_add(make_box_brick(cf, dims, mortar, bt, layer, sd.idx, -k, frame_col(cf, 2)));
+            is_hdr = !is_hdr;
+            try_add(make_box_brick(cf, is_hdr ? header_dims : dims, mortar, is_hdr ? "H" : "S", layer, sd.r, -k, frame_col(cf, 2), z_centered));
         }
     }
 
@@ -407,7 +731,7 @@ std::pair<std::vector<BrickSolid>, MarchingReport> BrickPatternMarcher::herringb
     MarchingReport rep;
 
     auto try_add = [&](const BrickSolid& cand) {
-        auto [ok, cut] = insert_with_auto_cut(bricks, rtree, cand, mortar, dims, auto_cut);
+        auto [ok, cut] = insert_with_auto_cut(bricks, rtree, cand, mortar, auto_cut);
         if (ok.has_value()) {
             auto [lo, hi] = ok->aabb_bounds();
             rtree.insert(lo.data(), hi.data(), static_cast<int>(bricks.size()));
@@ -420,7 +744,7 @@ std::pair<std::vector<BrickSolid>, MarchingReport> BrickPatternMarcher::herringb
 
     const int half_cols = n_cols / 2;
     for (const auto& sd : seeds) {
-        try_add(make_box_brick(sd.f, dims, mortar, "A", layer, sd.idx, 0, frame_col(sd.f, 2)));
+        try_add(make_box_brick(sd.f, dims, mortar, "A", layer, sd.idx, 0, frame_col(sd.f, 2), z_centered));
 
         // Forward zigzag: Table #2 (idx 1) and Table #14 (idx 13)
         cf = sd.f;
@@ -433,7 +757,7 @@ std::pair<std::vector<BrickSolid>, MarchingReport> BrickPatternMarcher::herringb
             if (!st.has_value()) break;
             cf = st->first;
             cuv = st->second;
-            try_add(make_box_brick(cf, dims, mortar, is_h ? "B" : "A", layer, sd.idx, k, frame_col(cf, 2)));
+            try_add(make_box_brick(cf, dims, mortar, is_h ? "B" : "A", layer, sd.idx, k, frame_col(cf, 2), z_centered));
             is_h = !is_h;
         }
 
@@ -448,7 +772,7 @@ std::pair<std::vector<BrickSolid>, MarchingReport> BrickPatternMarcher::herringb
             if (!st.has_value()) break;
             cf = st->first;
             cuv = st->second;
-            try_add(make_box_brick(cf, dims, mortar, is_h ? "B" : "A", layer, sd.idx, -k, frame_col(cf, 2)));
+            try_add(make_box_brick(cf, dims, mortar, is_h ? "B" : "A", layer, sd.idx, -k, frame_col(cf, 2), z_centered));
             is_h = !is_h;
         }
     }

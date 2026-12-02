@@ -407,12 +407,14 @@ nb::dict run_brick_pattern_on_patch(
     double mortar,
     int layer,
     double z_offset,
+    bool z_centered,
     const nb::dict& counts,
+    const std::vector<std::array<double, 3>>& guide_points,
     bool auto_cut,
     double border_inset,
     double min_vol_ratio
 ) {
-    BrickPatternMarcher marcher(patch, brick_dims, mortar, layer, z_offset);
+    BrickPatternMarcher marcher(patch, brick_dims, mortar, layer, z_offset, z_centered);
     std::vector<BrickSolid> bricks;
     MarchingReport rep;
 
@@ -428,6 +430,30 @@ nb::dict run_brick_pattern_on_patch(
         );
         bricks = std::move(res.first);
         rep = res.second;
+    } else if (mode == "stack") {
+        auto res = marcher.stack_bond(
+            start_uv,
+            yaw_deg,
+            dict_get_int(counts, "courses_pos", 6),
+            dict_get_int(counts, "courses_neg", 5),
+            dict_get_int(counts, "bricks_pos", 6),
+            dict_get_int(counts, "bricks_neg", 5),
+            auto_cut
+        );
+        bricks = std::move(res.first);
+        rep = res.second;
+    } else if (mode == "flemish") {
+        auto res = marcher.flemish_bond(
+            start_uv,
+            yaw_deg,
+            dict_get_int(counts, "courses_pos", 6),
+            dict_get_int(counts, "courses_neg", 5),
+            dict_get_int(counts, "units_pos", dict_get_int(counts, "bricks_pos", 6)),
+            dict_get_int(counts, "units_neg", dict_get_int(counts, "bricks_neg", 5)),
+            auto_cut
+        );
+        bricks = std::move(res.first);
+        rep = res.second;
     } else if (mode == "herringbone") {
         auto res = marcher.herringbone_bond(
             start_uv,
@@ -439,16 +465,25 @@ nb::dict run_brick_pattern_on_patch(
         bricks = std::move(res.first);
         rep = res.second;
     } else if (mode == "line") {
-        bricks = marcher.brick_line(
+        auto res = marcher.brick_line(
             start_uv,
             yaw_deg,
             dict_get_int(counts, "n_forward", 8),
             dict_get_int(counts, "n_backward", 0),
+            dict_get_int(counts, "neighbor_id", 1),
             dict_get_int(counts, "course_idx", 0),
             auto_cut
         );
-        rep.placed = static_cast<int>(bricks.size());
-        rep.remaining_collisions = count_collisions_rtree(bricks, true);
+        bricks = std::move(res.first);
+        rep = res.second;
+    } else if (mode == "chain") {
+        auto res = marcher.smart_chain(parse_points(guide_points), yaw_deg, auto_cut);
+        bricks = std::move(res.first);
+        rep = res.second;
+    } else if (mode == "single") {
+        bricks.push_back(marcher.single_brick(start_uv, yaw_deg, "A", 0, 0));
+        rep.placed = 1;
+        rep.remaining_collisions = 0;
     } else {
         throw std::invalid_argument("Unknown Brick Pattern mode: " + mode);
     }
@@ -504,7 +539,19 @@ NB_MODULE(_stereotomy_cpp, m) {
         );
         return std::array<double, 3>{r[0], r[1], r[2]};
     }, "dir_in"_a, "n_out"_a,
-       "Rajabzadeh & Sassone (2017) Fig. 9 projecting-plane tangent transport.");
+       "Rajabzadeh & Sassone (2017) Fig. 9 orthogonal projection onto output tangent plane.");
+
+    m.def("transport_direction_plane_intersection", [](const std::array<double, 3>& prev_ex,
+                                                       const std::array<double, 3>& prev_normal,
+                                                       const std::array<double, 3>& new_normal) {
+        const Vector r = transport_direction_plane_intersection(
+            Vector(prev_ex[0], prev_ex[1], prev_ex[2]),
+            Vector(prev_normal[0], prev_normal[1], prev_normal[2]),
+            Vector(new_normal[0], new_normal[1], new_normal[2])
+        );
+        return std::array<double, 3>{r[0], r[1], r[2]};
+    }, "prev_ex"_a, "prev_normal"_a, "new_normal"_a,
+       "Decompiled Brick Pattern.rhp plane-plane intersection parallel transport (zero lateral drift).");
 
     // 2. PoliBrick entry functions (arbitrary NURBS or built-in Laika vault presets)
     m.def("polibrick_tile_nurbs", [](
@@ -600,7 +647,7 @@ NB_MODULE(_stereotomy_cpp, m) {
     "z_centered"_a = false,
     "Run PoliBrick (2025) on a built-in Laika NURBS vault preset (barrel, cross_vault, dome, skew_arch, freeform_dome, hypar_saddle).");
 
-    // 3. Brick Pattern (2017) geodesic marching entry functions
+    // 3. Brick Pattern (2016/2017) geodesic marching entry functions
     m.def("brick_pattern_tile_nurbs", [](
         const std::vector<std::array<double, 3>>& cvs,
         int nu,
@@ -621,7 +668,9 @@ NB_MODULE(_stereotomy_cpp, m) {
         double mortar,
         int layer,
         double z_offset,
+        bool z_centered,
         const nb::dict& counts,
+        const std::vector<std::array<double, 3>>& guide_points,
         bool auto_cut,
         double border_inset,
         double min_vol_ratio
@@ -632,8 +681,8 @@ NB_MODULE(_stereotomy_cpp, m) {
             flip_normal, parse_boundary_planes(boundary_planes)
         );
         return run_brick_pattern_on_patch(
-            patch, mode, start_uv, yaw_deg, brick_dims, mortar, layer, z_offset,
-            counts, auto_cut, border_inset, min_vol_ratio
+            patch, mode, start_uv, yaw_deg, brick_dims, mortar, layer, z_offset, z_centered,
+            counts, guide_points, auto_cut, border_inset, min_vol_ratio
         );
     },
     "cvs"_a, "nu"_a, "nv"_a,
@@ -652,11 +701,13 @@ NB_MODULE(_stereotomy_cpp, m) {
     "mortar"_a = 0.010,
     "layer"_a = 0,
     "z_offset"_a = 0.0,
+    "z_centered"_a = true,
     "counts"_a = nb::dict(),
+    "guide_points"_a = std::vector<std::array<double, 3>>{},
     "auto_cut"_a = true,
     "border_inset"_a = 0.0,
     "min_vol_ratio"_a = 0.08,
-    "Run Rajabzadeh & Sassone (2017) geodesic marching on a NURBS surface via Laika C++.");
+    "Run Brick Pattern (stretcher/stack/flemish/herringbone/line/chain/single) on a NURBS surface via Laika C++.");
 
     m.def("brick_pattern_tile_preset", [](
         const std::string& preset_name,
@@ -668,7 +719,9 @@ NB_MODULE(_stereotomy_cpp, m) {
         double mortar,
         int layer,
         double z_offset,
+        bool z_centered,
         const nb::dict& counts,
+        const std::vector<std::array<double, 3>>& guide_points,
         bool auto_cut,
         double border_inset,
         double min_vol_ratio
@@ -678,8 +731,8 @@ NB_MODULE(_stereotomy_cpp, m) {
             throw std::runtime_error("Preset produced no surface patches.");
         }
         return run_brick_pattern_on_patch(
-            patches[0], mode, start_uv, yaw_deg, brick_dims, mortar, layer, z_offset,
-            counts, auto_cut, border_inset, min_vol_ratio
+            patches[0], mode, start_uv, yaw_deg, brick_dims, mortar, layer, z_offset, z_centered,
+            counts, guide_points, auto_cut, border_inset, min_vol_ratio
         );
     },
     "preset_name"_a,
@@ -691,11 +744,13 @@ NB_MODULE(_stereotomy_cpp, m) {
     "mortar"_a = 0.010,
     "layer"_a = 0,
     "z_offset"_a = 0.0,
+    "z_centered"_a = true,
     "counts"_a = nb::dict(),
+    "guide_points"_a = std::vector<std::array<double, 3>>{},
     "auto_cut"_a = true,
     "border_inset"_a = 0.0,
     "min_vol_ratio"_a = 0.08,
-    "Run Rajabzadeh & Sassone (2017) geodesic marching on a built-in Laika NURBS vault preset.");
+    "Run Brick Pattern (stretcher/stack/flemish/herringbone/line/chain/single) on a built-in Laika NURBS vault preset.");
 
     // 4. Standalone collision, cutting, and R-tree operations
     m.def("cull_intersections", [](

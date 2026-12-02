@@ -124,9 +124,12 @@ void test_polibrick_6_benchmarks() {
         all.insert(all.end(), l2.begin(), l2.end());
         all = Cutter::cut_borders(all, patch.boundary_planes, 0.0, 0.08);
         auto [res, rep] = CullIntersection::resolve(all, "bisect", -1.0, true, 0.10);
-        check(res.size() > 200, "Novi Ligure expected >200 bricks, got " + std::to_string(res.size()));
+        check(res.size() > 500, "Novi Ligure 2-layer expected >500 bricks (both L1 and L2!), got " + std::to_string(res.size()));
+        int n_l0 = 0, n_l1 = 0;
+        for (const auto& b : res) { if (b.layer == 0) ++n_l0; else ++n_l1; }
+        check(n_l0 > 200 && n_l1 > 200, "Novi Ligure must populate BOTH layers L0=" + std::to_string(n_l0) + " L1=" + std::to_string(n_l1));
         check(rep.remaining_collisions == 0, "Novi Ligure has collisions: " + std::to_string(rep.remaining_collisions));
-        std::cout << "  Case 1 (Novi Ligure 2-layer): " << res.size() << " bricks, 0 collisions\n";
+        std::cout << "  Case 1 (Novi Ligure 2-layer): " << res.size() << " bricks (L0=" << n_l0 << ", L1=" << n_l1 << "), 0 collisions\n";
     }
 
     // Case 2: 45-degree diagonal barrel vault (Fig. 21b)
@@ -143,17 +146,17 @@ void test_polibrick_6_benchmarks() {
         std::cout << "  Case 2 (45-deg Diagonal Barrel): " << res.size() << " bricks, 0 collisions\n";
     }
 
-    // Case 3: Herringbone barrel vault (Fig. 23: 4-row BCA/SAB/ABS/ABS + alpha/beta/delta/epsilon)
+    // Case 3: Herringbone barrel vault (Fig. 23: 4-row BCA/SAB/ABS/ABS + alpha in-plane yaw)
     {
         auto patch = make_barrel_vault(2.4, 0.80, 2.4);
         auto curves = CrvOnSrf::parallel_courses(patch, 'v', 0.140, true, 0.5, 130);
         std::unordered_map<std::string, BrickData> lib;
         BrickData A{"A", 0.22, 0.10, 0.05, 0.010};
-        A.beta = 45.0;
+        A.alpha = 45.0;
         BrickData B{"B", 0.22, 0.10, 0.05, 0.010};
-        B.beta = -45.0;
+        B.alpha = -45.0;
         BrickData C{"C", 0.11, 0.10, 0.05, 0.010};
-        C.beta = 0.0;
+        C.alpha = 0.0;
         BrickData S{"S", 0.11, 0.10, 0.05, 0.010};
         S.is_gap = true;
         lib["A"] = A; lib["B"] = B; lib["C"] = C; lib["S"] = S;
@@ -233,15 +236,35 @@ void test_brick_pattern_2017() {
     check(approx(vec_len(proj), 1.0, 1e-9), "Fig. 9 projected dir must be unit length");
     check(std::abs(vec_dot(proj, n_out)) < 1e-9, "Fig. 9 projected dir must be orthogonal to n_out");
 
-    // Freeform dome (K > 0) — Stretcher bond
+    // Plane-plane intersection transport (decompiled Brick Pattern.rhp): zero lateral roll drift!
+    const Vector p_ex(1.0, 0.0, 0.0);
+    const Vector p_n(0.0, 0.0, 1.0);
+    const Vector n_tilted = vec_unit(Vector(0.25, 0.30, 0.92));
+    const Vector t_dir = transport_direction_plane_intersection(p_ex, p_n, n_tilted);
+    check(approx(vec_len(t_dir), 1.0, 1e-9), "Plane-plane transported dir must be unit length");
+    check(std::abs(vec_dot(t_dir, n_tilted)) < 1e-9, "Plane-plane transported dir must lie in new tangent plane");
+    check(std::abs(t_dir[1]) < 1e-9, "Plane-plane transported dir must have ZERO lateral y-drift!");
+
+    // Freeform dome (K > 0) — Stretcher, Stack, Flemish, SmartChain (SmartStain)
     {
         auto dome = make_freeform_dome(3.2, 2.8, 1.25);
         BrickPatternMarcher marcher(dome, {0.24, 0.115, 0.025}, 0.010);
         auto [bricks, rep] = marcher.stretcher_bond({0.5, 0.5}, 0.0, 6, 5, 5, 5, true);
         check(bricks.size() > 40, "Freeform dome stretcher too few bricks");
         check(rep.remaining_collisions == 0, "Freeform dome stretcher collisions");
-        std::cout << "  Freeform dome stretcher: " << bricks.size() << " bricks ("
+        std::cout << "  Freeform dome stretcher (col-local): " << bricks.size() << " bricks ("
                   << rep.special_cuts << " special cuts), 0 collisions\n";
+
+        auto [s_bricks, s_rep] = marcher.stack_bond({0.5, 0.5}, 0.0, 4, 4, 4, 4, true);
+        check(s_bricks.size() > 35 && s_rep.remaining_collisions == 0, "Stack bond failed");
+        auto [f_bricks, f_rep] = marcher.flemish_bond({0.5, 0.5}, 0.0, 4, 4, 4, 4, true);
+        check(f_bricks.size() > 35 && f_rep.remaining_collisions == 0, "Flemish bond failed");
+        std::vector<Point> guide;
+        for (int i = 0; i < 8; ++i) guide.push_back(dome.eval(0.15 + 0.10 * i, 0.5));
+        auto [c_bricks, c_rep] = marcher.smart_chain(guide, 0.0, true);
+        check(c_bricks.size() >= 6 && c_rep.remaining_collisions == 0, "SmartChain (SmartStain) failed");
+        std::cout << "  Stack=" << s_bricks.size() << ", Flemish=" << f_bricks.size()
+                  << ", SmartChain=" << c_bricks.size() << " bricks, all 0 collisions\n";
     }
 
     // Hypar saddle (K < 0) — Herringbone bond

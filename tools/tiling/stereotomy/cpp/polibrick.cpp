@@ -460,7 +460,28 @@ std::vector<BrickSolid> Solver::solve(
         if (L < 1e-6) continue;
 
         const double shift = stagger_shifts.empty() ? 0.0 : stagger_shifts[c_idx % stagger_shifts.size()];
-        double s = (shift > 0.0) ? -shift : 0.0;
+        // For closed rings (e.g. domes), adjust step slightly when pattern has a uniform cycle so the ring
+        // closes cleanly without creating a tiny sliver or overlapping seam brick (master-mason mortar distribution).
+        double ring_scale = 1.0;
+        if (crv.closed && !pat.empty()) {
+            double cycle_len = 0.0;
+            for (char c : pat) {
+                auto itc = brick_library.find(std::string(1, c));
+                if (itc != brick_library.end()) {
+                    const auto& bdc = itc->second;
+                    cycle_len += (bdc.curve_step > 0.0) ? bdc.curve_step : (bdc.u + bdc.mortar);
+                }
+            }
+            if (cycle_len > 1e-6) {
+                const double n_cyc = std::max(1.0, std::round(L / cycle_len));
+                const double candidate_scale = L / (n_cyc * cycle_len);
+                if (candidate_scale >= 0.92 && candidate_scale <= 1.12) {
+                    ring_scale = candidate_scale;
+                }
+            }
+        }
+        double s = crv.closed ? std::fmod(std::max(0.0, shift), L) : ((shift > 0.0) ? -shift : 0.0);
+        const double s_start = s;
         size_t char_idx = 0;
         std::unordered_map<char, int> type_counts;
         int brick_seq_idx = 0;
@@ -475,23 +496,27 @@ std::vector<BrickSolid> Solver::solve(
                 throw std::out_of_range("Brick character missing from brick_library: " + key);
             }
             const BrickData& bd = it->second;
-            const double step = (bd.curve_step > 0.0) ? bd.curve_step : (bd.u + bd.mortar);
+            const double raw_step = (bd.curve_step > 0.0) ? bd.curve_step : (bd.u + bd.mortar);
+            const double step = crv.closed ? (raw_step * ring_scale) : raw_step;
             if (step <= 1e-9) break;
 
             const double s_mid = s + 0.5 * step;
             if (crv.closed) {
-                if (s_mid > L + 1e-6) break;
+                if ((s - s_start) + 0.5 * step >= L - 1e-6) break;
             } else if (s >= L + 0.25 * bd.u) {
                 break;
             }
 
             const int occ = type_counts[ch]++;
-            const bool is_gap = bd.is_gap || (std::toupper(static_cast<unsigned char>(ch)) == 'S');
-            if (!is_gap && s_mid >= -0.45 * bd.u && s_mid <= L + 0.45 * bd.u) {
+            const bool is_gap = bd.is_gap;
+            if (!is_gap && (crv.closed || (s_mid >= -0.45 * bd.u && s_mid <= L + 0.45 * bd.u))) {
                 Point p;
                 Vector tang, nrm;
                 std::pair<double, double> uv;
-                if (s_mid >= 0.0 && s_mid <= L) {
+                if (crv.closed) {
+                    const double s_wrap = std::fmod(std::fmod(s_mid, L) + L, L);
+                    crv.sample_at_s(s_wrap, p, tang, nrm, uv);
+                } else if (s_mid >= 0.0 && s_mid <= L) {
                     crv.sample_at_s(s_mid, p, tang, nrm, uv);
                 } else if (s_mid < 0.0) {
                     crv.sample_at_s(0.0, p, tang, nrm, uv);
