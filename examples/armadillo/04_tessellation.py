@@ -34,11 +34,16 @@ joints alone. The rules alone reach about 60 % of the bed joint length within 10
 48 %): the courses of the built vault keep their own phase in every leg and are denser around the internal support,
 decisions of the hand-drawn patches that no global parameter reproduces. FIELD = "built" reads those courses from the
 stones as built instead (their shared joints number them automatically) and fits phi to them, as a reference.
+FIELD = "guides" takes a few course lines as input instead of drawn patches: polylines in plan with their course
+numbers (GUIDES, a JSON file); phi passes through them and follows the rules in between. The file given holds every
+second course line of the vault as built (five lines, 27 pieces), which brings about three quarters of the bed joints
+within 10 cm of the stones as built.
 The viewer shows, from above as in the figures, the course stripes, the new voussoirs and the stones as built.
 
     pip install compas compas_dem compas_tna compas_viewer scipy potpourri3d
     python 04_tessellation.py
 """
+import json
 import os
 import runpy
 
@@ -58,7 +63,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 HEIGHT = 0.70, 0.40                                   # course height at the supports and at the top, m
 WIDTH = 0.50                                          # voussoir length along a course, m
 SUBDIVIDE = 3                                         # 1-to-4 splits of the thrust network triangles
-FIELD = "edges"                                       # courses: "distance", "edges" (square to free edges), "force", "built" (fit)
+FIELD = "guides"                                      # courses: "distance", "edges" (square to free edges), "force", "built" (fit), "guides"
+GUIDES = os.path.join(HERE, "..", "..", "data", "templates", "armadillo", "armadillo_guide_curves.json")  # FIELD = "guides"
 EDGE = 0.6                                            # m, band along the free edges where the courses turn square to them
 FIT = 50.0                                            # 1/m2, pull of phi to the courses of the stones as built (FIELD = "built")
 WEIGHT = 1.0                                          # 0 - 1, courses lower where the stones are thicker (1: equal weight)
@@ -183,7 +189,7 @@ if FIELD == "force":
 else:
     direction = (1 - edge_weight[:, None]) * away + edge_weight[:, None] * along_edge
 direction /= np.linalg.norm(direction, axis=1)[:, None] + 1e-12
-if FIELD in ("force", "edges", "built"):
+if FIELD in ("force", "edges", "built", "guides"):
     level = np.clip(geodesic[F].mean(1) / farthest, 0, 1)
     height = HEIGHT[0] + (HEIGHT[1] - HEIGHT[0]) * level
     zb_, zt_ = stone(((A + B + C) / 3)[:, :2])
@@ -251,14 +257,26 @@ if FIELD in ("force", "edges", "built"):
         P_ = diags(FIT * weight_v)
         L = (L + P_).tocsr()
         rhs = rhs + P_ @ target
-    free = np.flatnonzero(~support)
+    fixed = support.copy()
     phi = np.zeros(len(V))
-    phi[free] = spsolve(L[free][:, free].tocsc(), rhs[free])
+    if FIELD == "guides":
+        # a few course lines given as input (GUIDES: polylines in plan, each with its course number): phi equals the
+        # course number along them, every 2 cm, and follows the rules above in between
+        plan = cKDTree(V[:, :2])
+        for guide in json.load(open(GUIDES))["guides"]:
+            points = np.array(guide["points"], float)[:, :2]
+            for a_, b_ in zip(points[:-1], points[1:]):
+                n_ = max(2, int(np.linalg.norm(b_ - a_) / 0.02))
+                _, v_ = plan.query(a_ + np.linspace(0, 1, n_)[:, None] * (b_ - a_))
+                fixed[v_] = True
+                phi[v_] = guide["course"]
+    free = np.flatnonzero(~fixed)
+    phi[free] = spsolve(L[free][:, free].tocsc(), rhs[free] - L[free][:, fixed] @ phi[fixed])
 else:
     shrink = HEIGHT[0] - HEIGHT[1]
     phi = -farthest / shrink * np.log(1 - shrink * geodesic / (farthest * HEIGHT[0]))
 grad = (G @ phi).reshape(-1, 3)
-cosine = np.abs(np.einsum("ij,ij->i", grad, flow)) / np.linalg.norm(grad, axis=1)
+cosine = np.abs(np.einsum("ij,ij->i", grad, flow)) / (np.linalg.norm(grad, axis=1) + 1e-12)
 off = np.degrees(np.arccos(np.clip(cosine, 0, 1)))
 clear = anisotropy > 0.3
 print(f"   phi: 0 - {phi.max():.2f}, course lines off the force flow by {np.average(off[clear], weights=area[clear]):.1f} deg on average "
@@ -268,16 +286,17 @@ print(f"   phi: 0 - {phi.max():.2f}, course lines off the force flow by {np.aver
 # 4. the course curves phi = k + 1/2: marching triangles, chained into polylines
 def isolines(c):
     """the curves phi = c, as a list of (points, closed)."""
-    f = phi[F] - c
-    f[f == 0] = 1e-12
+    g_ = phi - c
+    g_[g_ == 0] = 1e-12                              # a vertex exactly on the curve (on a guide) counts as above it
+    f = g_[F]
     points, links = {}, {}
     for t in np.flatnonzero((f.min(1) < 0) & (f.max(1) > 0)):
         keys = []
         for k in range(3):
             i, j = F[t, k], F[t, (k + 1) % 3]
-            if (phi[i] - c) * (phi[j] - c) < 0:
+            if g_[i] * g_[j] < 0:
                 key = (min(i, j), max(i, j))
-                s = (c - phi[key[0]]) / (phi[key[1]] - phi[key[0]])
+                s = g_[key[0]] / (g_[key[0]] - g_[key[1]])
                 points[key] = V[key[0]] + s * (V[key[1]] - V[key[0]])
                 keys.append(key)
         a, b = keys
@@ -606,6 +625,12 @@ if SHOW:
             group.add(Polyline(points.tolist()), linecolor=Color.black(), linewidth=1.5)
     for points in [V[[i, j]] for (i, j), c in edge_count.items() if c == 1]:
         group.add(Polyline(points.tolist()), linecolor=Color.black(), linewidth=1.5)
+    if FIELD == "guides":
+        plan = cKDTree(V[:, :2])
+        for guide in json.load(open(GUIDES))["guides"]:
+            points = np.array(guide["points"], float)[:, :2]
+            points = np.column_stack([points, V[plan.query(points)[1], 2] + 0.05])
+            group.add(Polyline(points.tolist()), linecolor=Color.blue(), linewidth=4.0)
 
     light, dark = Color.grey().lightened(70), Color.grey().lightened(35)
     group = viewer.scene.add_group(name="new voussoirs")
