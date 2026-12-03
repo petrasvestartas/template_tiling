@@ -1,7 +1,8 @@
 """Step 2 of the Armadillo vault: the published thrust network of step 1 placed on the 399 as-built stones.
 
 The stones are compas_dem/data/armadillo.obj (Block Research Group, compas_dem on GitHub), read from GitHub, or from a
-local copy given in ARMADILLO_STONES. Three things put the published diagram on them:
+local copy given in ARMADILLO_STONES, into a compas_dem BlockModel as in the compas_dem example
+https://blockresearchgroup.github.io/compas_dem/latest/examples/dem_armadillo.html. Three things put the published diagram on them:
 
 - plan: the drawing of Fig. 5 is turned 180 degrees and is 5 % too small against the stones; a similarity fit of its
   46 support nodes onto the bearing edges of the stones gives the turn, the scale and the shift, and the two openings
@@ -16,7 +17,7 @@ With the published force densities and the crown on the as-built middle surface,
 average below the middle surface of the stones: the published force diagram is not the as-built shape. Step 3 fits it.
 The script leaves `form`, `force`, `stones` and the stone sampling (`zb`, `zt`, `has`) for step 3.
 
-    pip install compas compas_tna compas_viewer scipy
+    pip install compas compas_dem compas_tna compas_viewer scipy
     python 02_as_built_stones.py
 """
 import os
@@ -27,6 +28,8 @@ from compas.colors import Color
 from compas.datastructures import Mesh
 from compas.files import OBJ
 from compas.geometry import Transformation
+from compas_dem.elements import Block
+from compas_dem.models import BlockModel
 from compas_tna.equilibrium import vertical_from_zmax
 from scipy.spatial import cKDTree
 
@@ -40,13 +43,15 @@ SHOW = globals().get("SHOW", True)
 step1 = runpy.run_path(os.path.join(HERE, "01_tna_form_finding.py"), init_globals={"SHOW": False})
 form, force = step1["form"], step1["force"]
 
-# 1. the 399 stones, one mesh each
+# 1. the 399 stones, read as in the compas_dem example dem_armadillo.py: one Block of a BlockModel per stone
 obj = OBJ(STONES)
 obj.read()
-stones = []
-for vertices, faces in obj.objects.values():
-    index = {key: i for i, key in enumerate(vertices)}
-    stones.append(Mesh.from_vertices_and_faces(list(vertices.values()), [[index[k] for k in face] for face in faces]))
+model = BlockModel()
+for name, (vertices, faces) in obj.objects.items():
+    mesh = Mesh.from_vertices_and_faces(vertices, faces)
+    mesh.name = name
+    model.add_element(Block.from_mesh(mesh))
+stones = [block.modelgeometry for block in model.elements()]
 V = np.array(obj.vertices)
 triangles = np.array([[f[0], f[i], f[i + 1]] for f in obj.faces for i in range(1, len(f) - 1)])
 T = V[triangles]

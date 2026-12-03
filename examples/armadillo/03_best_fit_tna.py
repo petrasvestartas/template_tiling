@@ -15,7 +15,7 @@ compas_tna `vertical_from_q` then gives the heights and the reactions from the f
 placed from q as in step 1, in kN. The reactions are summed per support as in Van Mele et al., IASS 2016: A the leg,
 B and C the two linear supports, D the internal touchdown.
 
-    pip install compas compas_tna compas_viewer scipy
+    pip install compas compas_dem compas_tna compas_viewer scipy
     python 03_best_fit_tna.py
 """
 import os
@@ -31,7 +31,7 @@ from scipy.sparse import diags
 from scipy.sparse.linalg import splu
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-ITERATIONS = 30
+ITERATIONS = 50
 PLAN = 0.3                                            # weight of the pull to the published plan, against 1 for height
 
 SHOW = globals().get("SHOW", True)

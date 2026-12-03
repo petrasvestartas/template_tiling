@@ -6,14 +6,18 @@ numbered in the order they run, written like the MADA examples: a plain script r
 compas_viewer at the end, nothing written to disk. `compas`, `compas_tna` and `compas_viewer` come from pip.
 
 ```bash
-pip install compas compas_tna compas_viewer
+pip install compas compas_dem compas_tna compas_viewer scipy
 cd examples/armadillo
 python 01_tna_form_finding.py        # the Armadillo thrust network and its force diagram
+python 02_as_built_stones.py         # the published network on the 399 as-built stones (about 30 s)
+python 03_best_fit_tna.py            # the network fitted into the stones (about 1 min)
 ```
 
 | example | takes | leaves | what it shows |
 |---|---|---|---|
 | `01_tna_form_finding.py` | `data/templates/armadillo/armadillo_form_diagram.json` | `form`, `force`, `data` | the published form diagram (710 nodes, 1989 edges, 46 supports on three linear supports and the internal touchdown, two openings), the force diagram placed from the published force densities, `horizontal_nodal` with the form held as drawn, `vertical_from_q` at the force scale fitted to the stones as built (crown 4.24 m above the stones' bearing). Shown: thrust network, form diagram in plan and force diagram beside it, every edge coloured by its horizontal force (blue low, red high), the same colour on a form edge and its force edge |
+| `02_as_built_stones.py` | step 1, `compas_dem/data/armadillo.obj` (from GitHub, or `ARMADILLO_STONES`) into a compas_dem `BlockModel` as in [dem_armadillo](https://blockresearchgroup.github.io/compas_dem/latest/examples/dem_armadillo.html) | `form`, `force`, `stones`, `ray`, `load` | the plan fitted onto the bearing edges of the stones (turned 180°, scaled 1.051: the drawing of Fig. 5 is 5 % small), every support on the bearing level of the stones on the steel footings (z 0.39 - 0.42 m; footings 330 - 430 mm, The Structural Engineer 2018), self-weight of the stones (vertical thickness x plan area x 22.76 kN/m3 = 222 kN). With the published force densities and the crown on the stones the network hangs 0.25 m below their middle surface, 10 % of the nodes inside. Shown: the stones in grey, the network coloured by its height off their middle surface |
+| `03_best_fit_tna.py` | step 2 | `form`, `force`, `reaction`, `groups` | best-fit TNA: the force densities, and with them the plan (7 cm on average), fitted so the network runs through the middle of the stones, compression only, the touchdown free of horizontal thrust so the force diagram closes around it. 3.0 cm rms off the middle surface, 629 of 633 nodes inside the stones, form and force edges parallel; vertical reactions A 44.0, B 62.1, C 56.8, D 59.6 kN (Van Mele et al. 2016: 40.2, 45.5, 50.9, 53.7), horizontal A 32, B 35, C 37, D 0 kN. Shown: the stones in grey, the fitted network and its force diagram coloured by force in kN, the reactions |
 
 ## The data
 
