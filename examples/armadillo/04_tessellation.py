@@ -32,7 +32,8 @@ It then measures the new pattern against the stones as built in plan, centimetre
 lies from the closest joint of the other pattern, and the share within 5 and 10 cm, for all joints and for the bed
 joints alone. The rules alone reach about 60 % of the bed joint length within 10 cm (a pattern placed at random reaches
 48 %): the courses of the built vault keep their own phase in every leg and are denser around the internal support,
-decisions of the hand-drawn patches that no global parameter reproduces.
+decisions of the hand-drawn patches that no global parameter reproduces. FIELD = "built" reads those courses from the
+stones as built instead (their shared joints number them automatically) and fits phi to them, as a reference.
 The viewer shows, from above as in the figures, the course stripes, the new voussoirs and the stones as built.
 
     pip install compas compas_dem compas_tna compas_viewer scipy potpourri3d
@@ -47,6 +48,7 @@ from compas.colors import Color
 from compas.datastructures import Mesh
 from scipy.sparse import coo_matrix
 from scipy.sparse import diags
+from scipy.sparse import vstack as sparse_vstack
 from scipy.sparse.csgraph import connected_components
 from scipy.sparse.linalg import factorized
 from scipy.sparse.linalg import spsolve
@@ -56,8 +58,9 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 HEIGHT = 0.70, 0.40                                   # course height at the supports and at the top, m
 WIDTH = 0.50                                          # voussoir length along a course, m
 SUBDIVIDE = 3                                         # 1-to-4 splits of the thrust network triangles
-FIELD = "edges"                                       # courses: "distance" offsets, "edges" (distance, square to free edges), "force"
+FIELD = "edges"                                       # courses: "distance", "edges" (square to free edges), "force", "built" (fit)
 EDGE = 0.6                                            # m, band along the free edges where the courses turn square to them
+FIT = 50.0                                            # 1/m2, pull of phi to the courses of the stones as built (FIELD = "built")
 WEIGHT = 1.0                                          # 0 - 1, courses lower where the stones are thicker (1: equal weight)
 SPREAD = 0.15                                         # m, smoothing length of the distance gradient
 SMOOTH = 3                                            # averaging passes of the force tensors over the network
@@ -180,7 +183,7 @@ if FIELD == "force":
 else:
     direction = (1 - edge_weight[:, None]) * away + edge_weight[:, None] * along_edge
 direction /= np.linalg.norm(direction, axis=1)[:, None] + 1e-12
-if FIELD in ("force", "edges"):
+if FIELD in ("force", "edges", "built"):
     level = np.clip(geodesic[F].mean(1) / farthest, 0, 1)
     height = HEIGHT[0] + (HEIGHT[1] - HEIGHT[0]) * level
     zb_, zt_ = stone(((A + B + C) / 3)[:, :2])
@@ -189,6 +192,65 @@ if FIELD in ("force", "edges"):
     W = diags(np.repeat(area, 3))
     L = (G.T @ W @ G).tocsr()
     rhs = G.T @ W @ (direction / height[:, None]).ravel()
+    if FIELD == "built":
+        # the courses of the stones as built, read automatically: every stone's extrados outline; two stones that share
+        # a joint across the force lie in neighbouring courses (the one farther from the supports one higher), along
+        # the force in the same course; the course numbers follow by least squares from the stones on the supports (0)
+        centre_of = cKDTree(centroid)
+        loops, middles, owners = [], [], []
+        for i_, s_ in enumerate(stones):
+            _, t_ = centre_of.query(np.array(s_.centroid()))
+            face = max(s_.faces(), key=lambda f: np.dot(s_.face_normal(f), normal[t_]) * (s_.face_area(f) > 0.02))
+            loop = np.array(s_.face_coordinates(face))
+            loops.append(loop)
+            middles += list(0.5 * (loop + np.roll(loop, -1, 0)))
+            owners += [i_] * len(loop)
+        middles, owners = np.array(middles), np.array(owners)
+        sides = np.vstack([np.roll(l_, -1, 0) - l_ for l_ in loops])
+        _, t_ = centre_of.query(middles)
+        is_bed = np.abs(np.einsum("ij,ij->i", sides, flow[t_])) < np.cos(np.radians(45)) * np.linalg.norm(sides, axis=1)
+        far = geodesic[cKDTree(V).query([l_.mean(0) for l_ in loops])[1]]
+        rows, value = [], []
+        for a_, b_ in cKDTree(middles).query_pairs(0.06):
+            i_, j_ = owners[a_], owners[b_]
+            if i_ == j_:
+                continue
+            bed = is_bed[a_] and is_bed[b_]
+            if bed:
+                i_, j_ = (i_, j_) if far[i_] < far[j_] else (j_, i_)
+            rows.append((i_, j_)); value.append(1.0 if bed else 0.0)
+        rows, value = np.array(rows), np.array(value)
+        on_support = np.array([cKDTree(V[support]).query(l_)[0].min() < 0.10 for l_ in loops])
+        n_ = len(loops)
+        D_ = coo_matrix((np.concatenate([-np.ones(len(rows)), np.ones(len(rows))]),
+                         (np.tile(np.arange(len(rows)), 2), np.concatenate([rows[:, 0], rows[:, 1]]))), shape=(len(rows), n_)).tocsr()
+        S_ = coo_matrix((np.full(on_support.sum(), 10.0), (np.arange(on_support.sum()), np.flatnonzero(on_support))), shape=(on_support.sum(), n_)).tocsr()
+        M_ = sparse_vstack([D_, S_]).tocsc()
+        course_of_stone = np.round(spsolve((M_.T @ M_).tocsc(), M_.T @ np.concatenate([value, np.zeros(on_support.sum())]))).astype(int)
+        ok_ = np.abs(course_of_stone[rows[:, 1]] - course_of_stone[rows[:, 0]] - value) < 0.5
+        print(f"   stones as built: {len(rows)} shared joints, {100 * ok_.mean():.0f} % agree with the course numbers 0 - {course_of_stone.max()}")
+        # every triangle inside a stone in plan wants phi = its course + 1/2
+        inside = np.full(len(F), -1)
+        cxy = ((A + B + C) / 3)[:, :2]
+        _, near_ = cKDTree(np.array([l_.mean(0)[:2] for l_ in loops])).query(cxy, k=6)
+        for t_ in range(len(F)):
+            for i_ in near_[t_]:
+                poly = loops[i_][:, :2]
+                x_, y_ = cxy[t_]
+                xi, yi, xj, yj = poly[:, 0], poly[:, 1], np.roll(poly[:, 0], -1), np.roll(poly[:, 1], -1)
+                cross = ((yi > y_) != (yj > y_)) & (x_ < (xj - xi) * (y_ - yi) / (yj - yi + 1e-12) + xi)
+                if cross.sum() % 2:
+                    inside[t_] = i_
+                    break
+        target = np.zeros(len(V)); weight_v = np.zeros(len(V))
+        have = inside >= 0
+        for k_ in range(3):
+            np.add.at(target, F[have, k_], area[have] * (course_of_stone[inside[have]] + 0.5))
+            np.add.at(weight_v, F[have, k_], area[have])
+        target = np.divide(target, weight_v, out=np.zeros_like(target), where=weight_v > 0)
+        P_ = diags(FIT * weight_v)
+        L = (L + P_).tocsr()
+        rhs = rhs + P_ @ target
     free = np.flatnonzero(~support)
     phi = np.zeros(len(V))
     phi[free] = spsolve(L[free][:, free].tocsc(), rhs[free])
