@@ -52,6 +52,8 @@ RGB_MONO = (143, 69, 51)     # Monomer half-brick / Layer 1 intrados ribs
 RGB_WARN = (224, 48, 41)     # Colliding / un-repaired clash brick (red)
 RGB_SURF = (224, 224, 224)   # Underlying shell mesh
 RGB_EDGE = (36, 26, 20)      # Sharp brick outline
+RGB_TEXT_BLUE = (48, 87, 177)  # BRG presentation blue (#3057b1)
+RGB_RULE_BLUE = (208, 216, 236)  # Subtle blue-tinted divider rule
 
 
 # ============================================================================
@@ -301,11 +303,11 @@ def draw_progress_pill(
     label: str,
     f_lbl: ImageFont.FreeTypeFont,
 ) -> None:
-    dr.rounded_rectangle((x0, y0, x0 + w_bar, y0 + 44), radius=10, fill=(243, 245, 249), outline=(210, 215, 225), width=2)
+    dr.rounded_rectangle((x0, y0, x0 + w_bar, y0 + 44), radius=10, fill=(240, 244, 252), outline=(198, 210, 236), width=2)
     fill_w = max(24, int(round(w_bar * float(step_idx + 1) / float(n_steps))))
-    dr.rounded_rectangle((x0, y0, x0 + fill_w, y0 + 44), radius=10, fill=(204, 115, 84))
+    dr.rounded_rectangle((x0, y0, x0 + fill_w, y0 + 44), radius=10, fill=RGB_TEXT_BLUE)
     # Draw step text next to bar
-    dr.text((x0 + w_bar + 20, y0 + 5), f"Frame {step_idx + 1}/{n_steps}  |  {label}", fill=(20, 24, 32), font=f_lbl)
+    dr.text((x0 + w_bar + 20, y0 + 5), f"Frame {step_idx + 1}/{n_steps}  |  {label}", fill=RGB_TEXT_BLUE, font=f_lbl)
 
 
 def draw_legend_row(
@@ -314,7 +316,7 @@ def draw_legend_row(
     cx = x0
     for rgb, txt in items:
         dr.rectangle((cx, y, cx + 22, y + 22), fill=rgb, outline=(36, 26, 20), width=2)
-        dr.text((cx + 30, y - 3), txt, fill=(20, 24, 32), font=f_leg)
+        dr.text((cx + 30, y - 3), txt, fill=RGB_TEXT_BLUE, font=f_leg)
         cx += int(dr.textlength(txt, font=f_leg)) + 62
 
 
@@ -465,10 +467,11 @@ def render_gif1_subpanel(frame_idx: int, col_idx: int) -> None:
         json.dump({"png": out_png, "sub": sub}, fh)
 
 
-def build_gif_1() -> None:
-    for f in range(len(GIF1_SPECS)):
-        for c in range(3):
-            subprocess.check_call([sys.executable, os.path.abspath(__file__), "--worker", "g1", str(f), str(c)])
+def build_gif_1(compose_only: bool = False) -> None:
+    if not compose_only:
+        for f in range(len(GIF1_SPECS)):
+            for c in range(3):
+                subprocess.check_call([sys.executable, os.path.abspath(__file__), "--worker", "g1", str(f), str(c)])
 
     W, H = 2560, 1440
     f_title = load_font(38, bold=True)
@@ -485,20 +488,20 @@ def build_gif_1() -> None:
     for f in range(len(GIF1_SPECS)):
         cv = Image.new("RGB", (W, H), (255, 255, 255))
         dr = ImageDraw.Draw(cv)
-        dr.text((48, 22), "C++23 Stereotomy Parameter Sensitivity — Yaw, Bond Grammar, Unit Scale & Cull Mode", fill=(12, 16, 24), font=f_title)
+        dr.text((48, 22), "C++23 Stereotomy Parameter Sensitivity — Yaw, Bond Grammar, Unit Scale & Cull Mode", fill=RGB_TEXT_BLUE, font=f_title)
         draw_progress_pill(dr, 48, 82, 480, f, len(GIF1_SPECS), GIF1_SPECS[f]["tag"], f_sub)
-        dr.line([(48, 142), (W - 48, 142)], fill=(218, 222, 232), width=3)
+        dr.line([(48, 142), (W - 48, 142)], fill=RGB_RULE_BLUE, width=3)
 
         cw = (W - 96 - 56) // 3
         for c in range(3):
             x0 = 48 + c * (cw + 28)
-            dr.text((x0 + 6, 158), col_titles[c], fill=(15, 20, 28), font=f_col)
+            dr.text((x0 + 6, 158), col_titles[c], fill=RGB_TEXT_BLUE, font=f_col)
             meta = json.load(open(os.path.join(WORK_DIR, f"g1_f{f}_c{c}.json")))
             im = Image.open(meta["png"]).convert("RGB")
             im.thumbnail((cw - 12, 1080), Image.Resampling.LANCZOS)
             cv.paste(im, (x0 + (cw - im.width) // 2, 212 + (1080 - im.height) // 2))
-            dr.rounded_rectangle((x0 + 8, 1300, x0 + cw - 8, 1352), radius=8, fill=(246, 248, 252), outline=(222, 226, 234), width=2)
-            dr.text((x0 + 20, 1311), meta["sub"], fill=(24, 28, 36), font=f_sub)
+            dr.rounded_rectangle((x0 + 8, 1300, x0 + cw - 8, 1352), radius=8, fill=(244, 247, 253), outline=RGB_RULE_BLUE, width=2)
+            dr.text((x0 + 20, 1311), meta["sub"], fill=RGB_TEXT_BLUE, font=f_sub)
 
         draw_legend_row(
             dr,
@@ -735,10 +738,11 @@ def render_gif2_tiles(frame_idx: int) -> None:
     grab_fbo(vw, os.path.join(WORK_DIR, f"g2_f{frame_idx}_tiles.png"), w_px, h_px)
 
 
-def build_gif_2() -> None:
-    for f in range(len(GIF2_SPECS)):
-        subprocess.check_call([sys.executable, os.path.abspath(__file__), "--worker", "g2_field", str(f), "0"])
-        subprocess.check_call([sys.executable, os.path.abspath(__file__), "--worker", "g2_tiles", str(f), "0"])
+def build_gif_2(compose_only: bool = False) -> None:
+    if not compose_only:
+        for f in range(len(GIF2_SPECS)):
+            subprocess.check_call([sys.executable, os.path.abspath(__file__), "--worker", "g2_field", str(f), "0"])
+            subprocess.check_call([sys.executable, os.path.abspath(__file__), "--worker", "g2_tiles", str(f), "0"])
 
     W, H = 2560, 1440
     f_title = load_font(38, bold=True)
@@ -751,9 +755,9 @@ def build_gif_2() -> None:
         meta = json.load(open(os.path.join(WORK_DIR, f"g2_f{f}_meta.json")))
         cv = Image.new("RGB", (W, H), (255, 255, 255))
         dr = ImageDraw.Draw(cv)
-        dr.text((48, 22), "Signed Distance & Signed Heat Source Placement — Course Topology & Seam Sensitivity", fill=(12, 16, 24), font=f_title)
+        dr.text((48, 22), "Signed Distance & Signed Heat Source Placement — Course Topology & Seam Sensitivity", fill=RGB_TEXT_BLUE, font=f_title)
         draw_progress_pill(dr, 48, 82, 480, f, len(GIF2_SPECS), meta["label"], f_sub)
-        dr.line([(48, 142), (W - 48, 142)], fill=(218, 222, 232), width=3)
+        dr.line([(48, 142), (W - 48, 142)], fill=RGB_RULE_BLUE, width=3)
 
         cw = (W - 96 - 36) // 2
         headers = [
@@ -766,7 +770,7 @@ def build_gif_2() -> None:
         ]
         for c in range(2):
             x0 = 48 + c * (cw + 36)
-            dr.text((x0 + 8, 158), headers[c], fill=(15, 20, 28), font=f_col)
+            dr.text((x0 + 8, 158), headers[c], fill=RGB_TEXT_BLUE, font=f_col)
             im = Image.open(pngs[c]).convert("RGB")
             im.thumbnail((cw - 16, 1120), Image.Resampling.LANCZOS)
             cv.paste(im, (x0 + (cw - im.width) // 2, 214 + (1120 - im.height) // 2))
@@ -1110,10 +1114,11 @@ def render_gif3_subpanel(frame_idx: int, col_idx: int) -> None:
         json.dump({"png": out_png, "sub": sub}, fh)
 
 
-def build_gif_3() -> None:
-    for f in range(len(GIF3_SPECS)):
-        for c in range(3):
-            subprocess.check_call([sys.executable, os.path.abspath(__file__), "--worker", "g3", str(f), str(c)])
+def build_gif_3(compose_only: bool = False) -> None:
+    if not compose_only:
+        for f in range(len(GIF3_SPECS)):
+            for c in range(3):
+                subprocess.check_call([sys.executable, os.path.abspath(__file__), "--worker", "g3", str(f), str(c)])
 
     W, H = 2560, 1440
     f_title = load_font(38, bold=True)
@@ -1130,20 +1135,20 @@ def build_gif_3() -> None:
     for f in range(len(GIF3_SPECS)):
         cv = Image.new("RGB", (W, H), (255, 255, 255))
         dr = ImageDraw.Draw(cv)
-        dr.text((48, 22), "BFF Conformal Flattening Sensitivity — Boundary Curvature, UV Orientation & 3D Clash Repair", fill=(12, 16, 24), font=f_title)
+        dr.text((48, 22), "BFF Conformal Flattening Sensitivity — Boundary Curvature, UV Orientation & 3D Clash Repair", fill=RGB_TEXT_BLUE, font=f_title)
         draw_progress_pill(dr, 48, 82, 480, f, len(GIF3_SPECS), GIF3_SPECS[f]["tag"], f_sub)
-        dr.line([(48, 142), (W - 48, 142)], fill=(218, 222, 232), width=3)
+        dr.line([(48, 142), (W - 48, 142)], fill=RGB_RULE_BLUE, width=3)
 
         cw = (W - 96 - 56) // 3
         for c in range(3):
             x0 = 48 + c * (cw + 28)
-            dr.text((x0 + 6, 158), col_titles[c], fill=(15, 20, 28), font=f_col)
+            dr.text((x0 + 6, 158), col_titles[c], fill=RGB_TEXT_BLUE, font=f_col)
             meta = json.load(open(os.path.join(WORK_DIR, f"g3_f{f}_c{c}.json")))
             im = Image.open(meta["png"]).convert("RGB")
             im.thumbnail((cw - 12, 1080), Image.Resampling.LANCZOS)
             cv.paste(im, (x0 + (cw - im.width) // 2, 212 + (1080 - im.height) // 2))
-            dr.rounded_rectangle((x0 + 8, 1300, x0 + cw - 8, 1352), radius=8, fill=(246, 248, 252), outline=(222, 226, 234), width=2)
-            dr.text((x0 + 20, 1311), meta["sub"], fill=(24, 28, 36), font=f_sub)
+            dr.rounded_rectangle((x0 + 8, 1300, x0 + cw - 8, 1352), radius=8, fill=(244, 247, 253), outline=RGB_RULE_BLUE, width=2)
+            dr.text((x0 + 20, 1311), meta["sub"], fill=RGB_TEXT_BLUE, font=f_sub)
 
         draw_legend_row(
             dr,
@@ -1291,10 +1296,11 @@ def render_gif4_subpanel(frame_idx: int, col_idx: int) -> None:
         json.dump({"png": out_png, "sub": sub}, fh)
 
 
-def build_gif_4() -> None:
-    for f in range(len(GIF4_SPECS)):
-        for c in range(3):
-            subprocess.check_call([sys.executable, os.path.abspath(__file__), "--worker", "g4", str(f), str(c)])
+def build_gif_4(compose_only: bool = False) -> None:
+    if not compose_only:
+        for f in range(len(GIF4_SPECS)):
+            for c in range(3):
+                subprocess.check_call([sys.executable, os.path.abspath(__file__), "--worker", "g4", str(f), str(c)])
 
     W, H = 2560, 1440
     f_title = load_font(38, bold=True)
@@ -1311,20 +1317,20 @@ def build_gif_4() -> None:
     for f in range(len(GIF4_SPECS)):
         cv = Image.new("RGB", (W, H), (255, 255, 255))
         dr = ImageDraw.Draw(cv)
-        dr.text((48, 22), "Essential Masonry & MILP Parameters — DR Equilibrium, Pairing Mode, Grid Scale & Wythes", fill=(12, 16, 24), font=f_title)
+        dr.text((48, 22), "Essential Masonry & MILP Parameters — DR Equilibrium, Pairing Mode, Grid Scale & Wythes", fill=RGB_TEXT_BLUE, font=f_title)
         draw_progress_pill(dr, 48, 82, 480, f, len(GIF4_SPECS), GIF4_SPECS[f]["tag"], f_sub)
-        dr.line([(48, 142), (W - 48, 142)], fill=(218, 222, 232), width=3)
+        dr.line([(48, 142), (W - 48, 142)], fill=RGB_RULE_BLUE, width=3)
 
         cw = (W - 96 - 56) // 3
         for c in range(3):
             x0 = 48 + c * (cw + 28)
-            dr.text((x0 + 6, 158), col_titles[c], fill=(15, 20, 28), font=f_col)
+            dr.text((x0 + 6, 158), col_titles[c], fill=RGB_TEXT_BLUE, font=f_col)
             meta = json.load(open(os.path.join(WORK_DIR, f"g4_f{f}_c{c}.json")))
             im = Image.open(meta["png"]).convert("RGB")
             im.thumbnail((cw - 12, 1080), Image.Resampling.LANCZOS)
             cv.paste(im, (x0 + (cw - im.width) // 2, 212 + (1080 - im.height) // 2))
-            dr.rounded_rectangle((x0 + 8, 1300, x0 + cw - 8, 1352), radius=8, fill=(246, 248, 252), outline=(222, 226, 234), width=2)
-            dr.text((x0 + 20, 1311), meta["sub"], fill=(24, 28, 36), font=f_sub)
+            dr.rounded_rectangle((x0 + 8, 1300, x0 + cw - 8, 1352), radius=8, fill=(244, 247, 253), outline=RGB_RULE_BLUE, width=2)
+            dr.text((x0 + 20, 1311), meta["sub"], fill=RGB_TEXT_BLUE, font=f_sub)
 
         draw_legend_row(
             dr,
@@ -1346,6 +1352,7 @@ def build_gif_4() -> None:
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--gif", default="all", choices=["1", "2", "3", "4", "all"])
+    parser.add_argument("--compose-only", action="store_true")
     parser.add_argument("--worker", nargs=3, metavar=("KIND", "FRAME", "COL"))
     args = parser.parse_args()
 
@@ -1367,13 +1374,13 @@ def main() -> None:
     targets = ["1", "2", "3", "4"] if args.gif == "all" else [args.gif]
     for t in targets:
         if t == "1":
-            build_gif_1()
+            build_gif_1(compose_only=args.compose_only)
         elif t == "2":
-            build_gif_2()
+            build_gif_2(compose_only=args.compose_only)
         elif t == "3":
-            build_gif_3()
+            build_gif_3(compose_only=args.compose_only)
         elif t == "4":
-            build_gif_4()
+            build_gif_4(compose_only=args.compose_only)
 
 
 if __name__ == "__main__":
