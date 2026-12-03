@@ -18,7 +18,8 @@ Here the course curves are the level sets of one scalar field phi on the thrust 
 the MADA tile courses are (tools/tiling/mada/signed_distance.py): the heat-method geodesic distance to the supports,
 its gradient smoothed and turned square to the free edges within EDGE metres of them (a second distance field, to
 the edge arches and openings, where the force runs along the edge), divided by the course height (70 cm at the
-supports, 40 cm at the farthest point, lower where the stones are thicker so that they weigh the same) and integrated by least squares (a Poisson equation, phi = 0 on the supports).
+supports, 40 cm at the farthest point, lower where the stones are thicker so that they weigh the same) and integrated
+by least squares (a Poisson equation, phi = 0 on the supports).
 So the courses are offsets of the supports, ring-shaped around the internal touchdown, meeting at ridges where two
 supports are equally far, and square to every open edge, as in the course drawing of the built vault (DETAIL 2016,
 Fig. 10b), which was drawn partly by hand. FIELD = "distance" leaves out the turn at the free edges; FIELD = "force"
@@ -32,11 +33,20 @@ It then measures the new pattern against the stones as built in plan, centimetre
 lies from the closest joint of the other pattern, and the share within 5 and 10 cm, for all joints and for the bed
 joints alone. The rules alone reach about 60 % of the bed joint length within 10 cm (a pattern placed at random reaches
 48 %): the courses of the built vault keep their own phase in every leg and are denser around the internal support,
-decisions of the hand-drawn patches that no global parameter reproduces. FIELD = "built" (the default) reproduces the
-pattern as drawn by hand: every triangle of the thrust surface takes the stone above it (along the surface normal),
-so the voussoirs are the 399 stones and their bed and head joints follow the stone outlines, 1.6 cm from them on
-average and all within 10 cm; phi is fitted to their courses (numbered automatically from the shared joints) for the
-stripes.
+decisions of the hand-drawn patches that no global parameter reproduces.
+
+FIELD = "lines" (the default) therefore takes the pattern as drawn lines (LINES, a JSON file): 69 course lines, each a
+polyline on the middle surface with a point where a head joint meets it, and 331 head joints, each one straight line
+from a course line to the next (or to the edge). No outline of a stone is drawn, and no outline of the vault: every
+line is laid on the thrust surface and walked from triangle to triangle, the edges it crosses are joints, a line that
+ends free runs on to the edge of the surface, and what hangs together between the joints is a voussoir. That gives the
+399 voussoirs of the vault, one under every stone, their joints 0.4 cm from the joints of the stones on average and
+all within 5 cm (the stones stand 1 - 3 cm apart). JOINTS = False cuts along the course lines alone: the course
+stripes of DETAIL 2016, Fig. 10b. The lines were read from the stones (the line that runs through a T-junction is a
+course line, the one that ends there a head joint); rules do not give them: with the course lines as built, head
+joints set evenly along each course, with the number of stones as built, come within 10 cm of the built ones for 58 %.
+FIELD = "built" gives every triangle of the thrust surface the stone above it (along the surface normal) instead; phi
+is then fitted to the stones' courses (numbered automatically from the shared joints) for the stripes.
 FIELD = "guides" takes a few course lines as input instead of drawn patches: polylines in plan with their course
 numbers (GUIDES, a JSON file); phi passes through them and follows the rules in between. The file given holds every
 second course line of the vault as built (five lines, 27 pieces), which brings about three quarters of the bed joints
@@ -65,8 +75,11 @@ from scipy.spatial import cKDTree
 HERE = os.path.dirname(os.path.abspath(__file__))
 HEIGHT = 0.70, 0.40                                   # course height at the supports and at the top, m
 WIDTH = 0.50                                          # voussoir length along a course, m
-SUBDIVIDE = 3                                         # 1-to-4 splits of the thrust network triangles
-FIELD = "built"                                       # courses: "distance", "edges" (square to free edges), "force", "built" (fit), "guides"
+MESH = 0.06                                           # m, longest edge of the triangles the thrust surface is refined into
+FIELD = "lines"                                       # "lines" (drawn joint lines), "guides", "built" (the stones), "edges", "distance", "force" (rules)
+LINES = os.path.join(HERE, "..", "..", "data", "templates", "armadillo", "armadillo_joint_lines.json")  # FIELD = "lines"
+JOINTS = True                                         # False: the course lines alone, without the head joints (the course stripes)
+REACH = 0.25                                          # m, a drawn line that ends free is carried on this far, across the edge
 GUIDES = os.path.join(HERE, "..", "..", "data", "templates", "armadillo", "armadillo_guide_curves.json")  # FIELD = "guides"
 EDGE = 0.6                                            # m, band along the free edges where the courses turn square to them
 FIT = 50.0                                            # 1/m2, pull of phi to the courses of the stones as built (FIELD = "built")
@@ -102,22 +115,69 @@ for _ in range(SMOOTH):                               # the triangulated diagram
     N = 0.5 * N + 0.5 * np.array([N[[k_i[n] for n in form.vertex_neighbors(v)]].mean(0) for v in form.vertices()])
 
 
-def subdivide(V, F, N, support):
-    """split every triangle into four at its edge midpoints, the tensors averaged, a midpoint between supports a support."""
+# the fit of step 3 leaves a triangle or two turned over (a node pulled across the edge opposite, at the foot of a
+# support): the nodes of such a triangle move to the middle of their neighbours until it lies the right way up again
+around = [set() for _ in V]
+for i, j, k in F:
+    around[i] |= {j, k}; around[j] |= {i, k}; around[k] |= {i, j}
+pairs = {}
+for t, f_ in enumerate(F):
+    for k in range(3):
+        pairs.setdefault((min(f_[k], f_[(k + 1) % 3]), max(f_[k], f_[(k + 1) % 3])), []).append(t)
+on_edge = np.zeros(len(V), bool)
+on_edge[[i for key, t in pairs.items() if len(t) == 1 for i in key]] = True
+pairs = np.array([t for t in pairs.values() if len(t) == 2])
+for turned_over in range(10):
+    normal = np.cross(V[F[:, 1]] - V[F[:, 0]], V[F[:, 2]] - V[F[:, 0]])
+    normal /= np.linalg.norm(normal, axis=1)[:, None] + 1e-12
+    against = np.einsum("ij,ij->i", normal[pairs[:, 0]], normal[pairs[:, 1]]) < -0.5
+    size = np.linalg.norm(np.cross(V[F[:, 1]] - V[F[:, 0]], V[F[:, 2]] - V[F[:, 0]]), axis=1)
+    turned = np.unique(np.where(size[pairs[against, 0]] < size[pairs[against, 1]], pairs[against, 0], pairs[against, 1]))  # the smaller one
+    if not len(turned):
+        break
+    for i in set(F[turned].ravel()):
+        if not on_edge[i] and not support[i]:
+            V[i] = V[list(around[i])].mean(0)
+
+
+def refine(V, F, N, support, longest):
+    """split every edge longer than `longest` at its midpoint (the tensors averaged, a midpoint between supports a
+    support) and every triangle along with its split edges, into two, three or four."""
     E = np.sort(np.vstack([F[:, [0, 1]], F[:, [1, 2]], F[:, [2, 0]]]), axis=1)
     E, index = np.unique(E, axis=0, return_inverse=True)
-    m = len(V) + index.reshape(3, -1).T
-    a, b, c = F.T
-    ab, bc, ca = m.T
-    F = np.vstack([np.column_stack(t) for t in ([a, ab, ca], [ab, b, bc], [ca, bc, c], [ab, bc, ca])])
-    V = np.vstack([V, V[E].mean(1)])
-    N = np.concatenate([N, N[E].mean(1)])
-    support = np.concatenate([support, support[E].all(1)])
-    return V, F, N, support
+    split = np.linalg.norm(V[E[:, 0]] - V[E[:, 1]], axis=1) > longest
+    middle = np.full(len(E), -1)
+    middle[split] = len(V) + np.arange(split.sum())
+    m = middle[index.reshape(3, -1).T]                 # per triangle: the midpoints of ab, bc, ca, or -1
+    count = (m >= 0).sum(1)
+    out = [F[count == 0]]
+    a, b, c = F[count == 3].T
+    ab, bc, ca = m[count == 3].T
+    out += [np.column_stack(t) for t in ([a, ab, ca], [ab, b, bc], [ca, bc, c], [ab, bc, ca])]
+    for k in range(3):                                # turned so that the edge that differs from the other two comes first
+        turn = [k, (k + 1) % 3, (k + 2) % 3]
+        one = (count == 1) & (m[:, k] >= 0)
+        a, b, c = F[one][:, turn].T
+        ab = m[one, k]
+        out += [np.column_stack(t) for t in ([a, ab, c], [ab, b, c])]
+        two = (count == 2) & (m[:, k] < 0)
+        a, b, c = F[two][:, turn].T                   # ab is whole, bc and ca are split
+        bc, ca = m[two, (k + 1) % 3], m[two, (k + 2) % 3]
+        out += [np.column_stack(t) for t in ([c, ca, bc], [a, b, bc], [a, bc, ca])]
+    V = np.vstack([V, V[E[split]].mean(1)])
+    N = np.concatenate([N, N[E[split]].mean(1)])
+    support = np.concatenate([support, support[E[split]].all(1)])
+    return V, np.vstack(out), N, support, split.sum()
 
 
-for _ in range(SUBDIVIDE):
-    V, F, N, support = subdivide(V, F, N, support)
+# the longest edges first, so that the long thin triangles of the fans at the supports end up as well shaped as the rest
+longest = 2.0
+while True:
+    V, F, N, support, split = refine(V, F, N, support, longest)
+    if not split:
+        if longest == MESH:
+            break
+        longest = max(MESH, longest / np.sqrt(2))
 A, B, C = V[F[:, 0]], V[F[:, 1]], V[F[:, 2]]
 normal = np.cross(B - A, C - A)
 area = np.linalg.norm(normal, axis=1) / 2
@@ -192,7 +252,7 @@ if FIELD == "force":
 else:
     direction = (1 - edge_weight[:, None]) * away + edge_weight[:, None] * along_edge
 direction /= np.linalg.norm(direction, axis=1)[:, None] + 1e-12
-if FIELD in ("force", "edges", "built", "guides"):
+if FIELD in ("force", "edges", "built", "guides", "lines"):
     level = np.clip(geodesic[F].mean(1) / farthest, 0, 1)
     height = HEIGHT[0] + (HEIGHT[1] - HEIGHT[0]) * level
     zb_, zt_ = stone(((A + B + C) / 3)[:, :2])
@@ -449,15 +509,95 @@ if FIELD == "built":
     label[gap] = label[have[cKDTree(centroid[have]).query(centroid[gap])[1]]]
     course_of_triangle = course_of_stone[label]
 
-# 8. clean up: a voussoir keeps only its largest connected piece, and pieces or voussoirs smaller than a quarter of
-# the target size go to the neighbour they share the longest joint with
 edge_triangles = {}
 for t in range(len(F)):
     for k in range(3):
         key = (min(F[t, k], F[t, (k + 1) % 3]), max(F[t, k], F[t, (k + 1) % 3]))
         edge_triangles.setdefault(key, []).append(t)
+inner_edges = np.array([key for key, t in edge_triangles.items() if len(t) == 2])
 inner_pairs = np.array([t for t in edge_triangles.values() if len(t) == 2])
-smallest = 0.0 if FIELD == "built" else 0.25 * WIDTH * HEIGHT[1]
+
+if FIELD == "lines":
+    # the voussoirs from drawn lines (LINES: course lines and head joints, polylines on the middle surface of the vault):
+    # every point goes onto the thrust surface, every segment is walked from triangle to triangle straight to its end, a
+    # line that ends free is carried on to the edge of the surface (REACH at most); the edges of the surface crossed on
+    # the way are joints, and the triangles that hang together without crossing a joint are one voussoir
+    drawn = json.load(open(LINES))
+    courses_drawn = len(drawn["courses"])
+    drawn = [np.array(line, float) for line in drawn["courses"] + (drawn["joints"] if JOINTS else [])]
+    times, passing = {}, set()
+    for line in drawn:
+        passing.update(tuple(point) for point in line[1:-1])
+        for point in line:
+            times[tuple(point)] = times.get(tuple(point), 0) + 1
+    nodes = np.array(list(times))
+    # every drawn point onto the thrust surface: the closest of the triangles around it
+    def onto_surface(point):
+        _, near = triangle_tree.query(point, k=64)
+        corners = np.stack([A[near], B[near], C[near]], axis=1)
+        w = np.linalg.solve(np.stack([A[near] - C[near], B[near] - C[near], normal[near]], axis=2), (point - C[near])[:, :, None])[:, :, 0]
+        on = np.where(((w[:, 0] >= 0) & (w[:, 1] >= 0) & (w[:, 0] + w[:, 1] <= 1))[:, None], point - w[:, 2:] * normal[near], np.inf)
+        for k in range(3):                            # or on one of the three sides
+            a, b = corners[:, k], corners[:, (k + 1) % 3]
+            s_ = np.clip(np.einsum("ij,ij->i", point - a, b - a) / np.einsum("ij,ij->i", b - a, b - a), 0, 1)
+            side = a + s_[:, None] * (b - a)
+            closer = np.linalg.norm(side - point, axis=1) < np.linalg.norm(on - point, axis=1)
+            on[closer] = side[closer]
+        best = np.argmin(np.linalg.norm(on - point, axis=1))
+        return near[best], on[best]
+
+    def walk(t, p, q, goal):
+        """cut the edges of the surface from triangle t at p straight towards q, up to triangle goal; the triangle reached."""
+        d = q - p
+        length = np.linalg.norm(d)
+        m = np.cross(d, normal[t] + (normal[goal] if goal >= 0 else normal[t]))
+        came = None
+        for _ in range(100000):
+            if t == goal:
+                break
+            side = (V[F[t]] - p) @ m
+            side[side == 0] = 1e-12
+            leave = None
+            for k in range(3):
+                a, b = F[t, k], F[t, (k + 1) % 3]
+                key = (min(a, b), max(a, b))
+                if side[k] * side[(k + 1) % 3] < 0 and key != came:
+                    along = (V[a] + side[k] / (side[k] - side[(k + 1) % 3]) * (V[b] - V[a]) - p) @ d / length
+                    if leave is None or along > leave[0]:
+                        leave = along, key
+            if leave is None or leave[0] > length:
+                break
+            came = leave[1]
+            crossed.add(came)
+            if len(edge_triangles[came]) == 1:
+                return -1                              # over the edge of the surface
+            t = [n for n in edge_triangles[came] if n != t][0]
+        return t
+
+    triangle_tree = cKDTree(centroid)
+    crossed, lost, as_drawn = set(), 0, []
+    for n_, line in enumerate(drawn):
+        as_drawn += list(zip(line[:-1], line[1:]))
+        where = [onto_surface(point) for point in line]
+        # an end that no line passes (for a head joint: that no line touches) is free, and carried on
+        free = [tuple(line[end]) not in passing and (n_ < courses_drawn or times[tuple(line[end])] == 1) for end in (0, -1)]
+        if free[0]:
+            (t0, a_), (t1, b_) = where[:2]
+            walk(t0, a_, a_ + REACH * (a_ - b_) / np.linalg.norm(a_ - b_), -2)
+        for n, ((t0, a_), (t1, b_)) in enumerate(zip(where[:-1], where[1:])):
+            if free[1] and n == len(line) - 2:
+                walk(t0, a_, b_ + REACH * (b_ - a_) / np.linalg.norm(b_ - a_), -2)
+            else:
+                lost += walk(t0, a_, b_, t1) != t1
+    cut = np.array([tuple(key) in crossed for key in inner_edges])
+    label = connected_components(coo_matrix((np.ones((~cut).sum()), inner_pairs[~cut].T), shape=(len(F), len(F))), directed=False)[1]
+    course_of_triangle = np.zeros(len(F), int)
+    print(f"   drawn lines: {courses_drawn} course lines and {len(drawn) - courses_drawn} head joints, {len(times)} points, "
+          f"{cut.sum()} edges of the surface cut, {lost} segments ended beside the triangle of their end point")
+
+# 8. clean up: a voussoir keeps only its largest connected piece, and pieces or voussoirs smaller than a quarter of
+# the target size go to the neighbour they share the longest joint with
+smallest = 0.0 if FIELD == "built" else 0.004 if FIELD == "lines" else 0.25 * WIDTH * HEIGHT[1]
 for _ in range(10):
     same = label[inner_pairs[:, 0]] == label[inner_pairs[:, 1]]
     pieces = connected_components(coo_matrix((np.ones(same.sum()), inner_pairs[same].T), shape=(len(F), len(F))), directed=False)[1]
@@ -501,8 +641,19 @@ smooth = np.array([len(n) == 2 and not on_rim[i] for i, n in enumerate(links)])
 idx = np.flatnonzero(smooth)
 pair = np.array([links[i] for i in idx])
 X = V.copy()
-for _ in range(200):
+for _ in range(0 if FIELD == "lines" else 200):
     X[idx] = 0.5 * X[idx] + 0.25 * (X[pair[:, 0]] + X[pair[:, 1]])
+if FIELD == "lines":
+    # the joints run along edges of the surface next to the drawn lines: every vertex of a joint moves onto the closest
+    # drawn line (a vertex where three voussoirs meet onto the closest drawn point)
+    fine = np.vstack([a_ + np.linspace(0, 1, max(2, int(np.linalg.norm(b_ - a_) / 0.002)))[:, None] * (b_ - a_) for a_, b_ in as_drawn])
+    count = np.array([len(n) for n in links])
+    on_joint = np.flatnonzero((count >= 2) & ~on_rim)
+    target = fine[cKDTree(fine).query(V[on_joint])[1]]
+    corner = count[on_joint] >= 3
+    distance, nearest = cKDTree(nodes).query(V[on_joint[corner]])
+    target[corner] = np.where((distance < 0.12)[:, None], nodes[nearest], target[corner])
+    X[on_joint] = target
 
 # outlines: the boundary loop of every voussoir, from its triangles' edges
 loops = [[] for _ in used]
@@ -567,8 +718,18 @@ for s_ in stones:
     _, nearest = tree.query(centre)
     face = max(s_.faces(), key=lambda f: np.dot(s_.face_normal(f), vertex_normal[nearest]) * (s_.face_area(f) > 0.02))
     loop = np.array(s_.face_coordinates(face))
+    if FIELD == "lines":                              # drawn on the middle surface: every corner halfway to the intrados
+        below = {}
+        for other in s_.faces():
+            ring = s_.face_vertices(other)
+            for a_, b_ in zip(ring, ring[1:] + ring[:1]):
+                if (a_ in s_.face_vertices(face)) != (b_ in s_.face_vertices(face)):
+                    below[a_ if a_ in s_.face_vertices(face) else b_] = b_ if a_ in s_.face_vertices(face) else a_
+        loop = 0.5 * (loop + np.array([s_.vertex_coordinates(below[v]) for v in s_.face_vertices(face)]))
     built_edges += list(zip(loop, np.roll(loop, -1, 0)))
-for top in tops:                                      # the extrados outlines, as for the stones
+for top, polygon in zip(tops, polygons):              # the extrados outlines, as for the stones (or the middle ones)
+    if FIELD == "lines":
+        top = np.vstack([polygon, polygon[:1]])
     new_edges += list(zip(top[:-1], top[1:]))
 
 triangle_tree = cKDTree(centroid)
@@ -600,7 +761,8 @@ print(f"   the stones as built against the new courses: {100 * bed_:.0f} % of th
 # the pattern measured against the stones as built, in plan: both joint networks sampled every centimetre (as pixels of
 # 1 cm), every sample's distance to the closest joint of the other network, away from the outline (8 cm), for all joints
 # and for the bed joints (across the force) alone. Courses of 40 - 80 cm put at random give about a third within 10 cm.
-rim_tree = cKDTree(V[rim, :2])
+in_space = 3 if FIELD == "lines" else 2               # the drawn lines are measured where they are, not in plan
+rim_tree = cKDTree(V[rim, :in_space])
 
 
 def samples(segments, bed_only):
@@ -608,8 +770,8 @@ def samples(segments, bed_only):
     _, t = triangle_tree.query(0.5 * (a + b))
     d = b - a
     across = np.abs(np.einsum("ij,ij->i", d, flow[t])) < np.cos(np.radians(45)) * np.linalg.norm(d, axis=1)
-    out = [p_[:2] + s_ * (q_[:2] - p_[:2]) for p_, q_, keep in zip(a, b, across | (not bed_only))
-           if keep for s_ in np.linspace(0, 1, max(2, int(np.linalg.norm(q_[:2] - p_[:2]) / 0.01)))]
+    out = [p_[:in_space] + s_ * (q_[:in_space] - p_[:in_space]) for p_, q_, keep in zip(a, b, across | (not bed_only))
+           if keep for s_ in np.linspace(0, 1, max(2, int(np.linalg.norm(q_[:in_space] - p_[:in_space]) / 0.01)))]
     out = np.array(out)
     return out[rim_tree.query(out)[0] > 0.08]
 
@@ -619,7 +781,8 @@ for kind, bed_only in (("all joints", False), ("bed joints", True)):
     to_built, to_new = cKDTree(built_).query(new_)[0], cKDTree(new_).query(built_)[0]
     print(f"   {kind}: new to built {100 * to_built.mean():.1f} cm on average, {100 * np.mean(to_built < 0.05):.0f} / "
           f"{100 * np.mean(to_built < 0.10):.0f} % within 5 / 10 cm; built to new {100 * to_new.mean():.1f} cm, "
-          f"{100 * np.mean(to_new < 0.05):.0f} / {100 * np.mean(to_new < 0.10):.0f} %")
+          f"{100 * np.mean(to_new < 0.05):.0f} / {100 * np.mean(to_new < 0.10):.0f} %; within 1 / 2 cm: "
+          f"{100 * np.mean(to_built < 0.01):.0f} / {100 * np.mean(to_built < 0.02):.0f} % and {100 * np.mean(to_new < 0.01):.0f} / {100 * np.mean(to_new < 0.02):.0f} %")
 
 # viewer, from above with the leg at the bottom as in the papers' figures: the course stripes (the bed joints phi = k
 # on the thrust surface), the new voussoirs (courses in two alternating greys) and the stones as built
@@ -642,12 +805,17 @@ if SHOW:
     surface = Mesh.from_vertices_and_faces(V.tolist(), F.tolist())
     group = viewer.scene.add_group(name="course stripes")
     group.add(surface, facecolor=Color.grey().lightened(80), show_lines=False)
-    for k in range(1, K + 1):
+    for k in range(1, K + 1) if FIELD != "lines" else []:
         for points, closed in isolines(k):
             points = np.vstack([points, points[:1]]) if closed else points
             group.add(Polyline(points.tolist()), linecolor=Color.black(), linewidth=1.5)
     for points in [V[[i, j]] for (i, j), c in edge_count.items() if c == 1]:
         group.add(Polyline(points.tolist()), linecolor=Color.black(), linewidth=1.5)
+    if FIELD == "lines":                             # the drawn course lines
+        for n_, line in enumerate(drawn):
+            course = n_ < courses_drawn
+            if course:
+                group.add(Polyline((line + [0.0, 0.0, 0.08]).tolist()), linecolor=Color.black(), linewidth=2.5)
     if FIELD == "guides":
         plan = cKDTree(V[:, :2])
         for guide in json.load(open(GUIDES))["guides"]:
@@ -658,7 +826,7 @@ if SHOW:
     light, dark = Color.grey().lightened(70), Color.grey().lightened(35)
     group = viewer.scene.add_group(name="new voussoirs")
     for block, k in zip(blocks, course_of):
-        group.add(block.transformed(to_left[1]), facecolor=light if k % 2 or FIELD == "built" else dark, show_lines=False)
+        group.add(block.transformed(to_left[1]), facecolor=light if k % 2 or FIELD in ("built", "lines") else dark, show_lines=False)
     for top in tops:
         group.add(Polyline(top.tolist()).transformed(to_left[1]), linecolor=Color.black(), linewidth=1.5)
     group = viewer.scene.add_group(name="stones as built")
@@ -666,6 +834,6 @@ if SHOW:
         group.add(s_.transformed(to_left[2]), facecolor=Color.grey().lightened(55), linecolor=Color.black(), linewidth=1.5)
 
     tags = viewer.scene.add_group(name="labels")
-    for i, text in enumerate([f"{K + 1} courses", f"{len(blocks)} voussoirs", f"{len(stones)} stones as built"]):
+    for i, text in enumerate([f"{courses_drawn} drawn course lines" if FIELD == "lines" else f"{K + 1} courses", f"{len(blocks)} voussoirs", f"{len(stones)} stones as built"]):
         tags.add(Tag(text, [box.xmin + box.xsize / 2 - i * step + 1.0, box.ymax + 1.2, 0.0]))
     viewer.show()
