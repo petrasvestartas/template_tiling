@@ -136,7 +136,6 @@ print(f"   published q: crown {crown:.2f} m, network - stone middle {deviation.m
 if SHOW:
     from compas.geometry import Line
     from compas_viewer import Viewer
-    from compas_viewer.scene import Tag
 
     def ramp(i):
         """blue below the stone middle surface, red above, grey on it."""
@@ -154,10 +153,4 @@ if SHOW:
         i, j = k_i[u], k_i[v]
         e = np.nanmean([z[i] - zmid[i] if has[i] else np.nan, z[j] - zmid[j] if has[j] else np.nan])
         network.add(Line(*form.edge_coordinates((u, v))), linecolor=ramp(0.0 if np.isnan(e) else e), linewidth=2)
-    legend = viewer.scene.add_group(name="legend -0.4 - +0.4 m")
-    x0, y0, width = box.xmin, box.ymin - 1.0, 0.5 * box.xsize
-    for i in range(20):
-        legend.add(Line([x0 + width * i / 20, y0, 0.0], [x0 + width * (i + 1) / 20, y0, 0.0]), linecolor=ramp(-0.4 + 0.8 * i / 19), linewidth=8)
-    legend.add(Tag("-0.4 m", [x0 - 1.2, y0, 0.0]))
-    legend.add(Tag("+0.4 m", [x0 + width + 0.1, y0, 0.0]))
     viewer.show()

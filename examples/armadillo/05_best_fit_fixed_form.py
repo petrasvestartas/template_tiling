@@ -206,12 +206,6 @@ if SHOW:
             group.add(Line(*dual.edge_coordinates((a_, b_))), linecolor=color)
         group.add(Tag(name, [x0 + 0.3 * size * dual_box.xsize, box.ymin + size * dual_box.ysize + 0.6, 0.0]))
         x0 += size * dual_box.xsize + 1.5
-    legend = viewer.scene.add_group(name="legend: fitted / published force, 0.5 - 2")
-    lx, ly, width = box.xmax + 1.5, box.ymin - 1.0, 0.5 * box.xsize
-    for i in range(20):
-        legend.add(Line([lx + width * i / 20, ly, 0.0], [lx + width * (i + 1) / 20, ly, 0.0]), linecolor=ramp(2 ** (-1 + 2 * i / 19)), linewidth=8)
-    legend.add(Tag("x 0.5", [lx - 1.3, ly, 0.0]))
-    legend.add(Tag("x 2", [lx + width + 0.2, ly, 0.0]))
     middle = [(box.xmin + x0) / 2, box.ymin + box.ysize / 2, 1.0]
     viewer.renderer.camera.target = middle
     viewer.renderer.camera.position = [middle[0], middle[1] - 0.8 * (x0 - box.xmin), 0.65 * (x0 - box.xmin)]

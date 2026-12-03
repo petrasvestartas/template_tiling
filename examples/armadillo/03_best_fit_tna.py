@@ -10,6 +10,8 @@ unknown (q = exp(u), compression only), started from the published q, and a damp
 - the height of every node on the middle surface of the stones, at the node's own (moving) plan position;
 - a penalty when a node comes closer than 10 % of the thickness to the intrados or the extrados;
 - a weak pull of every node to its place in the published plan, so the pattern stays the published one.
+- a pull of every force density to the published one times a single scale, so the forces stay those of Fig. 5 where
+  the stones allow it (REG; step 6 compares weaker and stronger pulls).
 
 compas_tna `vertical_from_q` then gives the heights and the reactions from the fitted q, and the force diagram is
 placed from q as in step 1, in kN. The reactions are summed per support as in Van Mele et al., IASS 2016: A the leg,
@@ -31,8 +33,10 @@ from scipy.sparse import diags
 from scipy.sparse.linalg import splu
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-ITERATIONS = 50
+ITERATIONS = globals().get("ITERATIONS", 50)
 PLAN = 0.3                                            # weight of the pull to the published plan, against 1 for height
+BAND = globals().get("BAND", 20.0)                    # weight of the penalty for a node outside the stones
+REG = globals().get("REG", 0.1)                       # weight of the pull of every log q to the published log q
 
 SHOW = globals().get("SHOW", True)
 
@@ -101,7 +105,7 @@ def residual(u):
     q = np.exp(u)
     X, _ = network(q)
     out, _, middle = band(X)
-    return np.concatenate([X[:, 2] - middle, 5 * out, PLAN * (X[:, :2] - X0[free, :2]).ravel(), 1e-3 * (u - u0), 10 * thrust(q, X)]), X
+    return np.concatenate([X[:, 2] - middle, BAND * out, PLAN * (X[:, :2] - X0[free, :2]).ravel(), REG * (u - u0), 10 * thrust(q, X)]), X
 
 
 def jacobian(u, X):
@@ -116,7 +120,7 @@ def jacobian(u, X):
     dz = dX[2] - gx[:, None] * dX[0] - gy[:, None] * dX[1]
     _, outside, _ = band(X)
     dT = [(TD * q * (C @ XX[:, d])) + (TD * q) @ (Ci @ dX[d]) for d in range(2)]
-    return np.vstack([dz, 5 * outside[:, None] * dz, PLAN * np.stack([dX[0], dX[1]], 1).reshape(-1, len(q)), 1e-3 * np.eye(len(q)), 10 * np.array(dT)])
+    return np.vstack([dz, BAND * outside[:, None] * dz, PLAN * np.stack([dX[0], dX[1]], 1).reshape(-1, len(q)), REG * np.eye(len(q)), 10 * np.array(dT)])
 
 
 # 3. best fit: the best single scale of the published q first, then damped Gauss-Newton on u = log q
@@ -125,7 +129,8 @@ errors = []
 for s in scales:
     X, _ = network(s * q0)
     errors.append(np.sqrt(np.mean((X[:, 2] - band(X)[2]) ** 2)))
-u0 = np.log(np.maximum(scales[np.argmin(errors)] * q0, 1e-4 * np.median(q0)))
+scale0 = scales[np.argmin(errors)]
+u0 = np.log(np.maximum(scale0 * q0, 1e-4 * np.median(q0)))
 u = u0.copy()
 r, X = residual(u)
 damping = 1e-2
@@ -155,8 +160,10 @@ hit[fixed] = False
 inside = (xyz[:, 2] >= zb) & (xyz[:, 2] <= zt)
 deviation = (xyz[:, 2] - (zb + zt) / 2)[hit]
 move = np.linalg.norm(xyz[free, :2] - X0[free, :2], axis=1)
+change = np.abs(np.log(q / np.exp(u0)))
 print(f"3. best fit: network - stone middle {100 * np.sqrt(np.mean(deviation**2)):.1f} cm rms, "
-      f"{inside[hit].sum()} of {hit.sum()} nodes inside the stones, plan moved {100 * move.mean():.0f} cm mean, {100 * move.max():.0f} cm max")
+      f"{inside[hit].sum()} of {hit.sum()} nodes inside the stones, plan moved {100 * move.mean():.0f} cm mean, {100 * move.max():.0f} cm max, "
+      f"force densities off the published x {scale0:.2f} by {100 * (np.exp(np.median(change)) - 1):.0f} % median")
 
 f_k_i = force.vertex_index()
 force_edges = [[f_k_i[a], f_k_i[b]] for a, b in force.ordered_edges(form)]
@@ -200,7 +207,6 @@ if SHOW:
     from compas.geometry import Scale
     from compas.geometry import Translation
     from compas_viewer import Viewer
-    from compas_viewer.scene import Tag
 
     forces = [force.edge_length(edge) for edge in force.ordered_edges(form)]
     low, high = min(forces), np.percentile(forces, 99)
@@ -217,7 +223,7 @@ if SHOW:
     dual = force.transformed(to_side * Scale.from_factors([size, size, size]))
 
     viewer = Viewer()
-    width = box.xsize + 1.5 + dual.aabb().xsize + 2.0          # the vault and the force diagram side by side, room for the legend
+    width = box.xsize + 1.5 + dual.aabb().xsize            # the vault and the force diagram side by side
     middle = [box.xmin + width / 2, box.ymin + box.ysize / 2, 1.0]
     viewer.renderer.camera.target = middle
     viewer.renderer.camera.position = [middle[0], middle[1] - 0.95 * width, 0.75 * width]
@@ -229,10 +235,4 @@ if SHOW:
     for (u_, v_), (a_, b_), color in zip(edges, force.ordered_edges(form), colors):
         thrust.add(Line(*form.edge_coordinates((u_, v_))), linecolor=color, linewidth=2)
         diagram.add(Line(*dual.edge_coordinates((a_, b_))), linecolor=color)
-    legend = viewer.scene.add_group(name=f"legend {low:.2f} - {high:.2f} kN")
-    x0, y0, width = box.xmax + 1.5, box.ymin - 0.8, 0.6 * box.xsize
-    for i in range(20):
-        legend.add(Line([x0 + width * i / 20, y0, 0.0], [x0 + width * (i + 1) / 20, y0, 0.0]), linecolor=ramp(i / 19), linewidth=8)
-    legend.add(Tag(f"{low:.2f} kN", [x0 - 2.6, y0, 0.0]))
-    legend.add(Tag(f"{high:.2f} kN", [x0 + width + 0.1, y0, 0.0]))
     viewer.show()
