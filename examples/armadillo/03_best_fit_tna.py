@@ -206,7 +206,8 @@ for name, group in groups.items():
     print(f"   {name}: {group.sum():2d} supports, vertical {rz:5.1f} kN (paper {published[name]}), horizontal {np.hypot(rx, ry):5.1f} kN")
 
 # viewer: as RhinoVAULT shows it: the stones in grey, the fitted network as pipes, radius and colour by force, and the
-# force diagram beside it, turned half a turn so it reads like Fig. 5b
+# force diagram beside it, closed by the support reactions, turned half a turn and tilted to the camera so it reads
+# like Fig. 5b
 if SHOW:
     from compas.datastructures import Mesh
     from compas.geometry import Line
@@ -246,11 +247,24 @@ if SHOW:
     LEVELS = 16
     band = np.minimum((level * LEVELS).astype(int), LEVELS - 1)
 
+
+    # the horizontal reaction of every support closes its force polygon: the outer edges of the force diagram
+    fixed_ = set(form.vertices_where(is_support=True))
+    reactions = []
+    for v in fixed_:
+        ends = []
+        for n in form.vertex_neighbors(v):
+            if n in fixed_ and not form.edge_attribute((v, n), "_is_edge"):
+                ends += [f for f in (form.halfedge_face((v, n)), form.halfedge_face((n, v))) if f is not None and force.has_vertex(f)]
+        if len(ends) == 2:
+            reactions.append(ends)
+
     dual = force.transformed(Rotation.from_axis_and_angle([0, 0, 1], np.pi))
     force_box = dual.aabb()
     size = max(box.xsize, box.ysize) / max(force_box.xsize, force_box.ysize)
     to_side = Translation.from_vector([box.xmax + 1.5 - size * force_box.xmin, box.ymin - size * force_box.ymin, 0.0])
-    dual.transform(to_side * Scale.from_factors([size, size, size]))
+    tilt = Rotation.from_axis_and_angle([1, 0, 0], np.arctan2(0.95, 0.75), point=[0, box.ymin, 0])    # square to the camera
+    dual.transform(tilt * to_side * Scale.from_factors([size, size, size]))
 
     viewer = Viewer()
     width = box.xsize + 1.5 + dual.aabb().xsize            # the vault and the force diagram side by side
@@ -269,4 +283,8 @@ if SHOW:
             thrust.add(pipes([form.edge_coordinates(edge) for edge, _, _ in members], [max(0.012, 0.10 * i) for _, _, i in members]), facecolor=color, show_lines=False)
         for _, force_edge, _ in members:
             diagram.add(Line(*dual.edge_coordinates(force_edge)), linecolor=color.darkened(15), linewidth=2)
+    for a, b in reactions:
+        length = np.linalg.norm(np.array(force.vertex_coordinates(a)) - np.array(force.vertex_coordinates(b)))
+        color = rhinovault(np.sqrt(min(length / np.percentile(forces, 99.5), 1.0)))
+        diagram.add(Line(dual.vertex_coordinates(a), dual.vertex_coordinates(b)), linecolor=color.darkened(15), linewidth=2)
     viewer.show()
