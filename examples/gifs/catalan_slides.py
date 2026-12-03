@@ -186,12 +186,12 @@ def s16_rings():
 
 
 SLIDE16 = [
-    ("s16_sail", "1. Sail Vault — Running Bond ({n} tiles)"),
-    ("s16_barrel", "2. Barrel Vault — Running Bond ({n} tiles)"),
-    ("s16_hypar", "3. Hypar Saddle — Herringbone ({n} tiles)"),
-    ("s16_two_layers", "4. Barrel Vault — Two Crossed Layers ({n} tiles)"),
-    ("s16_groin", "5. Groin Vault — Mitred Groins ({n} tiles)"),
-    ("s16_rings", "6. Dome — Closed Rings ({n} tiles)"),
+    ("s16_sail", "1. Sail Vault — Running Bond"),
+    ("s16_barrel", "2. Barrel Vault — Running Bond"),
+    ("s16_hypar", "3. Hypar Saddle — Herringbone"),
+    ("s16_two_layers", "4. Barrel Vault — Two Crossed Layers"),
+    ("s16_groin", "5. Groin Vault — Mitred Groins"),
+    ("s16_rings", "6. Dome — Closed Rings"),
 ]
 
 
@@ -269,9 +269,9 @@ def s17_elliptic():
 
 
 SLIDE17 = [
-    (2, "s17_stack45", "3. Sail Vault — Stack Bond at 45° ({n} tiles)"),
-    (4, "s17_hypar_lines", "5. Hypar — Courses Along Its Straight Lines ({n} tiles)"),
-    (5, "s17_elliptic", "6. Elliptic Dome — Long-Axis Courses ({n} tiles)"),
+    (2, "s17_stack45", "3. Sail Vault — Stack Bond at 45°"),
+    (4, "s17_hypar_lines", "5. Hypar — Courses Along Its Straight Lines"),
+    (5, "s17_elliptic", "6. Elliptic Dome — Long-Axis Courses"),
 ]
 
 
@@ -284,10 +284,9 @@ def build_slide17() -> None:
     for k, name, title in SLIDE17:
         meta = json.load(open(os.path.join(WORK, f"{name}.json")))
         x0, x1 = COLS[k % 3]
-        ty, ry, iy0, iy1 = rows[k // 3]
+        ty, _, iy0, iy1 = rows[k // 3]
         dr.rectangle((x0 - 4, ty - 40, x1 + 40, iy1), fill=(255, 255, 255))
         dr.text((x0 + 4, ty - 15), title.format(n=f"{meta['n']:,}"), fill=G.RGB_TEXT_BLUE, font=font(42, True))
-        dr.line([(x0, ry), (x1, ry)], fill=G.RGB_RULE_BLUE, width=3)
         box = G.column_crop_boxes([[meta["png"]]], pad=6)[0]
         G.paste_fit(cv, meta["png"], box, (x0, iy0 + 20, x1 - x0, iy1 - iy0 - 40))
     dr.rectangle((0, 2090, W, H), fill=(255, 255, 255))
@@ -471,8 +470,8 @@ def build_gif20() -> None:
     jobs = [f"{fn}:{i}" for i in range(6) for fn in ("g20_angle", "g20_bond", "g20_vault")]
     render_all(jobs, size=(1440, 1530))
     width, height = 2560, 1440
-    f_title, f_col, f_sub, f_leg = font(38, True), font(28, True), font(20, True), font(22, False)
-    cols = ["a) Course angle on a sail vault", "b) Bond on a barrel vault", "c) Vault"]
+    f_col, f_leg = font(28, True), font(22, False)
+    cols = ["a) Course angle", "b) Bond", "c) Vault"]
     pngs = [[os.path.join(WORK, f"{fn}_{i}.png") for i in range(6)] for fn in ("g20_angle", "g20_bond", "g20_vault")]
     boxes = G.column_crop_boxes(pngs)
     cw = (width - 96 - 56) // 3
@@ -481,25 +480,17 @@ def build_gif20() -> None:
     for f in range(6):
         cv = Image.new("RGB", (width, height), (255, 255, 255))
         dr = ImageDraw.Draw(cv)
-        dr.text((48, 22), "Flat tiles 140 × 65 × 20 mm, 6 mm joints: laid past the outline, cut exactly at it",
-                fill=G.RGB_TEXT_BLUE, font=f_title)
-        tag = f"angle {G20_ANGLES[f]:.0f}°  |  {G20_BONDS[f]}  |  {G20_VAULT_NAMES[f]}"
-        G.draw_progress_pill(dr, 48, 82, 480, f, 6, tag, f_sub)
-        dr.line([(48, 142), (width - 48, 142)], fill=G.RGB_RULE_BLUE, width=3)
         for c in range(3):
             x0 = 48 + c * (cw + 28)
-            dr.text((x0 + 6, 158), cols[c], fill=G.RGB_TEXT_BLUE, font=f_col)
-            meta = json.load(open(pngs[c][f].replace(".png", ".json")))
-            G.paste_fit(cv, meta["png"], boxes[c], (x0, 200, cw, img_h))
-            label = [f"angle {G20_ANGLES[f]:.0f}°", G20_BONDS[f], G20_VAULT_NAMES[f]][c]
-            dr.text((x0 + 6, 200 + img_h + 16), f"{label}  |  {meta['n']:,} tiles, {meta['cut']:,} cut at the outline",
-                    fill=G.RGB_TEXT_BLUE, font=f_sub)
+            label = [f"{G20_ANGLES[f]:.0f}°", G20_BONDS[f], G20_VAULT_NAMES[f]][c]
+            dr.text((x0 + 6, 24), f"{cols[c]}: {label}", fill=G.RGB_TEXT_BLUE, font=f_col)
+            G.paste_fit(cv, pngs[c][f], boxes[c], (x0, 70, cw, img_h))
         G.draw_legend_row(dr, [(G.RGB_A, "Whole tile, course A"), (G.RGB_B, "Whole tile, course B"),
                                (G.RGB_CUT, "Tile cut at the outline, a groin or a closer"), (G.RGB_MONO, "First layer")],
-                          48, 200 + img_h + 62, f_leg)
-        frames.append(cv.crop((0, 0, width, 200 + img_h + 104)))
+                          48, 70 + img_h + 30, f_leg)
+        frames.append(cv.crop((0, 0, width, 70 + img_h + 72)))
     G.save_clean_gif(frames, os.path.join(G.OUT_CATALAN, "20_gif_cpp_stereotomy_params.gif"), duration_ms=1150,
-                     blend_y=(196, 200 + img_h + 4))
+                     blend_y=(66, 70 + img_h + 4))
 
 
 # ============================================================================
@@ -536,8 +527,6 @@ def build_slide08() -> None:
         box = G.column_crop_boxes([[meta["png"]]], pad=6)[0]
         G.paste_fit(cv, meta["png"], box, (x0, iy0 + 30, x1 - x0, iy1 - iy0 - 60))
     dr.text((x0 + 8, 82), "c) Flat 280 × 140 × 15 mm tiles, layer 1", fill=G.RGB_TEXT_BLUE, font=font(44, True), anchor="ls")
-    dr.line([(x0, 96), (x1, 96)], fill=G.RGB_RULE_BLUE, width=3)
-    dr.line([(x0 - 6, 1089), (x1, 1089)], fill=(223, 231, 242), width=3)
     dr.rectangle((0, 2089, W, H), fill=(255, 255, 255))
     f_leg = font(30, False)
     cx = 64
@@ -583,12 +572,10 @@ def compose_grid(panels: list[tuple[str, str]], legend: list[tuple[tuple[int, in
     for k, (name, title) in enumerate(panels):
         meta = json.load(open(os.path.join(WORK, f"{name}.json")))
         x0, x1 = COLS[k % 3]
-        ty, ry, iy0, iy1 = rows[k // 3]
+        ty, _, iy0, iy1 = rows[k // 3]
         dr.text((x0 + 4, ty - 12), title.format(n=f"{meta['n']:,}"), fill=G.RGB_TEXT_BLUE, font=f_title)
-        dr.line([(x0, ry), (x1, ry)], fill=G.RGB_RULE_BLUE, width=3)
         box = G.column_crop_boxes([[meta["png"]]], pad=6)[0]
         G.paste_fit(cv, meta["png"], box, (x0, iy0 + 20, x1 - x0, iy1 - iy0 - 40))
-    dr.line([(78, 2083), (3760, 2083)], fill=G.RGB_RULE_BLUE, width=3)
     cx = 80
     for rgb, txt in legend:
         dr.rectangle((cx, 2106, cx + 30, 2136), fill=rgb, outline=(36, 26, 20), width=2)

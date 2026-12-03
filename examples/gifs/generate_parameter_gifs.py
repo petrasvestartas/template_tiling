@@ -1119,9 +1119,7 @@ def build_gif_2(compose_only: bool = False) -> None:
         _run_workers_parallel([("g2_tiles", f, 0) for f in range(len(GIF2_SPECS))], max_workers=4)
 
     W, H = 2560, 1440
-    f_title = load_font(38, bold=True)
     f_col = load_font(28, bold=True)
-    f_sub = load_font(20, bold=True)
     f_leg = load_font(22, bold=False)
 
     crop_boxes = column_crop_boxes([[os.path.join(WORK_DIR, f"g2_f{fi}_{kind}.png") for fi in range(len(GIF2_SPECS))] for kind in ("field", "tiles")])
@@ -1131,23 +1129,16 @@ def build_gif_2(compose_only: bool = False) -> None:
         meta = json.load(open(os.path.join(WORK_DIR, f"g2_f{f}_meta.json")))
         cv = Image.new("RGB", (W, H), (255, 255, 255))
         dr = ImageDraw.Draw(cv)
-        dr.text((48, 22), "Where the courses start: distance fields from different sources on MADA", fill=RGB_TEXT_BLUE, font=f_title)
-        draw_progress_pill(dr, 48, 82, 480, f, len(GIF2_SPECS), meta["label"], f_sub)
-        dr.line([(48, 142), (W - 48, 142)], fill=RGB_RULE_BLUE, width=3)
-
         cw = (W - 96 - 36) // 2
-        headers = [
-            "a) Distance field from the source (red), with its seams",
-            f"b) Flat 140 × 65 × 20 mm tiles: {meta['whole']:,} whole, {meta['cut']:,} cut at the outline",
-        ]
+        headers = ["a) Distance field", "b) Flat tiles"]
         pngs = [
             os.path.join(WORK_DIR, f"g2_f{f}_field.png"),
             os.path.join(WORK_DIR, f"g2_f{f}_tiles.png"),
         ]
         for c in range(2):
             x0 = 48 + c * (cw + 36)
-            dr.text((x0 + 8, 158), headers[c], fill=RGB_TEXT_BLUE, font=f_col)
-            paste_fit(cv, pngs[c], crop_boxes[c], (x0, 200, cw, img_h))
+            dr.text((x0 + 8, 24), headers[c], fill=RGB_TEXT_BLUE, font=f_col)
+            paste_fit(cv, pngs[c], crop_boxes[c], (x0, 70, cw, img_h))
 
         draw_legend_row(
             dr,
@@ -1159,12 +1150,12 @@ def build_gif_2(compose_only: bool = False) -> None:
                 (RGB_CUT, "Tile cut at the outline, a seam or the floor"),
             ],
             48,
-            200 + img_h + 62,
+            70 + img_h + 30,
             f_leg,
         )
-        frames.append(cv.crop((0, 0, W, 200 + img_h + 104)))
+        frames.append(cv.crop((0, 0, W, 70 + img_h + 72)))
 
-    save_clean_gif(frames, os.path.join(OUT_CATALAN, "21_gif_sdf_sources_sweep.gif"), duration_ms=1150, blend_y=(196, 200 + img_h + 4))
+    save_clean_gif(frames, os.path.join(OUT_CATALAN, "21_gif_sdf_sources_sweep.gif"), duration_ms=1150, blend_y=(66, 70 + img_h + 4))
 
 
 # ============================================================================
@@ -1460,15 +1451,13 @@ def build_gif_3(compose_only: bool = False) -> None:
         _run_workers_parallel([("g3", f, c) for f in range(len(GIF3_SPECS)) for c in range(3)], max_workers=4)
 
     W, H = 2560, 1440
-    f_title = load_font(38, bold=True)
     f_col = load_font(28, bold=True)
-    f_sub = load_font(20, bold=True)
     f_leg = load_font(22, bold=False)
 
     col_titles = [
-        "a) Flattened patch, outline in red, tile grid",
-        "b) Scale change of the flattening",
-        "c) Flat 140 × 65 × 20 mm tiles mapped back",
+        "a) Flattened patch",
+        "b) Scale change",
+        "c) Flat tiles mapped back",
     ]
     crop_boxes = column_crop_boxes([[os.path.join(WORK_DIR, f"g3_f{fi}_c{ci}.png") for fi in range(len(GIF3_SPECS))] for ci in range(3)])
     img_h = fit_height(crop_boxes, (2560 - 96 - 56) // 3, 1140)
@@ -1476,17 +1465,12 @@ def build_gif_3(compose_only: bool = False) -> None:
     for f in range(len(GIF3_SPECS)):
         cv = Image.new("RGB", (W, H), (255, 255, 255))
         dr = ImageDraw.Draw(cv)
-        dr.text((48, 22), "Flatten, tile, map back: Boundary First Flattening on a sail vault", fill=RGB_TEXT_BLUE, font=f_title)
-        draw_progress_pill(dr, 48, 82, 480, f, len(GIF3_SPECS), GIF3_SPECS[f]["tag"], f_sub)
-        dr.line([(48, 142), (W - 48, 142)], fill=RGB_RULE_BLUE, width=3)
-
         cw = (W - 96 - 56) // 3
         for c in range(3):
             x0 = 48 + c * (cw + 28)
-            dr.text((x0 + 6, 158), col_titles[c], fill=RGB_TEXT_BLUE, font=f_col)
+            dr.text((x0 + 6, 24), col_titles[c], fill=RGB_TEXT_BLUE, font=f_col)
             meta = json.load(open(os.path.join(WORK_DIR, f"g3_f{f}_c{c}.json")))
-            paste_fit(cv, meta["png"], crop_boxes[c], (x0, 200, cw, img_h))
-            dr.text((x0 + 6, 200 + img_h + 16), meta["sub"], fill=RGB_TEXT_BLUE, font=f_sub)
+            paste_fit(cv, meta["png"], crop_boxes[c], (x0, 70, cw, img_h))
 
         draw_legend_row(
             dr,
@@ -1497,12 +1481,12 @@ def build_gif_3(compose_only: bool = False) -> None:
                 (RGB_CUT, "Tile cut at the outline"),
             ],
             48,
-            200 + img_h + 62,
+            70 + img_h + 30,
             f_leg,
         )
-        frames.append(cv.crop((0, 0, W, 200 + img_h + 104)))
+        frames.append(cv.crop((0, 0, W, 70 + img_h + 72)))
 
-    save_clean_gif(frames, os.path.join(OUT_CATALAN, "22_gif_bff_flattening_params.gif"), duration_ms=1100, blend_y=(196, 200 + img_h + 4))
+    save_clean_gif(frames, os.path.join(OUT_CATALAN, "22_gif_bff_flattening_params.gif"), duration_ms=1100, blend_y=(66, 70 + img_h + 4))
 
 
 # ============================================================================
