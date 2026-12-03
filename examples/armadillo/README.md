@@ -13,7 +13,7 @@ python 01_tna_form_finding.py        # the Armadillo thrust network and its forc
 
 | example | takes | leaves | what it shows |
 |---|---|---|---|
-| `01_tna_form_finding.py` | `data/templates/armadillo/armadillo_form_diagram.json` | `form`, `force`, `data` | the published form diagram (710 nodes, 1989 edges, 46 supports on three linear supports and the internal touchdown, two openings), the force diagram placed from the published force densities, `horizontal_nodal` with the form held as drawn, `vertical_from_zmax` to a 3.96 m crown above the springing. Shown: thrust network, form diagram in plan and force diagram beside it, every edge coloured by its horizontal force (blue low, red high), the same colour on a form edge and its force edge |
+| `01_tna_form_finding.py` | `data/templates/armadillo/armadillo_form_diagram.json` | `form`, `force`, `data` | the published form diagram (710 nodes, 1989 edges, 46 supports on three linear supports and the internal touchdown, two openings), the force diagram placed from the published force densities, `horizontal_nodal` with the form held as drawn, `vertical_from_q` at the force scale fitted to the stones as built (crown 4.24 m above the stones' bearing). Shown: thrust network, form diagram in plan and force diagram beside it, every edge coloured by its horizontal force (blue low, red high), the same colour on a form edge and its force edge |
 
 ## The data
 
@@ -23,13 +23,19 @@ a freeform stone shell*, Advances in Architectural Geometry 2016. The figure is 
 coordinates read from it:
 
 - `nodes`: the form diagram in metres (scale bar 1 m = 11.673 pt), `edges`: its 1989 edges, the support reaction ticks left out.
-- `supports`: the 46 filled nodes of the figure, all on the springing level (the as-built stones all bear at one level).
+- `supports`: the 46 filled nodes of the figure, all on one springing level, 0.481 m above the stones' bearing level (fitted, see below).
 - `openings`: the two holes, as node loops.
 - `q`: per edge, the published force edge in kN (scale bar 5 kN = 20.975 pt) over the form edge in m; `null` on the edges
   between two supports, which carry no force in compas_tna.
 - `lmin_factor`, `hmin_factor`: the bounds as fractions of the published lengths, so no edge collapses or flips.
-- `zmax`: 3.96 m, the crown of the as-built middle surface (4.34 m) above the springing (0.38 m), measured on the 399
-  stones of `compas_dem/data/armadillo.obj` (Block Research Group, compas_dem on GitHub).
+- `scale`: 0.6272, the force scale of the vertical equilibrium (self-weight, unit density).
+
+The springing level and the force scale are the least-squares fit of the thrust network to the middle surface of the 399
+stones as built, `compas_dem/data/armadillo.obj` (Block Research Group, compas_dem on GitHub): the stones' plan is the
+form diagram turned by 180°, every stone bears at one level (0.376 m in that file), and z here is measured from it. The
+network stays 0.16 m RMS (0.43 m at most) from the stones away from the supports. With the supports on the bearing level
+and the crown matched instead, it stays 0.40 m RMS below the stones at mid height; letting q depart from the published
+force diagram to fit the stones did not do better than 0.19 m, so the published force diagram is kept.
 
 Checks (run the script and compare): every form edge stays as drawn; the largest angle between a form edge and its force
 edge is 0.06°; the force edges are within 0.04 kN on average of the published ones; 1938 of the 1955 force edges

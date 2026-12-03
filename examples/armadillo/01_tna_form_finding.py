@@ -4,6 +4,9 @@ The form diagram is the published one, read from the vector drawing of Fig. 5a i
 Advances in Architectural Geometry 2016, and stored in data/templates/armadillo/armadillo_form_diagram.json: 710 nodes,
 1989 edges, 46 supports on three linear supports and the internal touchdown, two openings. The force densities q come
 from the published force diagram (Fig. 5b, in kN): the length of every force edge over the length of its form edge.
+The heights are fitted to the 399 stones as built (compas_dem): z is measured from the stones' bearing level, and the
+springing level of the supports and the force scale are the least-squares fit of the thrust network to the stones'
+middle surface.
 The script runs top to bottom and leaves the thrust network `form` and the force diagram `force`.
 A later step runs this script for them with SHOW = False, so the viewer stays closed.
 
@@ -18,7 +21,7 @@ from compas.colors import Color
 from compas_tna.diagrams import ForceDiagram
 from compas_tna.diagrams import FormDiagram
 from compas_tna.equilibrium import horizontal_nodal
-from compas_tna.equilibrium import vertical_from_zmax
+from compas_tna.equilibrium import vertical_from_q
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 DATA = os.environ.get("ARMADILLO_DATA", os.path.join(HERE, "..", "..", "data", "templates", "armadillo"))
@@ -35,7 +38,7 @@ key = {tuple(round(c, 6) for c in form.vertex_coordinates(v)[:2]): v for v in fo
 vertex = [key[(round(x, 6), round(y, 6))] for x, y in nodes]
 node = {v: i for i, v in enumerate(vertex)}
 
-# 2. supports: the three linear supports and the internal touchdown, all on the springing level
+# 2. supports: the three linear supports and the internal touchdown, all on one springing level above the stone bearing
 for i, support in data["supports"].items():
     form.vertex_attributes(vertex[int(i)], ["is_support", "z"], [True, support["z"]])
 
@@ -78,9 +81,9 @@ for _ in range(10):
     horizontal_nodal(form, force, alpha=100, kmax=500)
 angle = max(form.edges_attribute("_a", keys=edges))
 
-# 7. vertical equilibrium: the force scale that lifts the crown to zmax above the springing
-form, scale = vertical_from_zmax(form, data["zmax"], kmax=300, xtol=1e-4, rtol=1e-6)
-force.attributes["scale"] = scale
+# 7. vertical equilibrium: self-weight on the published horizontal forces, at the force scale fitted to the stones
+vertical_from_q(form, scale=data["scale"], kmax=300, tol=1e-6)
+force.attributes["scale"] = data["scale"]
 print(f"1. TNA: largest angle form / force {angle:.3f} deg, crown {max(form.vertices_attribute('z')):.2f} m")
 
 # viewer: thrust network, form diagram in plan and the force diagram beside it
