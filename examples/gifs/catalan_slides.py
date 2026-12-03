@@ -511,6 +511,50 @@ def build_gif20() -> None:
 # ============================================================================
 # Rendering and composition
 # ============================================================================
+# ============================================================================
+# Slide 08: column c of the free-form domes, the gallery vaults in flat tiles (columns a and b stay)
+# ============================================================================
+def s08_vault(builder: str):
+    sys.path.insert(0, os.path.join(HERE, "..", "..", "tools", "tiling", "mada"))
+    import catalan_nurbs as cn
+
+    vault = getattr(cn, builder)()
+    solids = [{"vertices": np.asarray(t["verts"]).tolist(), "faces": t["faces"], "cut": t["is_cut"], "course": t["course"]} for t in vault["layers"][1]]
+    allv = np.vstack([np.asarray(sd["vertices"]) for sd in solids])
+    view = {"build_funicular_pavilion": (-40.0, 40.0), "build_herringbone_dome": (-40.0, 35.0)}[builder]
+    return groups_of(solids), len(solids), (allv.min(axis=0), allv.max(axis=0)), *view
+
+
+SLIDE08 = [(0, "s08_vault:build_funicular_pavilion"), (1, "s08_vault:build_herringbone_dome")]
+
+
+def build_slide08() -> None:
+    render_all([name for _, name in SLIDE08])
+    src = os.environ.get("SLIDE08_SRC", os.path.join(G.OUT_CATALAN, "08_freeform_domes_abc.jpg"))
+    cv = Image.open(src).convert("RGB")
+    dr = ImageDraw.Draw(cv)
+    x0, x1 = 2692, 3786
+    rows = [(104, 1060), (1110, 2060)]
+    dr.rectangle((x0 - 6, 0, W, 2070), fill=(255, 255, 255))
+    for row, name in SLIDE08:
+        meta = json.load(open(os.path.join(WORK, f"{name.replace(':', '_')}.json")))
+        iy0, iy1 = rows[row]
+        box = G.column_crop_boxes([[meta["png"]]], pad=6)[0]
+        G.paste_fit(cv, meta["png"], box, (x0, iy0 + 30, x1 - x0, iy1 - iy0 - 60))
+    dr.text((x0 + 8, 82), "c) Flat 140 × 65 × 20 mm tiles, layer 1", fill=G.RGB_TEXT_BLUE, font=font(44, True), anchor="ls")
+    dr.line([(x0, 96), (x1, 96)], fill=G.RGB_RULE_BLUE, width=3)
+    dr.line([(x0 - 6, 1089), (x1, 1089)], fill=(223, 231, 242), width=3)
+    dr.rectangle((0, 2089, W, H), fill=(255, 255, 255))
+    f_leg = font(30, False)
+    cx = 64
+    for rgb, txt in ((G.RGB_A, "Whole tile, course A"), (G.RGB_B, "Whole tile, course B"),
+                     (G.RGB_CUT, "Tile cut at the outline, a band, a gore or the floor")):
+        dr.rectangle((cx, 2106, cx + 30, 2136), fill=rgb, outline=(36, 26, 20), width=2)
+        dr.text((cx + 42, 2100), txt, fill=G.RGB_TEXT_BLUE, font=f_leg)
+        cx += int(dr.textlength(txt, font=f_leg)) + 100
+    cv.save(os.path.join(G.OUT_CATALAN, "08_freeform_domes_abc.jpg"), quality=92)
+
+
 def render_panel(job: str, w: int = 2380, h: int = 1860) -> None:
     name, _, arg = job.partition(":")
     groups, n, bbox, az, el = globals()[name](arg) if arg else globals()[name]()
@@ -586,6 +630,8 @@ def main() -> None:
         return
     if args.slide == "16":
         build_slide16()
+    if args.slide == "08":
+        build_slide08()
     if args.slide == "10":
         build_slide10()
     if args.slide == "12":
