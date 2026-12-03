@@ -15,7 +15,8 @@ def plane_chart():
 
 def footprint(s):
     v = np.asarray(s["vertices"])
-    return Polygon(v[: len(v) // 2, :2])
+    bottom = next(f for f in s["faces"] if np.allclose(v[f, 2], v[:, 2].min()))
+    return Polygon(v[bottom, :2])
 
 
 def test_running_bond_cut_at_an_outline_with_a_reflex_corner_and_a_tip():
@@ -45,3 +46,19 @@ def test_herringbone_has_no_overlaps_on_a_plane():
 
     assert abs(unary_union(polys).area - total) < 1e-6
     assert total > 0.85
+
+
+def test_a_steep_tile_is_cut_plumb_through_its_whole_thickness():
+    from collections import Counter
+
+    from stereotomy.flat_tiles import Tile, cut_solids
+
+    n = np.array([np.sin(1.0), 0.0, np.cos(1.0)])
+    ex = np.array([np.cos(1.0), 0.0, -np.sin(1.0)])
+    tile = Tile(np.zeros(3), ex, np.cross(n, ex), n, 0.14, 0.065, 0.02)
+    solids, was_cut = cut_solids(tile, box(-1.0, -1.0, 0.0, 1.0))
+    v = np.asarray(solids[0]["vertices"])
+    edges = Counter(tuple(sorted((f[k], f[(k + 1) % len(f)]))) for f in solids[0]["faces"] for k in range(len(f)))
+    assert was_cut and len(solids) == 1
+    assert v[:, 0].max() < 1e-9 and np.sum(np.abs(v[:, 0]) < 1e-9) >= 4
+    assert set(edges.values()) == {2}

@@ -892,10 +892,10 @@ def render_gif2_frame(frame_idx: int) -> None:
             src.append(below if len(below) else np.flatnonzero(dist < 0.02))
         return sd._solve_c2_unit_geodesic_field(V_dom, T_dom, np.unique(np.concatenate(src)), l_vec=l_vec)
 
-    # Flat 140 x 65 x 20 mm tiles along the iso-courses of phi on an over-extended carrier, cut plumb at the domain
-    # outline and flat at the floor, every piece kept, interior tiles whole.
+    # Flat 140 x 65 x 20 mm tiles along the iso-courses of phi on an over-extended carrier, cut plumb through their
+    # whole thickness at the domain outline and flat at the floor, every piece kept, interior tiles whole.
     def lay_flat_courses(Vm: np.ndarray, Tm: np.ndarray, phi_m: np.ndarray, domain) -> list[dict]:
-        from stereotomy.flat_tiles import Tile, cut_tile, solid
+        from stereotomy.flat_tiles import along_courses, cut_solids
         L_t, W_t, T_t, J_t = 0.140, 0.065, 0.020, 0.006
         fn = np.cross(Vm[Tm[:, 1]] - Vm[Tm[:, 0]], Vm[Tm[:, 2]] - Vm[Tm[:, 0]])
         fn *= np.sign(fn[:, 2:3] + 1e-15)
@@ -909,37 +909,15 @@ def render_gif2_frame(frame_idx: int) -> None:
         anchor_xy = np.asarray(domain.representative_point().coords[0])
         floor = ((0.0, 0.0, 0.0), (0.0, 0.0, -1.0))
         west_wall = ((0.0, 0.0, 0.0), (-1.0, 0.0, 0.0))
-        out = []
         # courses centred on (k + 1/2)(W + J): the first one sits on the source, at most one more below it (cut by the floor)
         k_first = int(np.floor(max(float(phi_m.min()), -(W_t + J_t)) / (W_t + J_t)))
-        for course in range(k_first, int(np.ceil(float(phi_m.max()) / (W_t + J_t)))):
-            lv = (course + 0.5) * (W_t + J_t)
-            for br in _mada_cpp.extract_course_curves_cpp(Vm, Tm, phi_m, float(lv), np.asarray(fld.G), np.asarray(fld.N_f)):
-                pl = np.asarray(br, float)
-                if len(pl) < 2:
-                    continue
-                sl = np.concatenate([[0.0], np.cumsum(np.linalg.norm(np.diff(pl, axis=0), axis=1))])
-                s0 = sl[int(np.argmin(np.linalg.norm(pl[:, :2] - anchor_xy, axis=1)))] + 0.5 * (course % 2) * (L_t + J_t)
-                k0 = int(np.floor((0.0 - s0) / (L_t + J_t))) - 1
-                for s_t in s0 + (L_t + J_t) * np.arange(k0, k0 + int(sl[-1] / (L_t + J_t)) + 3):
-                    if s_t < -0.5 * L_t or s_t > sl[-1] + 0.5 * L_t:
-                        continue
-                    s_c = float(np.clip(s_t, 0.0, sl[-1]))
-                    i = min(int(np.searchsorted(sl, s_c, side="right")) - 1, len(pl) - 2)
-                    tg = pl[i + 1] - pl[i]
-                    c = pl[i] + tg * (s_c - sl[i]) / max(sl[i + 1] - sl[i], 1e-12) + tg / max(np.linalg.norm(tg), 1e-12) * (s_t - s_c)
-                    # the tile's direction is its chord along the course, which no kink of the curve can turn
-                    ends = [pl[min(int(np.searchsorted(sl, np.clip(s_c + h, 0.0, sl[-1]))), len(pl) - 1)] for h in (-0.5 * L_t, 0.5 * L_t)]
-                    if np.linalg.norm(ends[1] - ends[0]) > 0.5 * L_t:
-                        tg = ends[1] - ends[0]
-                    n = vn[vtree.query(c)[1]]
-                    ex = tg - (tg @ n) * n
-                    ex /= np.linalg.norm(ex)
-                    tile = Tile(c, ex, np.cross(n, ex), n, L_t, W_t, T_t, course=course)
-                    pieces, was_cut = cut_tile(tile, domain, [floor, west_wall])
-                    for piece in pieces:
-                        sd_ = solid(tile, piece)
-                        out.append({"verts": sd_["vertices"], "faces": sd_["faces"], "is_cut": was_cut, "course": course})
+        courses = [(course, br) for course in range(k_first, int(np.ceil(float(phi_m.max()) / (W_t + J_t))))
+                   for br in _mada_cpp.extract_course_curves_cpp(Vm, Tm, phi_m, float((course + 0.5) * (W_t + J_t)), np.asarray(fld.G), np.asarray(fld.N_f))]
+        out = []
+        for tile in along_courses(courses, lambda c: vn[vtree.query(c)[1]], L_t, W_t, J_t, T_t, anchor_xy):
+            solids, was_cut = cut_solids(tile, domain, [floor, west_wall])
+            for sd_ in solids:
+                out.append({"verts": sd_["vertices"], "faces": sd_["faces"], "is_cut": was_cut, "course": tile.course})
         return out
 
     guide_polys_3d: list[np.ndarray] = []
@@ -1326,7 +1304,7 @@ def _compute_dome_bff_state(lam: float, theta_deg: float) -> dict[str, Any]:
     log_sigma_v = 0.5 * np.log(np.maximum(A2_v, 1e-12) / np.maximum(A3_v, 1e-12))
 
     # the outline in the flattened plane: the plan square mapped through the patch's triangles
-    from stereotomy.flat_tiles import Tile, cut_tile, solid
+    from stereotomy.flat_tiles import Tile, cut_solids
     from compas.datastructures import Mesh
     edge_xy = np.vstack([np.linspace(c0, c1, 60, endpoint=False) for c0, c1 in zip(
         np.asarray(dom_poly.exterior.coords[:-1]), np.roll(np.asarray(dom_poly.exterior.coords[:-1]), -1, axis=0))])
@@ -1369,9 +1347,8 @@ def _compute_dome_bff_state(lam: float, theta_deg: float) -> dict[str, Any]:
             ex = t3 - (t3 @ n3) * n3
             ex /= np.linalg.norm(ex)
             tile = Tile(p3 - 0.5 * T_b * n3, ex, np.cross(n3, ex), n3, L_b, W_b, T_b, course=r_i)
-            pieces, was_cut = cut_tile(tile, dom_poly)
-            for piece in pieces:
-                sd_ = solid(tile, piece)
+            solids, was_cut = cut_solids(tile, dom_poly, [((0.0, 0.0, 0.0), (0.0, 0.0, -1.0))])
+            for sd_ in solids:
                 bm = Mesh.from_vertices_and_faces(sd_["vertices"], sd_["faces"])
                 bm.attributes.update({"course_idx": r_i, "clipped": bool(was_cut)})
                 bricks_3d.append(bm)

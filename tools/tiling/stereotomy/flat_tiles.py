@@ -4,7 +4,7 @@ A tile is a rigid flat box (length x width x thickness, 140 x 65 x 20 mm in the 
 plane of the surface at its centre. The bond is drawn in a chart of the surface: ``a`` is the arc length along
 a course, ``b`` the arc length across the courses from a reference line, so a course of width ``pitch`` is the
 band ``k * pitch <= b < (k + 1) * pitch`` everywhere. The chart covers the surface grown past its outline, so
-the bond runs over the edge. Every tile that crosses the outline is cut square through its thickness by the
+the bond runs over the edge. Every tile that crosses the outline is cut through its whole thickness by the
 outline (a plan polygon, cut plumb, and planes such as the floor or a groin mitre); every piece is kept,
 tiles inside are never cut, tiles outside are dropped.
 """
@@ -156,6 +156,41 @@ def lay(chart: CourseChart, units: Iterable[tuple[float, float, float, float, fl
     return tiles
 
 
+def along_courses(courses: Iterable[tuple[int, np.ndarray]], normal_at: Callable[[np.ndarray], np.ndarray],
+                  length: float, width: float, joint: float, thickness: float, anchor: Sequence[float],
+                  shift: float = 0.0, layer: int = 0) -> list[Tile]:
+    """Running bond along course polylines (course index, points on the surface): tiles every ``length + joint`` of
+    arc length, past both ends of each polyline, the head joints of course k measured from its point nearest
+    ``anchor`` (plan) and moved half a tile on odd courses (plus ``shift`` tiles). A tile takes its direction from
+    its chord along the course, so no kink of the polyline can turn it, and its normal from ``normal_at``."""
+    step = length + joint
+    tiles = []
+    for course, pl in courses:
+        pl = np.asarray(pl, float)
+        if len(pl) < 2:
+            continue
+        sl = np.concatenate([[0.0], np.cumsum(np.linalg.norm(np.diff(pl, axis=0), axis=1))])
+        s0 = sl[int(np.argmin(np.linalg.norm(pl[:, :2] - np.asarray(anchor)[:2], axis=1)))] + (0.5 * (course % 2) + shift) * step
+        k0 = int(np.floor(-s0 / step)) - 1
+        for s_t in s0 + step * np.arange(k0, k0 + int(sl[-1] / step) + 3):
+            if s_t < -0.5 * length or s_t > sl[-1] + 0.5 * length:
+                continue
+            s_c = float(np.clip(s_t, 0.0, sl[-1]))
+            i = min(int(np.searchsorted(sl, s_c, side="right")) - 1, len(pl) - 2)
+            tg = pl[i + 1] - pl[i]
+            c = pl[i] + tg * (s_c - sl[i]) / max(sl[i + 1] - sl[i], 1e-12) + tg / max(np.linalg.norm(tg), 1e-12) * (s_t - s_c)
+            ends = [pl[min(int(np.searchsorted(sl, np.clip(s_c + h, 0.0, sl[-1]))), len(pl) - 1)] for h in (-0.5 * length, 0.5 * length)]
+            if np.linalg.norm(ends[1] - ends[0]) > 0.5 * length:
+                tg = ends[1] - ends[0]
+            n = np.asarray(normal_at(c), float)
+            ex = tg - (tg @ n) * n
+            if np.linalg.norm(ex) < 1e-9:
+                continue
+            ex /= np.linalg.norm(ex)
+            tiles.append(Tile(c, ex, np.cross(n, ex), n, length, width, thickness, "A", course, layer))
+    return tiles
+
+
 def running_bond(chart: CourseChart, length: float, width: float, joint: float,
                  pattern: Sequence[Sequence[tuple[float, str]]] = (((None, "A"),),),
                  stagger: Sequence[float] | None = None, angle: float = 0.0) -> list[tuple]:
@@ -225,8 +260,10 @@ def local_polygon(tile: Tile, mid: np.ndarray, plan: Polygon | MultiPolygon) -> 
 
 
 def cut_tile(tile: Tile, plan: Polygon | MultiPolygon | None = None,
-             planes: Sequence[tuple[Sequence[float], Sequence[float]]] = ()) -> tuple[list[Polygon], bool]:
-    """Pieces of a tile inside the outline, in tile coordinates, and whether it was cut."""
+             planes: Sequence[tuple[Sequence[float], Sequence[float]]] = (),
+             local: Polygon | MultiPolygon | None = None) -> tuple[list[Polygon], bool]:
+    """Pieces of a tile inside the outline, in tile coordinates, and whether it was cut. The outline is a plan
+    polygon cut plumb, or ``local``: the outline already in the tile's coordinates."""
     mid = tile.centre + (tile.lift + 0.5 * tile.thickness) * tile.ez
     hl, hw = 0.5 * tile.length, 0.5 * tile.width
     rect = box(-hl, -hw, hl, hw)
@@ -235,6 +272,8 @@ def cut_tile(tile: Tile, plan: Polygon | MultiPolygon | None = None,
         loc = local_polygon(tile, mid, plan)
         if loc is not None:
             region = region.intersection(loc.buffer(0))
+    if local is not None:
+        region = region.intersection(local)
     for origin, normal in planes:
         nrm = np.asarray(normal, float)
         a, b = float(np.dot(nrm, tile.ex)), float(np.dot(nrm, tile.ey))
@@ -270,14 +309,122 @@ def solid(tile: Tile, piece: Polygon) -> dict:
     return {"vertices": np.vstack([bot, top]).tolist(), "faces": faces}
 
 
+def clip_solid(vertices: np.ndarray, faces: Sequence[Sequence[int]], origin: Sequence[float],
+               normal: Sequence[float]) -> tuple[np.ndarray, list[list[int]]]:
+    """A closed polyhedron cut by a plane, keeping ``normal . (p - origin) <= 0``, its cut closed by cap faces."""
+    V = [np.asarray(v, float) for v in vertices]
+    nrm = np.asarray(normal, float)
+    d = [float(nrm @ (v - np.asarray(origin, float))) for v in V]
+    if max(d) <= 1e-12:
+        return np.asarray(V), [list(f) for f in faces]
+    if min(d) >= -1e-12:
+        return np.zeros((0, 3)), []
+    on_edge: dict[tuple[int, int], int] = {}
+
+    def crossing(i, j):
+        key = (min(i, j), max(i, j))
+        if key not in on_edge:
+            t = d[i] / (d[i] - d[j])
+            V.append(V[i] + t * (V[j] - V[i]))
+            d.append(0.0)
+            on_edge[key] = len(V) - 1
+        return on_edge[key]
+
+    out, cap_next = [], {}
+    for f in faces:
+        ring = []
+        for k, i in enumerate(f):
+            j = f[(k + 1) % len(f)]
+            if d[i] <= 1e-12:
+                ring.append(i)
+            if (d[i] < -1e-12 < d[j]) or (d[j] < -1e-12 < d[i]):
+                ring.append(crossing(i, j))
+        if len(ring) >= 3:
+            out.append(ring)
+            # the face's edge along the cut runs from where it leaves the kept side to where it comes back
+            for k, i in enumerate(ring):
+                j = ring[(k + 1) % len(ring)]
+                if abs(d[i]) <= 1e-12 and abs(d[j]) <= 1e-12 and not any(set(e) == {i, j} for e in zip(f, list(f[1:]) + [f[0]])):
+                    cap_next[j] = i
+    while cap_next:
+        start, loop = next(iter(cap_next)), []
+        i = start
+        while i in cap_next and (not loop or i != start):
+            loop.append(i)
+            i = cap_next.pop(i)
+        if len(loop) >= 3:
+            out.append(loop)
+    used = sorted({i for f in out for i in f})
+    remap = {i: k for k, i in enumerate(used)}
+    return np.asarray([V[i] for i in used]), [[remap[i] for i in f] for f in out]
+
+
+def _plumb_sides(tile: Tile, plan: Polygon | MultiPolygon) -> list[tuple[np.ndarray, np.ndarray]] | None:
+    """The plumb planes of the outline's edges that cross the tile, as (origin, outward normal), when the outline is
+    convex there, so the inside is their intersection; None where it turns inwards across the tile."""
+    from shapely.geometry import LineString, Point
+
+    base = tile.centre + tile.lift * tile.ez
+    hl, hw = 0.5 * tile.length, 0.5 * tile.width
+    corners = np.array([base + sx * hl * tile.ex + sy * hw * tile.ey + sz * tile.thickness * tile.ez
+                        for sx in (-1, 1) for sy in (-1, 1) for sz in (0, 1)])
+    foot = Polygon(corners[:, :2]).convex_hull.buffer(1e-4)
+    segs = []
+    for poly in (plan.geoms if isinstance(plan, MultiPolygon) else [plan]):
+        poly = orient(poly, 1.0)
+        for ring in [poly.exterior] + list(poly.interiors):
+            xy = np.asarray(ring.coords)
+            segs += [(p, q) for p, q in zip(xy[:-1], xy[1:]) if foot.intersects(LineString([p, q]))]
+    for p, q in segs:
+        t = q - p
+        for p2, q2 in segs:
+            for r in (p2, q2):
+                if foot.contains(Point(r)) and t[0] * (r[1] - p[1]) - t[1] * (r[0] - p[0]) < -1e-9 * np.linalg.norm(t):
+                    return None
+    return [(np.array([p[0], p[1], 0.0]), np.array([(q - p)[1], -(q - p)[0], 0.0]) / np.linalg.norm(q - p)) for p, q in segs]
+
+
+def cut_solids(tile: Tile, plan: Polygon | MultiPolygon | None = None, planes: Sequence[tuple] = (),
+               local: Polygon | MultiPolygon | None = None) -> tuple[list[dict], bool]:
+    """A tile cut exactly at the outline, as closed solids {vertices, faces}, and whether it was cut. The planes
+    and the plan outline (plumb) cut it through its whole thickness, so the cut face lies in the plane or the
+    outline's curtain, also on a steep tile. Where the outline turns inwards across the tile, and for ``local``
+    (an outline in the tile's coordinates), the cut is square to the tile at its middle."""
+    sides = _plumb_sides(tile, plan) if plan is not None and abs(tile.ez[2]) >= 0.08 else None
+    in_2d = plan if sides is None or not sides else None
+    pieces, was_cut = cut_tile(tile, in_2d, (), local)
+    cutters = [(np.asarray(o, float), np.asarray(n, float)) for o, n in planes] + (sides or [])
+    out = []
+    for piece in pieces:
+        sd = solid(tile, piece)
+        V, F = np.asarray(sd["vertices"]), sd["faces"]
+        vol0 = _volume(V, F)
+        for o, n in cutters:
+            V, F = clip_solid(V, F, o, n)
+            if not F:
+                break
+        vol = _volume(V, F) if F else 0.0
+        if vol > 1e-12:
+            out.append({"vertices": V.tolist(), "faces": F})
+        was_cut = was_cut or vol0 - vol > 1e-12
+    return out, was_cut
+
+
+def _volume(V: np.ndarray, F: Sequence[Sequence[int]]) -> float:
+    vol = 0.0
+    for f in F:
+        for k in range(1, len(f) - 1):
+            vol += np.dot(V[f[0]], np.cross(V[f[k]], V[f[k + 1]])) / 6.0
+    return vol
+
+
 def cut_at_outline(tiles: Sequence[Tile], plan: Polygon | MultiPolygon | None = None,
                    planes: Sequence[tuple] = ()) -> list[dict]:
     """Every tile cut at the outline: one solid per kept piece, with its tile's kind, course, layer and cut flag."""
     out = []
     for t in tiles:
-        pieces, was_cut = cut_tile(t, plan, planes)
-        for piece in pieces:
-            s = solid(t, piece)
+        solids, was_cut = cut_solids(t, plan, planes)
+        for s in solids:
             s.update({"kind": t.kind, "course": t.course, "layer": t.layer, "cut": was_cut})
             out.append(s)
     return out
