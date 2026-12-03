@@ -1,0 +1,48 @@
+# Striatus bridge examples
+
+Striatus (Block Research Group and ZHA CODE, with incremental3D and Holcim, Venice 2021): an unreinforced, dry-assembled
+footbridge of 53 3D-printed concrete blocks, 16 m span, its thrust taken by steel ties. One Python example per step,
+numbered in the order they run, written like the Armadillo and MADA examples: a plain script read top to bottom, shown in
+compas_viewer at the end, nothing written to disk. `compas`, `compas_tna` and `compas_viewer` come from pip.
+
+```bash
+pip install compas compas_tna compas_viewer
+cd examples/striatus
+python 01_tna_form_finding.py        # the Striatus deck's thrust network and its force diagram
+```
+
+| example | takes | leaves | what it shows |
+|---|---|---|---|
+| `01_tna_form_finding.py` | `data/templates/striatus/striatus_form_diagram.json` | `form`, `force`, `data` | the deck plan as built (1173 nodes, 1024 quads, 45 supports at the five arm ends), the dual force diagram, `horizontal_nodal` with the form diagram allowed to move a little (alpha 95), `vertical_from_q` at the force scale fitted to the deck as built. Shown: the as-built deck in grey, the thrust network, the form diagram in plan and the force diagram beside it, every edge coloured by its horizontal force (blue low, red high) |
+
+## The data
+
+`striatus_form_diagram.json` holds the middle surface of the Striatus deck as built: the 256 top quads of the deck blocks,
+halfway down to their bottom quads, subdivided once.
+
+- `vertices`: x, y, z in metres, z the as-built middle surface; `faces`: 1024 quads.
+- `thickness`: per node, the equivalent solid thickness (mean 0.16 m), so that the deck's self-weight equals the volume
+  of its blocks.
+- `balustrade_loads`: per node on the open edges, in kN: the 128 balustrade pieces (12.5 m³) at 15 kN/m³, each spread on
+  its two nearest edge nodes. The balustrade arches lean on the deck and add their weight to it (Dell'Endice et al. 2023).
+- `supports`: the 45 nodes on the five arm ends that rest on the steel footings.
+- `density`: 15 kN/m³, 2400 kg/m³ concrete at about 60 % solid (Dell'Endice et al. 2023, §2.4.1).
+
+Self-weight 84 kN for the deck and 187 kN for the balustrades, 27 t in all (the papers give about 25 t).
+
+## Checks
+
+Run the script and compare: the largest angle between a form edge and its force edge is 1.2°; the form diagram moves
+0.21 m at most from the plan as built; the thrust network stays 0.11 m RMS (0.30 m at most) from the deck's middle
+surface, the crown 1.49 m against 1.53 m as built. The quad form diagram is not in horizontal equilibrium as built (a
+quad mesh has fewer free force densities than equations), so the form diagram has to move a little; held fixed, the
+best fit is 0.14 m RMS with 5° between form and force edges.
+
+## References
+
+- Bhooshan et al., *The Striatus bridge: computational design and robotic fabrication of an unreinforced,
+  3D-concrete-printed, masonry arch bridge*, Architecture, Structures and Construction, 2022.
+- Dell'Endice, Bouten, Van Mele and Block, *Structural design and engineering of Striatus, an unreinforced
+  3D-concrete-printed masonry arch bridge*, Engineering Structures 292, 2023.
+- Dell'Endice et al., *The Phoenix bridge: improving circularity of 3D-concrete-printed unreinforced masonry
+  structures*, FABRICATE 2024.
