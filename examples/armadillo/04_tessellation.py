@@ -1,0 +1,462 @@
+"""Step 4 of the Armadillo vault: the thrust surface of step 3 cut into voussoirs, and compared with the 399 stones.
+
+The tessellation follows the transverse-cutting-curve method used for the vault (Rippmann et al., AAG 2016, section 3.2;
+Rippmann and Block, Computational Tessellation of Freeform, Cut-Stone Vaults, Nexus Network Journal 2018):
+
+- courses: the bed joints are curves perpendicular to the force flow, so the force crosses them square and nothing
+  slides (Rankine: courses "perpendicular to the direction of the pressure"). Their spacing, the course height, goes
+  from 80 cm at the supports to 40 cm at the top (Nexus 2018, the Armadillo case study);
+- joints: every course is divided into voussoirs about 50 cm long, by head joints that run with the force flow from
+  one bed joint to the next;
+- bond: the head joints of neighbouring courses are pushed apart until every voussoir sits across the joint below it
+  (a staggered bond, ideally half a voussoir), courses starting alternately with a whole and a half voussoir at an
+  open edge;
+- thickness: the voussoirs are the thrust surface offset to both sides along its normal, by half the thickness of the
+  stones as built at that point (5 to 12 cm in the papers).
+
+Here the course curves are the level sets of one scalar field phi on the thrust surface: phi is 0 on the supports and
+its gradient is fitted, in the least-squares sense, to the principal compression direction of the thrust network
+divided by the course height. Where the force has no clear direction (the stress is nearly the same in all
+directions, near the crown and the singularities), the gradient follows the distance to the nearest support instead.
+Course k lies between phi = k and phi = k + 1, its voussoirs are divided along phi = k + 0.5.
+
+The script prints the counts, sizes and weights of both sets of blocks and the share of joint length that runs across
+the force (a bed joint, within 30 degrees of square to it: the sliding limit for a friction coefficient of 0.6), with
+it (a head joint, within 30 degrees) or in between. The viewer shows the new voussoirs beside the stones as built.
+
+    pip install compas compas_dem compas_tna compas_viewer scipy
+    python 04_tessellation.py
+"""
+import os
+import runpy
+
+import numpy as np
+from compas.colors import Color
+from compas.datastructures import Mesh
+from scipy.sparse import coo_matrix
+from scipy.sparse import diags
+from scipy.sparse.csgraph import connected_components
+from scipy.sparse.csgraph import dijkstra
+from scipy.sparse.linalg import spsolve
+from scipy.spatial import cKDTree
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+HEIGHT = 0.80, 0.40                                   # course height at the supports and at the top, m
+WIDTH = 0.50                                          # voussoir length along a course, m
+SUBDIVIDE = 3                                         # 1-to-4 splits of the thrust network triangles
+SMOOTH = 3                                            # averaging passes of the force tensors over the network
+STAGGER = 200                                         # iterations of the bond optimisation
+DENSITY = 2320                                        # kg/m3 (Van Mele et al., IASS 2016)
+
+SHOW = globals().get("SHOW", True)
+
+# step 3: the best-fit thrust network inside the stones as built
+step3 = runpy.run_path(os.path.join(HERE, "03_best_fit_tna.py"), init_globals={"SHOW": False})
+form, stones, stone = step3["form"], step3["stones"], step3["stone"]
+
+# 1. the thrust surface: the faces of the network as triangles, the force of every edge as a membrane tensor
+k_i = form.vertex_index()
+V = np.array(form.vertices_attributes("xyz"))
+support = np.array([bool(form.vertex_attribute(v, "is_support")) for v in form.vertices()])
+F = []
+for face in form.faces():
+    loop = [k_i[v] for v in form.face_vertices(face)]
+    if not form.face_attribute(face, "_is_loaded") and len(loop) > 3:
+        continue                                      # the two openings; the unloaded triangles fill the leg's foot
+    F += [[loop[0], loop[i], loop[i + 1]] for i in range(1, len(loop) - 1)]
+F = np.array(F)
+N = np.zeros((len(V), 3, 3))                          # sum of q (x_j - x_i)(x_j - x_i)^T / 2 at both ends of an edge
+for u, v in form.edges_where(_is_edge=True):
+    i, j = k_i[u], k_i[v]
+    d = V[j] - V[i]
+    N[[i, j]] += 0.5 * form.edge_attribute((u, v), "q") * np.outer(d, d)
+for _ in range(SMOOTH):                               # the triangulated diagram zig-zags: average over neighbours
+    N = 0.5 * N + 0.5 * np.array([N[[k_i[n] for n in form.vertex_neighbors(v)]].mean(0) for v in form.vertices()])
+
+
+def subdivide(V, F, N, support):
+    """split every triangle into four at its edge midpoints, the tensors averaged, a midpoint between supports a support."""
+    E = np.sort(np.vstack([F[:, [0, 1]], F[:, [1, 2]], F[:, [2, 0]]]), axis=1)
+    E, index = np.unique(E, axis=0, return_inverse=True)
+    m = len(V) + index.reshape(3, -1).T
+    a, b, c = F.T
+    ab, bc, ca = m.T
+    F = np.vstack([np.column_stack(t) for t in ([a, ab, ca], [ab, b, bc], [ca, bc, c], [ab, bc, ca])])
+    V = np.vstack([V, V[E].mean(1)])
+    N = np.concatenate([N, N[E].mean(1)])
+    support = np.concatenate([support, support[E].all(1)])
+    return V, F, N, support
+
+
+for _ in range(SUBDIVIDE):
+    V, F, N, support = subdivide(V, F, N, support)
+A, B, C = V[F[:, 0]], V[F[:, 1]], V[F[:, 2]]
+normal = np.cross(B - A, C - A)
+area = np.linalg.norm(normal, axis=1) / 2
+normal /= 2 * area[:, None]
+vertex_normal = np.zeros_like(V)
+for k in range(3):
+    np.add.at(vertex_normal, F[:, k], normal * area[:, None])
+vertex_normal /= np.linalg.norm(vertex_normal, axis=1)[:, None] + 1e-12
+print(f"4. thrust surface: {len(V)} vertices, {len(F)} triangles, {area.sum():.1f} m2")
+
+# 2. the force flow per triangle: principal compression direction in the tangent plane and its anisotropy m (0 - 1)
+T = N[F].mean(1)
+P = np.eye(3)[None] - normal[:, :, None] * normal[:, None, :]
+T = P @ T @ P
+values, vectors = np.linalg.eigh(T)
+flow = vectors[:, :, 2]
+anisotropy = np.clip((values[:, 2] - values[:, 1]) / (values[:, 2] + values[:, 1] + 1e-12), 0, 1)
+
+# the gradient operator of a piecewise linear field on the triangles: grad = sum phi_i (n x e_i) / 2A
+rows, cols, data = [], [], []
+for k in range(3):
+    e = V[F[:, (k + 2) % 3]] - V[F[:, (k + 1) % 3]]
+    g = np.cross(normal, e) / (2 * area[:, None])
+    for d in range(3):
+        rows.append(3 * np.arange(len(F)) + d)
+        cols.append(F[:, k])
+        data.append(g[:, d])
+G = coo_matrix((np.concatenate(data), (np.concatenate(rows), np.concatenate(cols))), shape=(3 * len(F), len(V))).tocsr()
+
+# 3. phi: 0 on the supports, gradient = force direction / course height, least squares (a Poisson equation)
+E = np.unique(np.sort(np.vstack([F[:, [0, 1]], F[:, [1, 2]], F[:, [2, 0]]]), axis=1), axis=0)
+length = np.linalg.norm(V[E[:, 0]] - V[E[:, 1]], axis=1)
+graph = coo_matrix((length, (E[:, 0], E[:, 1])), shape=(len(V), len(V)))
+distance = dijkstra(graph, directed=False, indices=np.flatnonzero(support), min_only=True)
+away = (G @ distance).reshape(-1, 3)
+away /= np.linalg.norm(away, axis=1)[:, None] + 1e-12
+flow *= np.sign(np.einsum("ij,ij->i", flow, away))[:, None] + (np.einsum("ij,ij->i", flow, away) == 0)[:, None]
+direction = anisotropy[:, None] * flow + (1 - anisotropy[:, None]) * away
+direction /= np.linalg.norm(direction, axis=1)[:, None]
+centroid = (A + B + C) / 3
+level = (centroid[:, 2] - V[support, 2].mean()) / (V[:, 2].max() - V[support, 2].mean())
+height = HEIGHT[0] + (HEIGHT[1] - HEIGHT[0]) * np.clip(level, 0, 1)
+W = diags(np.repeat(area, 3))
+L = (G.T @ W @ G).tocsr()
+rhs = G.T @ W @ (direction / height[:, None]).ravel()
+free = np.flatnonzero(~support)
+phi = np.zeros(len(V))
+phi[free] = spsolve(L[free][:, free].tocsc(), rhs[free])
+grad = (G @ phi).reshape(-1, 3)
+cosine = np.abs(np.einsum("ij,ij->i", grad, flow)) / np.linalg.norm(grad, axis=1)
+off = np.degrees(np.arccos(np.clip(cosine, 0, 1)))
+clear = anisotropy > 0.3
+print(f"   phi: 0 - {phi.max():.2f}, course lines off the force flow by {np.average(off[clear], weights=area[clear]):.1f} deg on average "
+      f"where it has a clear direction ({100 * area[clear].sum() / area.sum():.0f} % of the surface)")
+
+
+# 4. the course curves phi = k + 1/2: marching triangles, chained into polylines
+def isolines(c):
+    """the curves phi = c, as a list of (points, closed)."""
+    f = phi[F] - c
+    f[f == 0] = 1e-12
+    points, links = {}, {}
+    for t in np.flatnonzero((f.min(1) < 0) & (f.max(1) > 0)):
+        keys = []
+        for k in range(3):
+            i, j = F[t, k], F[t, (k + 1) % 3]
+            if (phi[i] - c) * (phi[j] - c) < 0:
+                key = (min(i, j), max(i, j))
+                s = (c - phi[key[0]]) / (phi[key[1]] - phi[key[0]])
+                points[key] = V[key[0]] + s * (V[key[1]] - V[key[0]])
+                keys.append(key)
+        a, b = keys
+        links.setdefault(a, []).append(b)
+        links.setdefault(b, []).append(a)
+    curves, seen = [], set()
+    for start in [key for key, n in links.items() if len(n) == 1] + list(links):
+        if start in seen:
+            continue
+        chain, key = [start], start
+        seen.add(start)
+        while True:
+            nxt = [n for n in links[key] if n not in seen]
+            if not nxt:
+                break
+            key = nxt[0]
+            chain.append(key)
+            seen.add(key)
+        closed = len(chain) > 2 and len(links[start]) == 2 and start in links[chain[-1]]
+        if len(chain) > 2:
+            curves.append((np.array([points[k] for k in chain]), closed))
+    return curves
+
+
+class Curve:
+    """a polyline with its arc length, open or closed."""
+
+    def __init__(self, points, closed):
+        self.closed = closed
+        self.points = np.vstack([points, points[:1]]) if closed else points
+        self.s = np.concatenate([[0], np.cumsum(np.linalg.norm(np.diff(self.points, axis=0), axis=1))])
+        self.length = self.s[-1]
+
+    def at(self, s):
+        s = np.mod(s, self.length) if self.closed else np.clip(s, 0, self.length)
+        return np.column_stack([np.interp(s, self.s, self.points[:, d]) for d in range(3)])
+
+    def samples(self, step=0.01):
+        s = np.linspace(0, self.length, max(2, int(self.length / step)))
+        return s, self.at(s)
+
+
+K = int(np.floor(phi.max()))
+courses = []                                          # per course curve: course k, the curve, the head joint positions s
+for k in range(K + 1):
+    for points, closed in isolines(k + 0.5):
+        curve = Curve(points, closed)
+        if curve.length < WIDTH / 2:
+            continue
+        n = max(3 if closed else 1, int(round(curve.length / WIDTH)))
+        # 5. head joints every WIDTH, alternately a whole and a half voussoir at an open edge (Rippmann et al. 2016)
+        if closed:
+            s = np.arange(n) * curve.length / n
+        elif k % 2 and n > 1:
+            s = np.concatenate([[0], (np.arange(n) + 0.5) * curve.length / n, [curve.length]])
+        else:
+            s = np.linspace(0, curve.length, n + 1)
+        courses.append([k, curve, s])
+print(f"   {K + 1} courses, {len(courses)} course curves")
+
+# 6. the bond: every head joint moves towards halfway between the head joints of the courses above and below
+# (Rippmann and Block 2018, Fig. 13), no closer than a third of a voussoir to the next joint in its own course
+for _ in range(STAGGER):
+    joints = {}
+    for k, curve, s in courses:
+        joints.setdefault(k, []).append(curve.at(s if curve.closed else s[1:-1]))
+    joints = {k: np.vstack(j) for k, j in joints.items()}
+    for course in courses:
+        k, curve, s = course
+        others = [joints[kk] for kk in (k - 1, k + 1) if kk in joints and len(joints[kk])]
+        if not others:
+            continue
+        where, points = curve.samples()
+        distance, nearest = cKDTree(points).query(np.vstack(others))
+        mark = np.sort(where[nearest[distance < HEIGHT[0]]])
+        if curve.closed:
+            mark = np.concatenate([mark - curve.length, mark, mark + curve.length])
+            s_ = np.concatenate([s[-1:] - curve.length, s, s[:1] + curve.length])
+        else:
+            s_ = s
+        new = s.copy()
+        for j in range(len(s)) if curve.closed else range(1, len(s) - 1):
+            jj = j + 1 if curve.closed else j
+            a, b = s_[jj - 1], s_[jj + 1]
+            target = 0.5 * (a + b)
+            left, right = mark[mark < s[j]], mark[mark > s[j]]
+            if len(left) and len(right) and right[0] - left[-1] < 2 * WIDTH:
+                target = 0.5 * target + 0.25 * (left[-1] + right[0])
+            new[j] = s[j] + 0.3 * (target - s[j])
+            new[j] = np.clip(new[j], a + WIDTH / 3, b - WIDTH / 3) if b - a > 2 * WIDTH / 3 else 0.5 * (a + b)
+        course[2] = np.sort(np.mod(new, curve.length)) if curve.closed else new
+
+# 7. the voussoirs: every triangle goes to the voussoir of the closest course curve of its course (its phi rounded
+# down), between the head joints there; so a bed joint follows phi = k and a head joint runs square to the course
+# curve, with the force. A sliver of a course with no course curve of its own (at a ridge) joins the closest one.
+centroid_phi = phi[F].mean(1)
+course_of_triangle = np.clip(np.floor(centroid_phi), 0, K).astype(int)
+first, samples, owner, where = [], [], [], []
+offset = 0
+for n, (k, curve, s) in enumerate(courses):
+    first.append(offset)
+    offset += len(s) if curve.closed else len(s) - 1
+    w, p = curve.samples()
+    samples.append(p)
+    owner.append(np.full(len(w), n))
+    where.append(w)
+samples, owner, where = np.vstack(samples), np.concatenate(owner), np.concatenate(where)
+course_k = np.array([c[0] for c in courses])
+label = np.full(len(F), -1)
+for k in range(K + 1):
+    mine = np.flatnonzero(course_k[owner] == k)
+    rows = np.flatnonzero(course_of_triangle == k)
+    if not len(rows):
+        continue
+    distance, nearest = cKDTree(samples[mine]).query(centroid[rows]) if len(mine) else (np.full(len(rows), np.inf), None)
+    near = distance < HEIGHT[0]
+    if len(mine):
+        n_, w_ = owner[mine[nearest[near]]], where[mine[nearest[near]]]
+        for r, n__, w__ in zip(rows[near], n_, w_):
+            k_, curve, s = courses[n__]
+            j = np.searchsorted(s, w__) - 1
+            label[r] = first[n__] + (j % len(s) if curve.closed else int(np.clip(j, 0, len(s) - 2)))
+lonely = np.flatnonzero(label < 0)
+if len(lonely):
+    labelled = np.flatnonzero(label >= 0)
+    _, nearest = cKDTree(centroid[labelled]).query(centroid[lonely])
+    label[lonely] = label[labelled[nearest]]
+print(f"   {len(lonely)} triangles ({100 * area[lonely].sum() / area.sum():.1f} % of the surface) at ridges joined the closest voussoir")
+
+# 8. clean up: a voussoir keeps only its largest connected piece, and pieces or voussoirs smaller than a quarter of
+# the target size go to the neighbour they share the longest joint with
+edge_triangles = {}
+for t in range(len(F)):
+    for k in range(3):
+        key = (min(F[t, k], F[t, (k + 1) % 3]), max(F[t, k], F[t, (k + 1) % 3]))
+        edge_triangles.setdefault(key, []).append(t)
+inner_pairs = np.array([t for t in edge_triangles.values() if len(t) == 2])
+smallest = 0.25 * WIDTH * HEIGHT[1]
+for _ in range(10):
+    same = label[inner_pairs[:, 0]] == label[inner_pairs[:, 1]]
+    pieces = connected_components(coo_matrix((np.ones(same.sum()), inner_pairs[same].T), shape=(len(F), len(F))), directed=False)[1]
+    piece_area = np.bincount(pieces, weights=area)
+    biggest = np.zeros(label.max() + 1, int) - 1
+    order = np.argsort(-piece_area[pieces])
+    for t in order:
+        if biggest[label[t]] < 0:
+            biggest[label[t]] = pieces[t]
+    loose = (pieces != biggest[label]) | (piece_area[pieces] < smallest)
+    if not loose.any():
+        break
+    a, b = inner_pairs[:, 0], inner_pairs[:, 1]
+    across = pieces[a] != pieces[b]
+    votes = {}
+    for x, y in zip(np.concatenate([a[across], b[across]]), np.concatenate([b[across], a[across]])):
+        if loose[x] and not loose[y]:
+            votes.setdefault(pieces[x], {}).setdefault(label[y], 0)
+            votes[pieces[x]][label[y]] += 1
+    if not votes:
+        break
+    for piece, others in votes.items():
+        label[pieces == piece] = max(others, key=others.get)
+used, label = np.unique(label, return_inverse=True)
+course_of = np.zeros(len(used), int)
+course_of[label] = course_of_triangle
+print(f"   {len(used)} voussoirs")
+
+# 9. the joints: the edges between triangles of two voussoirs (and the free edges), smoothed into straight-ish lines
+# between their corners, so that both neighbours keep the same, shared joint
+boundary = [key for key, t in edge_triangles.items() if len(t) == 1 or label[t[0]] != label[t[1]]]
+on_rim = np.zeros(len(V), bool)
+for key, t in edge_triangles.items():
+    if len(t) == 1:
+        on_rim[list(key)] = True
+links = [[] for _ in V]
+for i, j in boundary:
+    links[i].append(j)
+    links[j].append(i)
+smooth = np.array([len(n) == 2 and not on_rim[i] for i, n in enumerate(links)])
+idx = np.flatnonzero(smooth)
+pair = np.array([links[i] for i in idx])
+X = V.copy()
+for _ in range(200):
+    X[idx] = 0.5 * X[idx] + 0.25 * (X[pair[:, 0]] + X[pair[:, 1]])
+
+# outlines: the boundary loop of every voussoir, from its triangles' edges
+loops = [[] for _ in used]
+next_of = [dict() for _ in used]
+for t in range(len(F)):
+    b = label[t]
+    for k in range(3):
+        i, j = F[t, k], F[t, (k + 1) % 3]
+        key = (min(i, j), max(i, j))
+        if len(edge_triangles[key]) == 1 or label[edge_triangles[key][0]] != label[edge_triangles[key][1]]:
+            next_of[b][i] = j
+polygons, split = [], 0
+for b in range(len(used)):
+    nxt = next_of[b]
+    rings, seen = [], set()
+    for start in nxt:
+        if start in seen:
+            continue
+        ring, i = [], start
+        while i not in seen and i in nxt:
+            seen.add(i)
+            ring.append(i)
+            i = nxt[i]
+        rings.append(ring)
+    split += len(rings) > 1
+    ring = max(rings, key=len)
+    polygons.append(X[ring])
+print(f"   {split} voussoirs with more than one outline (a hole or two parts)")
+
+# 10. the voussoirs as solids: the outline offset along the surface normal by half the thickness of the stones as built
+tree = cKDTree(V)
+blocks, tops, mass = [], [], []
+patch = np.bincount(label, weights=area)
+for b, polygon in enumerate(polygons):
+    _, nearest = tree.query(polygon)
+    n = vertex_normal[nearest]
+    zb, zt = stone(polygon[:, :2])
+    t = np.clip((zt - zb) * np.abs(n[:, 2]), 0.04, 0.4)
+    top, bottom = polygon + 0.5 * t[:, None] * n, polygon - 0.5 * t[:, None] * n
+    m = len(polygon)
+    faces = [list(range(m)), list(range(2 * m - 1, m - 1, -1))] + [[(i + 1) % m, m + (i + 1) % m, m + i, i] for i in range(m)]
+    blocks.append(Mesh.from_vertices_and_faces(np.vstack([top, bottom]).tolist(), faces))
+    tops.append(np.vstack([top, top[:1]]))
+    mass.append(DENSITY * patch[b] * t.mean())
+mass = np.array(mass)
+
+
+# 11. the stones as built: weight, and the edges of the face that looks outwards (the extrados), for the joint check
+def closed_volume(mesh):
+    total = 0.0
+    for face in mesh.faces():
+        loop = np.array(mesh.face_coordinates(face))
+        for i in range(1, len(loop) - 1):
+            total += np.dot(loop[0], np.cross(loop[i], loop[i + 1]))
+    return abs(total) / 6
+
+
+built = np.array([DENSITY * closed_volume(s_) for s_ in stones])
+built_edges, new_edges = [], []
+for s_ in stones:
+    centre = np.array(s_.centroid())
+    _, nearest = tree.query(centre)
+    face = max(s_.faces(), key=lambda f: np.dot(s_.face_normal(f), vertex_normal[nearest]) * (s_.face_area(f) > 0.02))
+    loop = np.array(s_.face_coordinates(face))
+    built_edges += list(zip(loop, np.roll(loop, -1, 0)))
+for polygon in polygons:
+    new_edges += list(zip(polygon, np.roll(polygon, -1, 0)))
+
+triangle_tree = cKDTree(centroid)
+
+
+def joints(segments):
+    """length shares of bed joints (square to the force within 30 deg), head joints (along it), and the rest."""
+    a, b = np.array([s_[0] for s_ in segments]), np.array([s_[1] for s_ in segments])
+    d = b - a
+    length_ = np.linalg.norm(d, axis=1)
+    _, t = triangle_tree.query(0.5 * (a + b))
+    keep = (anisotropy[t] > 0.3) & (length_ > 1e-6)
+    angle = np.degrees(np.arccos(np.clip(np.abs(np.einsum("ij,ij->i", d, flow[t])) / (length_ + 1e-12), 0, 1)))
+    w = length_ * keep
+    return w[angle > 60].sum() / w.sum(), w[angle < 30].sum() / w.sum(), w[(angle >= 30) & (angle <= 60)].sum() / w.sum()
+
+
+for name, count, weight, segments in (("new", len(blocks), mass, new_edges), ("as built", len(stones), built, built_edges)):
+    bed_, head_, rest_ = joints(segments)
+    print(f"   {name:8s}: {count} voussoirs, {weight.sum() / 1000:.1f} t, {np.percentile(weight, 5):.0f} - {np.percentile(weight, 95):.0f} kg "
+          f"(5 - 95 %), joints {100 * bed_:.0f} % across the force, {100 * head_:.0f} % along it, {100 * rest_:.0f} % in between")
+
+# viewer: the new voussoirs (courses in two alternating greys, joints in black) beside the stones as built
+if SHOW:
+    from compas.geometry import Polyline
+    from compas.geometry import Translation
+    from compas_viewer import Viewer
+    from compas_viewer.scene import Tag
+
+    box = form.aabb()
+    gap = 2.0
+    shift = Translation.from_vector([box.xsize + gap, 0.0, 0.0])
+    viewer = Viewer()
+    viewer.config.renderer.show_grid = False
+    width = 2 * box.xsize + gap
+    middle = [box.xmin + width / 2, box.ymin + box.ysize / 2, 0.0]
+    viewer.renderer.camera.target = middle
+    viewer.renderer.camera.position = [middle[0], middle[1] - 0.8 * width, 0.8 * width]
+    light, dark = Color.grey().lightened(70), Color.grey().lightened(35)
+    group = viewer.scene.add_group(name="new voussoirs")
+    for block, k in zip(blocks, course_of):
+        group.add(block, facecolor=light if k % 2 else dark, show_lines=False)
+    lines = viewer.scene.add_group(name="new joints")
+    for top in tops:
+        lines.add(Polyline(top.tolist()), linecolor=Color.black(), linewidth=1.5)
+    group = viewer.scene.add_group(name="stones as built")
+    for s_ in stones:
+        group.add(s_.transformed(shift), facecolor=Color.grey().lightened(55), linecolor=Color.black(), linewidth=1.5)
+    tags = viewer.scene.add_group(name="labels")
+    tags.add(Tag(f"{len(blocks)} voussoirs, thrust network of step 3", [box.xmin + box.xsize / 2 - 3.5, box.ymin - 1.5, 0.0]))
+    tags.add(Tag(f"{len(stones)} stones as built", [box.xmax + gap + box.xsize / 2 - 2, box.ymin - 1.5, 0.0]))
+    viewer.show()
