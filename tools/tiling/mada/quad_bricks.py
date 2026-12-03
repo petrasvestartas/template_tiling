@@ -150,11 +150,12 @@ def instant_meshes(V, T, edge=CELL, **options):
     return QV, QP
 
 
-def quadriflow(V, T, edge=CELL, seed=0):
-    """QuadriFlow at `edge`: pure quads, coincident vertices welded and degenerate quads dropped."""
+def quadriflow(V, T, edge=CELL, seed=0, sharp=False):
+    """QuadriFlow at `edge`: pure quads, coincident vertices welded and degenerate quads dropped. `sharp` aligns the
+    quads to the sharp creases; without it the quad mesh can stop short of the edge at a steep foot or a sharp valley."""
     from pyQuadriFlow.pyQuadriFlow import pyquadriflow
 
-    result = pyquadriflow(face_count(V, T, edge), seed, V.tolist(), T.tolist(), False, False, False, False, False)
+    result = pyquadriflow(face_count(V, T, edge), seed, V.tolist(), T.tolist(), sharp, False, False, False, False)
     QV, QF = np.array(result["vertices"], dtype=float), np.array(result["faces"], dtype=int)
     first = np.array([min(g) for g in cKDTree(QV).query_ball_point(QV, 1e-6)])
     QF = first[QF]
