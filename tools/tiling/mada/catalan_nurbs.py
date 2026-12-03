@@ -200,12 +200,12 @@ def _flat_trim(surf, outer_uv, holes_uv, h):
                 tree=cKDTree(np.vstack([lp[1] for lp in loops])), grid_uv=grid_uv, grid=cKDTree(grid), lo=lo, hi=hi)
 
 
-def _flat_solids(tiles, trim, planes, lid, near=0.35):
+def _flat_solids(tiles, trim, planes, lid, plan=None, near=0.35):
     """Every tile cut at the trim outline and the planes, one solid per kept piece. The outline is carried into the
     tile's plane along its normal: exactly for the trim points within ``near`` of the tile, by the surface's tangent
     map at the tile beyond, so a tile on a steep leg is cut square through its thickness, never plumb."""
     from shapely.geometry import Point, Polygon
-    from stereotomy.flat_tiles import cut_tile, solid
+    from stereotomy.flat_tiles import cut_solids
 
     if not tiles:
         return []
@@ -241,14 +241,13 @@ def _flat_solids(tiles, trim, planes, lid, near=0.35):
                 xy[close] = np.column_stack([d[close] @ tile.ex, d[close] @ tile.ey])
                 rings.append(xy)
             local = Polygon(rings[0], rings[1:]).buffer(0)
-        pieces, was_cut = cut_tile(tile, None, planes, local=local)
-        for piece in pieces:
-            sd = solid(tile, piece)
+        solids, was_cut = cut_solids(tile, plan, planes, local=local)
+        for sd in solids:
             out.append(dict(verts=np.asarray(sd["vertices"]), faces=sd["faces"], is_cut=bool(was_cut), course=int(tile.course), layer=int(lid)))
     return out
 
 
-def _flat_course_layer(surf, UV, F, phi, trim, planes, lid, shift=0.0):
+def _flat_course_layer(surf, UV, F, phi, trim, planes, lid, shift=0.0, plan=None):
     """Layer lid of flat tiles along the iso-courses of phi (one course every W + J) on the mesh (UV, F) of the
     surface, cut at the plan outline and the planes."""
     from stereotomy.flat_tiles import along_courses
@@ -271,10 +270,10 @@ def _flat_course_layer(surf, UV, F, phi, trim, planes, lid, shift=0.0):
     tree = cKDTree(V)
     anchor = np.asarray(surf.eval_offset_points(np.asarray([trim["poly_uv"].representative_point().coords[0]]), float(h)))[0]
     tiles = along_courses(courses, lambda c: N[tree.query(c)[1]], FLAT_L, FLAT_W, FLAT_J, FLAT_T, anchor, shift=shift + 0.5 * off, layer=lid)
-    return _flat_solids(tiles, trim, planes, lid)
+    return _flat_solids(tiles, trim, planes, lid, plan)
 
 
-def _flat_spine_layer(surf, spine_uv, trim, planes, lid, shift=0.0):
+def _flat_spine_layer(surf, spine_uv, trim, planes, lid, shift=0.0, plan=None):
     """Layer lid of flat tiles in one course along a spine (a rib, a band, a border ring), cut at the outline and planes."""
     from stereotomy.flat_tiles import along_courses
 
@@ -285,7 +284,7 @@ def _flat_spine_layer(surf, spine_uv, trim, planes, lid, shift=0.0):
     N = N * np.sign(np.sum(N[:, 2]) + 1e-12)
     tree = cKDTree(P)
     tiles = along_courses([(0, P)], lambda c: N[tree.query(c)[1]], FLAT_L, FLAT_W, FLAT_J, FLAT_T, P[len(P) // 2], shift=shift, layer=lid)
-    return _flat_solids(tiles, trim, planes, lid)
+    return _flat_solids(tiles, trim, planes, lid, plan)
 
 
 def _flat_patch_layers(surf, outer_uv, holes_uv, source_fn, clip_planes, n_layers=2, h_uv=0.03, h_edge_uv=0.02, grow=0.30):
@@ -1192,85 +1191,85 @@ def build_herringbone_dome():
     hole_uv = np.column_stack([(r_oc / r_max) * np.cos(th[::-1]), (r_oc / r_max) * np.sin(th[::-1])])
     full_dom = [(outer_uv, [hole_uv])]
     md_full = _mada_cpp.mesh_nurbs_uv_cgal(surf, outer_uv, [hole_uv], 0.0, 0.036, 0.022)
+    from shapely.geometry import Point, Polygon
 
-    # Layer 1a: Crisp horizontal border ring at springing base + oculus collar + 8 meridional radial bands!
+    # arc length along a meridian from the rim and from the oculus, and back to a plan radius
+    a_rim, a_oc = np.arcsin(r_max / R), np.arcsin(r_oc / R)
+
+    def s_rim(r):
+        return R * (a_rim - np.arcsin(np.clip(r / R, 0.0, 0.9999)))
+
+    def r_from_rim(s_m):
+        return R * np.sin(a_rim - s_m / R)
+
+    def r_from_oculus(s_m):
+        return R * np.sin(a_oc + s_m / R)
+
+    def circle_uv(r, n=361):
+        t = np.linspace(0.0, 2.0 * np.pi, n)
+        return np.column_stack([r / r_max * np.cos(t), r / r_max * np.sin(t)])
+
+    floor = np.array([[0.0, 0.0, 1.0, 0.0]])
+    planes = _flat_planes(floor)
+    band = FLAT_W + FLAT_J
+    # the collar is a tight ring: its tile ends stand out from it by their sag, so the gores start one more joint away
+    r_in, r_out = r_from_rim(band), r_from_oculus(band + FLAT_J)
+    field_ring = Point(0.0, 0.0).buffer(r_in, 256).difference(Point(0.0, 0.0).buffer(r_out, 256))
+    UVf, Ff = np.asarray(md_full.UV), np.asarray(md_full.F, dtype=np.int32)
+    Vf = np.asarray(md_full.V)
+    az_f = np.arctan2(Vf[Ff, 1].mean(axis=1), Vf[Ff, 0].mean(axis=1))
+
+    # layer 1: the springing ring and the oculus collar, a course each, then 8 meridian bands and 16 chevron half-gores
+    trim1 = _flat_trim(surf, outer_uv, [hole_uv], _flat_h(1) + 0.5 * FLAT_T)
     l1_tiles = []
+    l1_tiles += _flat_spine_layer(surf, circle_uv(r_from_rim(0.5 * FLAT_W)), trim1, planes, 1)
+    l1_tiles += _flat_spine_layer(surf, circle_uv(r_from_oculus(0.5 * FLAT_W)), trim1, planes, 1)
     n_sec = 8
-    base_planes = np.array([[0.0, 0.0, 1.0, 0.0]])
-
-    # Horizontal springing base border ring (98 crisp 140mm tangential tiles clipped dead-flat at z = 0!)
-    th_ring = np.linspace(0.0, 2.0 * np.pi, 256)
-    r_spring_ring = 0.988
-    sp_base = np.column_stack([r_spring_ring * np.cos(th_ring), r_spring_ring * np.sin(th_ring)])
-    l1_tiles.extend(_mada_cpp.tile_nurbs_spine_rib_cpp(
-        surf, 0.008, sp_base, full_dom, base_planes,
-        0.140, 0.130, 0.016, 0.007, 0.005, 0.0, 0.0,
-        l1_tiles, [], 0.005, 1, "spring_border_ring",
-    ))
-
-    # Meridional bands between springing ring and oculus
+    big = 10.0
     for m in range(n_sec):
         ang = m * (2.0 * np.pi / n_sec)
-        rs = np.linspace(r_oc / r_max + 0.02, 0.93, 45)
-        sp_uv = np.column_stack([rs * np.cos(ang), rs * np.sin(ang)])
-        cts = _mada_cpp.tile_nurbs_spine_rib_cpp(
-            surf, 0.008, sp_uv, full_dom, base_planes,
-            0.260, 0.130, 0.016, 0.007, 0.005, 0.0, 0.0,
-            l1_tiles, [], 0.005, 1, f"meridian_band_{m}",
-        )
-        l1_tiles.extend(cts)
-
-    # Layer 1b: 8 spherical gores, each split into +-36 deg herringbone chevron half-gores bounded cleanly by springing ring!
+        rs = np.linspace(r_out - 0.2, r_in + 0.2, 60) / r_max
+        l1_tiles += _flat_spine_layer(surf, np.column_stack([rs * np.cos(ang), rs * np.sin(ang)]), trim1, planes, 1, plan=field_ring)
     for m in range(n_sec):
-        a0 = m * (2.0 * np.pi / n_sec)
-        a1 = (m + 1) * (2.0 * np.pi / n_sec)
+        a0, a1 = m * (2.0 * np.pi / n_sec), (m + 1) * (2.0 * np.pi / n_sec)
         amid = 0.5 * (a0 + a1)
-        for half_id, (aa, ab, tilt_sgn) in enumerate(((a0 + 0.022, amid - 0.002, 1.0), (amid + 0.002, a1 - 0.022, -1.0))):
-            angs = np.linspace(aa, ab, 20)
-            r_lo = r_oc / r_max + 0.01
-            r_hi = 0.935
-            gore_uv = np.vstack([
-                np.column_stack([r_hi * np.cos(angs), r_hi * np.sin(angs)]),
-                np.column_stack([r_lo * np.cos(angs[::-1]), r_lo * np.sin(angs[::-1])]),
-            ])
-            md_g = _mada_cpp.mesh_nurbs_uv_cgal(surf, gore_uv, [], 0.008, 0.035, 0.024)
-            Vg, UVg, Fg = np.asarray(md_g.V), np.asarray(md_g.UV), np.asarray(md_g.F, dtype=np.int32)
-            rad_g = np.linalg.norm(Vg[:, :2], axis=1)
-            d_az = np.angle(np.exp(1j * (np.arctan2(Vg[:, 1], Vg[:, 0]) - amid)))
-            phi_chev = (r_max - rad_g) * 0.82 + tilt_sgn * 0.58 * (rad_g * d_az)
-            phi_chev -= phi_chev.min()
-            fld_g = _mada_cpp.evaluate_scalar_field_gradients(
-                np.ascontiguousarray(Vg, dtype=np.float64),
-                np.ascontiguousarray(Fg, dtype=np.int32),
-                np.ascontiguousarray(phi_chev, dtype=np.float64),
-            )
-            n_lo = np.array([-np.sin(aa), np.cos(aa), 0.0])
-            n_hi = np.array([np.sin(ab), -np.cos(ab), 0.0])
-            g_planes = np.array([
-                [0.0, 0.0, 1.0, 0.0],
-                [n_lo[0], n_lo[1], 0.0, 0.003],
-                [n_hi[0], n_hi[1], 0.0, 0.003],
-            ])
-            cts_g = _mada_cpp.tile_nurbs_courses_cpp(
-                surf, 0.008, Vg, UVg, Fg, fld_g, [(gore_uv, [])], g_planes,
-                0.260, 0.130, 0.016, 0.007, 0.005, 0.25 * half_id, False,
-                l1_tiles, [], 0.005, 1, f"chevron_gore_{m}_{half_id}",
-            )
-            l1_tiles.extend(cts_g)
+        for half_id, (a_edge, a_seam, tilt) in enumerate(((a0, amid, 1.0), (a1, amid, -1.0))):
+            # the half-gore in plan: between the band on its meridian (half a band and a joint off it) and the chevron seam
+            e_edge = np.array([np.cos(a_edge), np.sin(a_edge)])
+            e_seam = np.array([np.cos(a_seam), np.sin(a_seam)])
+            side = np.sign(e_edge[0] * e_seam[1] - e_edge[1] * e_seam[0])
+            n_edge = side * np.array([-e_edge[1], e_edge[0]])
+            n_seam = -side * np.array([-e_seam[1], e_seam[0]])
+            past_edge = 0.5 * FLAT_W + FLAT_J
+            past_seam = 0.5 * FLAT_J
+            half_edge = Polygon([past_edge * n_edge - big * e_edge, past_edge * n_edge + big * e_edge,
+                                 past_edge * n_edge + big * e_edge + big * n_edge, past_edge * n_edge - big * e_edge + big * n_edge])
+            half_seam = Polygon([past_seam * n_seam - big * e_seam, past_seam * n_seam + big * e_seam,
+                                 past_seam * n_seam + big * e_seam + big * n_seam, past_seam * n_seam - big * e_seam + big * n_seam])
+            gore = field_ring.intersection(half_edge).intersection(half_seam)
+            # the chevron field: the distance from the great circle through the half-gore's middle at 36 degrees to its
+            # parallel (mirrored across the seam), so the courses are its parallel circles, one tile width and a joint apart
+            a_h = 0.5 * (a_edge + a_seam)
+            p_mid = np.array([1.5 * np.cos(a_h), 1.5 * np.sin(a_h), np.sqrt(R * R - 2.25) - R + rise])
+            centre = np.array([0.0, 0.0, rise - R])
+            e_par = np.array([-np.sin(a_h), np.cos(a_h), 0.0])
+            e_mer = np.cross((p_mid - centre) / R, e_par)
+            course_dir = np.cos(np.radians(36.0)) * e_par + tilt * np.sin(np.radians(36.0)) * e_mer
+            n_gc = np.cross(p_mid - centre, course_dir)
+            n_gc /= np.linalg.norm(n_gc)
+            phi = R * np.arcsin(np.clip((Vf - centre) @ n_gc / np.linalg.norm(Vf - centre, axis=1), -1.0, 1.0))
+            near_faces = Ff[np.abs(np.angle(np.exp(1j * (az_f - 0.5 * (a_edge + a_seam))))) < 0.5 * np.pi / n_sec + 0.25]
+            l1_tiles += _flat_course_layer(surf, UVf, near_faces, phi - phi.min(), trim1, planes, 1, shift=0.25 * half_id, plan=gore)
 
-    # Layer 2: Continuous concentric compression rings starting cleanly flush at z = 0!
-    Vf, UVf, Ff = np.asarray(md_full.V), np.asarray(md_full.UV), np.asarray(md_full.F, dtype=np.int32)
-    r_xy_f = np.linalg.norm(Vf[:, :2], axis=1)
-    phi_f = R * np.arcsin(np.clip(r_max / R, 0.0, 0.9999)) - R * np.arcsin(np.clip(r_xy_f / R, 0.0, 0.9999))
+    # layer 2: hoops along the parallels over the dome grown past its rim, cut at the rim, the oculus and the floor
+    grown_uv = np.column_stack([1.06 * np.cos(th), 1.06 * np.sin(th)])
+    md_grown = _mada_cpp.mesh_nurbs_uv_cgal(surf, grown_uv, [hole_uv], 0.0, 0.036, 0.022)
+    UVg, Fg = np.asarray(md_grown.UV), np.asarray(md_grown.F, dtype=np.int32)
+    phi_g = s_rim(np.linalg.norm(np.asarray(md_grown.V)[:, :2], axis=1))
+    trim2 = _flat_trim(surf, outer_uv, [hole_uv], _flat_h(2) + 0.5 * FLAT_T)
+    l2_tiles = _flat_course_layer(surf, UVg, Fg, phi_g, trim2, planes, 2)
     fld_f = _mada_cpp.evaluate_scalar_field_gradients(
-        np.ascontiguousarray(Vf, dtype=np.float64), np.ascontiguousarray(Ff, dtype=np.int32),
-        np.ascontiguousarray(phi_f, dtype=np.float64),
-    )
-    # Use phase = 0.0 and crisp 180mm tangential tiles so every concentric ring forms a silky-smooth circle flush on z = 0!
-    l2_tiles = _mada_cpp.tile_nurbs_courses_cpp(
-        surf, 0.038, surf.eval_offset_points(UVf, 0.038), UVf, Ff, fld_f, full_dom, base_planes,
-        0.185, 0.130, 0.016, 0.009, 0.005, 0.0, False,
-        [], l1_tiles, 0.0055, 2, "herringbone_dome_hoops_L2",
+        np.ascontiguousarray(Vf, dtype=np.float64), Ff, np.ascontiguousarray(s_rim(np.linalg.norm(Vf[:, :2], axis=1)), dtype=np.float64),
     )
 
     return _pack_vault_result(
