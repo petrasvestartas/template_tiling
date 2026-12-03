@@ -504,7 +504,9 @@ def gallery_vault(builder: str):
     import catalan_nurbs as cn
 
     vault = getattr(cn, builder)()
-    solids = [{"vertices": np.asarray(t["verts"]).tolist(), "faces": t["faces"], "cut": t["is_cut"], "course": t["course"]} for t in vault["layers"][1]]
+    # layer 1, and on a stair its steps
+    shown = vault["layers"][1] + vault["layers"].get(3, [])
+    solids = [{"vertices": np.asarray(t["verts"]).tolist(), "faces": t["faces"], "cut": t["is_cut"], "course": t["course"]} for t in shown]
     allv = np.vstack([np.asarray(sd["vertices"]) for sd in solids])
     view = {"build_funicular_pavilion": (-40.0, 40.0)}.get(builder, (-40.0, 35.0))
     return groups_of(solids), len(solids), (allv.min(axis=0), allv.max(axis=0)), *view
@@ -591,6 +593,33 @@ def build_slide05() -> None:
     abc_column("05_groin_cloister_abc.jpg", SLIDE05).save(os.path.join(G.OUT_CATALAN, "05_groin_cloister_abc.jpg"), quality=92)
 
 
+GALLERY03 = ["build_barrel_lopez", "build_dome_ochsendorf", "build_sail_vault_iwlab", "build_pendentive_dome", "build_cross_groin_vault",
+             "build_cloister_vault", "build_gaudi_conoid", "build_helicoidal_stair", "build_funicular_pavilion", "build_gothic_ribbed_catalan",
+             "build_herringbone_dome", "build_eth_2011_prototype", "build_medellin_wuf7_funnel", "build_dieste_muncunill_shed",
+             "build_vaulted_floor_lunettes", "build_parabolic_stair", "build_uturn_stair"]
+
+
+def build_slide03() -> None:
+    """The 17 gallery vaults in flat tiles, six to a row, with the title and the legend."""
+    names = [f"gallery_vault:{b}" for b in GALLERY03]
+    render_all(names, (1400, 1200))
+    cv = Image.new("RGB", (W, H), (255, 255, 255))
+    dr = ImageDraw.Draw(cv)
+    dr.text((84, 82), "c) Flat 280 × 140 × 15 mm tiles, layer 1", fill=G.RGB_TEXT_BLUE, font=font(44, True), anchor="ls")
+    cw, rh, y0 = (W - 120) // 6, 640, 130
+    for k, name in enumerate(names):
+        meta = json.load(open(os.path.join(WORK, f"{name.replace(':', '_')}.json")))
+        box = G.column_crop_boxes([[meta["png"]]], pad=6)[0]
+        G.paste_fit(cv, meta["png"], box, (60 + (k % 6) * cw + 20, y0 + (k // 6) * rh + 20, cw - 40, rh - 40))
+    f_leg = font(30, False)
+    cx = 84
+    for rgb, txt in ((G.RGB_A, "Whole tile, course A"), (G.RGB_B, "Whole tile, course B"), (G.RGB_CUT, "Tile cut at the outline, or a step block")):
+        dr.rectangle((cx, 2106, cx + 30, 2136), fill=rgb, outline=(36, 26, 20), width=2)
+        dr.text((cx + 42, 2100), txt, fill=G.RGB_TEXT_BLUE, font=f_leg)
+        cx += int(dr.textlength(txt, font=f_leg)) + 100
+    cv.save(os.path.join(G.OUT_CATALAN, "03_gallery_tiling.jpg"), quality=92)
+
+
 def build_slide06() -> None:
     abc_column("06_gothic_sail_abc.jpg", SLIDE06).save(os.path.join(G.OUT_CATALAN, "06_gothic_sail_abc.jpg"), quality=92)
 
@@ -672,6 +701,8 @@ def main() -> None:
         build_slide08()
     if args.slide == "05":
         build_slide05()
+    if args.slide == "03":
+        build_slide03()
     if args.slide == "06":
         build_slide06()
     if args.slide == "10":

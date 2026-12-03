@@ -335,17 +335,28 @@ def along_courses(courses: Iterable[tuple[int, np.ndarray]], normal_at: Callable
         return sl, closed, frame
 
     def bend(pl):
-        sl, _, frame = frames(pl)
-        return max(frame(x, length, width)[3] for x in np.linspace(0.0, sl[-1], max(int(sl[-1] / (0.5 * length)), 2)))
+        # its sharpest bend, away from the ends of an open branch (where a traced course turns into the patch border)
+        sl, closed, frame = frames(pl)
+        s0, s1 = (0.0, sl[-1]) if closed or sl[-1] < 2.0 * length else (0.5 * length, sl[-1] - 0.5 * length)
+        return max(frame(x, length, width)[3] for x in np.linspace(s0, s1, max(int((s1 - s0) / (0.5 * length)), 2)))
 
     def lay_course(pl, course, stagger, along, across, kind, turned):
         sl, closed, frame = frames(pl)
         step = along + joint
 
-        def local_step(s_t):
-            # the sharpest bend between this tile and the next, so a kink between two tiles still opens their joint
-            kappa = max(frame(s_t + f * step, along, across)[3] for f in (0.0, 0.5, 1.0))
-            return step / (1.0 - 0.5 * across * kappa)
+        def heading(s_t):
+            c, tg, n, _, _ = frame(s_t, along, across)
+            ex = tg - (tg @ n) * n
+            return ex / max(np.linalg.norm(ex), 1e-12)
+
+        def local_step(s_t, d=1.0):
+            # the sharpest bend between this tile and the next, so a kink between two tiles still opens their joint,
+            # and at least the turn of the next tile against this one, so their far corners keep the joint
+            kappa = max(frame(s_t + d * f * step, along, across)[3] for f in (0.0, 0.5, 1.0))
+            s_n = step / (1.0 - 0.5 * across * kappa)
+            for _ in range(3):
+                s_n = max(s_n, step + 0.5 * across * float(np.linalg.norm(np.cross(heading(s_t), heading(s_t + d * s_n)))))
+            return s_n
 
         s0 = sl[int(np.argmin(np.linalg.norm(pl[:, :2] - np.asarray(anchor)[:2], axis=1)))] + (0.5 * (stagger % 2) + shift) * step
         if closed:
@@ -356,7 +367,7 @@ def along_courses(courses: Iterable[tuple[int, np.ndarray]], normal_at: Callable
             while places[-1] < sl[-1] + 0.5 * along:
                 places.append(places[-1] + local_step(places[-1]))
             while places[0] > -0.5 * along:
-                places.insert(0, places[0] - local_step(places[0]))
+                places.insert(0, places[0] - local_step(places[0], -1.0))
             places = [x for x in places if -0.5 * along <= x <= sl[-1] + 0.5 * along]
         out = []
         for s_t in places:
