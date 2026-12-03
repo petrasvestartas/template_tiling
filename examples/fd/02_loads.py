@@ -53,9 +53,9 @@ if SHOW:
         forces = result.forces.ravel()
         for (u, v), force in zip(edges, forces):
             color = ramp((force - forces.min()) / (forces.max() - forces.min()))
-            group.add(Line(xyz[u], xyz[v]), linecolor=color, linewidth=2)
+            group.add(Line(xyz[u], xyz[v]), linecolor=color, linewidth=3)
         for u in fixed:
-            group.add(Point(*xyz[u]), pointcolor=Color.from_hex("#2a6fdb"), pointsize=14)
+            group.add(Point(*xyz[u]), pointcolor=Color.from_hex("#2a6fdb"), pointsize=18)
         box = [[k * gap, 0, 0], [k * gap + size, 0, 0], [k * gap + size, size, 0], [k * gap, size, 0]]
         for a, b in zip(box, box[1:] + box[:1]):
             group.add(Line(a, b), linecolor=Color.grey().lightened(50), linewidth=1)

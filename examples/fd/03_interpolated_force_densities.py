@@ -74,9 +74,9 @@ if SHOW:
         xyz = [[x + k * gap, y, z] for x, y, z in result.vertices.tolist()]
         forces = result.forces.ravel()
         for (u, v), force in zip(edges, forces):
-            group.add(Line(xyz[u], xyz[v]), linecolor=ramp((force - forces.min()) / (forces.max() - forces.min())), linewidth=2)
+            group.add(Line(xyz[u], xyz[v]), linecolor=ramp((force - forces.min()) / (forces.max() - forces.min())), linewidth=3)
         for u in fixed:
-            group.add(Point(*xyz[u]), pointcolor=Color.from_hex("#2a6fdb"), pointsize=14)
+            group.add(Point(*xyz[u]), pointcolor=Color.from_hex("#2a6fdb"), pointsize=18)
         box = [[k * gap, 0, 0], [k * gap + length, 0, 0], [k * gap + length, width, 0], [k * gap, width, 0]]
         for a, b in zip(box, box[1:] + box[:1]):
             group.add(Line(a, b), linecolor=Color.grey().lightened(50), linewidth=1)
