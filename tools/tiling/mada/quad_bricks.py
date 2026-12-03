@@ -540,15 +540,17 @@ def lay_tiles(X, groups, region, surf, lower, gap=0.005, iters=400):
     for i in np.flatnonzero(kinds == "closer"):
         c, ex, ez = cs[i], exs[i], ezs[i]
         ey = np.cross(ez, ex)
-        piece = Polygon(shapes[i])
+        piece = make_valid(Polygon(shapes[i]))
         for j in tree.query_ball_point(c, 0.25):
             if kinds[j] == "closer":
                 continue
             P = cs[j] + shapes[j][:, :1] * exs[j] + shapes[j][:, 1:] * np.cross(ezs[j], exs[j])
             tilt = np.sqrt(max(0.0, 0.5 * (1.0 - float(ez @ ezs[j]))))
-            piece = piece.difference(Polygon(np.column_stack([(P - c) @ ex, (P - c) @ ey])).buffer(gap + TILE_T * tilt + 0.0005, join_style="mitre"))
+            neighbour = make_valid(Polygon(np.column_stack([(P - c) @ ex, (P - c) @ ey])))
+            piece = piece.difference(neighbour.buffer(gap + TILE_T * tilt + 0.0005, join_style="mitre"))
         if piece.geom_type != "Polygon":
-            piece = max(getattr(piece, "geoms", []), key=lambda g: g.area, default=Polygon())
+            polygons = [g for g in shapely.get_parts(shapely.get_parts(piece)) if g.geom_type == "Polygon"]
+            piece = max(polygons, key=lambda g: g.area, default=Polygon())
         shapes[i] = np.array(piece.exterior.coords)[:-1] if piece.area > 5e-4 else None
 
     # tiles cut exactly at the outline: bricks and halves by the tiling domain, closers by their own piece in plan
