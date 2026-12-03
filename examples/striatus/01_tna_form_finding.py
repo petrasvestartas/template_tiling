@@ -2,7 +2,7 @@
 
 The form diagram is the plan of the deck as built: the middle surface of the 16 deck blocks of Striatus, 256 quads
 subdivided once (1173 nodes, 1024 faces), stored in data/templates/striatus/striatus_form_diagram.json with the
-as-built heights, the deck thickness and the weight of the 128 balustrade blocks, which hangs on the open edges of the
+as-built heights, the deck thickness and the weight of the 37 balustrade blocks, which hangs on the open edges of the
 deck. The five arm ends rest on the steel supports (45 nodes). As in Dell'Endice et al. 2023, the deck is a thrust
 network on its own: the balustrades are not part of the network, only their weight.
 Horizontal equilibrium starts from the dual force diagram and lets the form diagram move a little, so form and force

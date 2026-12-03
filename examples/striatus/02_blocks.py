@@ -3,12 +3,13 @@
 Bhooshan et al. 2022 cut the deck into blocks on the form-found surface: each block is a patch of faces of the design
 mesh, thickened along the surface normals to its extrados and intrados, its side faces running along the normals so
 that the joints stand perpendicular to the thrust (stereotomy, Figs. 5 and 6). This script does the same on the thrust
-network of step 1: the 16 deck pieces of the model as built (64 faces each, data["blocks"]), thickened by the deck's
+network of step 1: the 16 printed deck blocks of the model as built (64 faces each, data["blocks"]), thickened by the deck's
 depth as built (data["depth"], top to bottom of the blocks), and the same blocks cut from the deck's middle surface as
 built for comparison. The joints follow the normals and are not planarised, unlike the printed blocks.
-The 128 balustrade blocks stand on the free edges of the deck. Each is lofted between its two planar joints as built
-(data["balustrades"]: the joint outlines at 133 deck nodes and the pair of nodes of every block) and carried onto the
-thrust network by the rigid motion of the deck around each joint, so their joints stay planar.
+The 37 balustrade blocks stand on the free edges of the deck, staggered against the 16 deck blocks: 53 printed blocks
+in all, as in the papers. Each is lofted through its cross sections as built (data["balustrades"]: the outlines at
+133 deck nodes on the free edges and the chain of nodes of every block, its two ends being its joints) and carried onto
+the thrust network by the rigid motion of the deck around each section, so their joints stay planar.
 It prints how far the rebuilt blocks are from the blocks as built and whether the thrust network stays inside the deck.
 
     pip install compas compas_tna compas_viewer
@@ -69,8 +70,9 @@ built_top, built_bottom = envelope(built)
 rebuilt = [block(top, bottom, patch) for patch in data["blocks"]]
 as_built = [block(built_top, built_bottom, patch) for patch in data["blocks"]]
 
-# 3. balustrades: 128 blocks on the free edges, each lofted between its two planar joints as built. On the thrust
-# surface every joint moves with the deck around it: the rigid motion (rotation and translation) that best maps the
+# 3. balustrades: 37 printed blocks on the free edges, staggered against the deck blocks. Each is lofted through its
+# cross sections as built, from one planar end joint to the other (3 or 4 segments of the model as built, so 4 or 5
+# sections). On the thrust surface every section moves with the deck around it: the rigid motion (rotation and translation) that best maps the
 # deck nodes within eight rings of the joint's node as built onto the thrust network, so a joint stays planar and the
 # two blocks that share it stay closed.
 joints = {int(v): np.array(points) for v, points in data["balustrades"]["joints"].items()}
@@ -88,33 +90,36 @@ def motion(vertex, rings=8):
     return rotation, b.mean(axis=0) - rotation @ a.mean(axis=0)
 
 
-def matched(a, b):
-    """Two joint outlines with the same number of points: both sampled at the corners of either, by length."""
-    if len(a) == len(b):
-        return a, b
-    closed = [np.vstack([p, p[:1]]) for p in (a, b)]
+def matched(outlines):
+    """Joint outlines with the same number of points: each sampled at the corners of all, by length along it."""
+    if len({len(p) for p in outlines}) == 1:
+        return outlines
+    closed = [np.vstack([p, p[:1]]) for p in outlines]
     lengths = [np.r_[0, np.cumsum(np.linalg.norm(np.diff(c, axis=0), axis=1))] for c in closed]
     lengths = [s / s[-1] for s in lengths]
-    u = np.unique(np.round(np.r_[lengths[0][:-1], lengths[1][:-1]], 6))
+    u = np.unique(np.round(np.hstack([s[:-1] for s in lengths]), 6))
     return [np.array([np.interp(u, s, c[:, k]) for k in range(3)]).T for c, s in zip(closed, lengths)]
 
 
-def balustrade(ends):
-    """One balustrade block: its two joints lofted with quads, capped with the joints."""
-    a, b = matched(*ends)
-    count = len(a)
-    polygons = [[i, (i + 1) % count, count + (i + 1) % count, count + i] for i in range(count)]
-    polygons += [list(range(count))[::-1], list(range(count, 2 * count))]
-    return Mesh.from_vertices_and_faces(np.vstack([a, b]).tolist(), polygons)
+def balustrade(sections):
+    """One printed balustrade block: its cross sections lofted with quads, capped with its two end joints."""
+    rings = matched(sections)
+    count = len(rings[0])
+    polygons = []
+    for r in range(len(rings) - 1):
+        a, b = r * count, (r + 1) * count
+        polygons += [[a + i, a + (i + 1) % count, b + (i + 1) % count, b + i] for i in range(count)]
+    polygons += [list(range(count))[::-1], list(range((len(rings) - 1) * count, len(rings) * count))]
+    return Mesh.from_vertices_and_faces(np.vstack(rings).tolist(), polygons)
 
 
 moved = {}
 for vertex, points in joints.items():
     rotation, translation = motion(vertex)
     moved[vertex] = points @ rotation.T + translation
-pieces = data["balustrades"]["pieces"]
-rebuilt_balustrades = [balustrade((moved[u], moved[v])) for u, v in pieces]
-built_balustrades = [balustrade((joints[u], joints[v])) for u, v in pieces]
+chains = data["balustrades"]["blocks"]
+rebuilt_balustrades = [balustrade([moved[v] for v in chain]) for chain in chains]
+built_balustrades = [balustrade([joints[v] for v in chain]) for chain in chains]
 
 
 def flatness(meshes):
@@ -133,7 +138,7 @@ gap_b = np.linalg.norm(corners, axis=1)
 interior = [v for v in range(len(built)) if v not in set(data["supports"])]
 print(f"2. blocks: {len(rebuilt)} deck blocks, {sum(m.number_of_faces() for m, _ in rebuilt)} faces")
 print(f"   rebuilt from the thrust network: {np.sqrt(np.mean(gap ** 2)):.3f} m RMS ({gap.max():.2f} m at most) from the blocks as built")
-print(f"   {len(pieces)} balustrade blocks: {np.sqrt(np.mean(gap_b ** 2)):.3f} m RMS ({gap_b.max():.2f} m at most) from the balustrades as built")
+print(f"   {len(chains)} balustrade blocks: {np.sqrt(np.mean(gap_b ** 2)):.3f} m RMS ({gap_b.max():.2f} m at most) from the balustrades as built")
 print(f"   joints planar to {flatness(rebuilt_balustrades):.1f} mm, as built {flatness(built_balustrades):.1f} mm")
 print(f"   thrust network inside the deck as built at {100 * inside[interior].mean():.0f} % of its nodes")
 
