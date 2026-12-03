@@ -14,6 +14,7 @@ import argparse
 import json
 import math
 import os
+import pickle
 import subprocess
 import sys
 
@@ -596,6 +597,56 @@ def build_slide05() -> None:
     abc_column("05_groin_cloister_abc.jpg", SLIDE05).save(os.path.join(G.OUT_CATALAN, "05_groin_cloister_abc.jpg"), quality=92)
 
 
+ATLAS14 = [("build_01_patent_336047_parabolic_cellular", "1. Parabolic ramp"), ("build_02_st_pauls_lturn_pendentive", "2. L-turn pendentive"),
+           ("build_03_second_battery_u_springarch", "3. Three flights, open well"), ("build_04_baker_hall_racetrack_sinuous", "4. Racetrack"),
+           ("build_05_batllo_square_pendentive_well", "5. Square well"), ("build_06_union_club_circular_helicoid", "6. Circular helicoid"),
+           ("build_07_st_john_tight_spiral_banister", "7. Tight spiral"), ("build_08_buffalo_elliptical_helicoid", "8. Elliptical helicoid"),
+           ("build_09_bristol_imperial_bifurcated", "9. Imperial bifurcated")]
+
+
+def atlas_stair(job: str):
+    """One stair of the atlas, every block of it, seen from above (``top``) or from below (``below``): ``<builder>@<side>``."""
+    from stereotomy import guastavino_stairs as gs
+
+    builder, _, side = job.partition("@")
+    cache = os.path.join(WORK, f"atlas_{builder}.pkl")
+    if os.path.exists(cache):
+        solids = pickle.load(open(cache, "rb"))
+    else:
+        stair = getattr(gs, builder)()
+        solids = [{"vertices": np.asarray(b.vertices).tolist(), "faces": [list(f) for f in b.faces], "cut": bool(b.clipped), "course": int(b.course_idx)}
+                  for b in stair.all_bricks]
+        pickle.dump(solids, open(cache, "wb"))
+    allv = np.vstack([np.asarray(sd["vertices"]) for sd in solids])
+    return groups_of(solids), len(solids), (allv.min(axis=0), allv.max(axis=0)), -50.0, (40.0 if side == "top" else -40.0)
+
+
+def build_slide14() -> None:
+    """The nine stairs of the atlas, each from above and from below, three to a row."""
+    names = [f"atlas_stair:{b}@{side}" for b, _ in ATLAS14 for side in ("top", "below")]
+    # each stair built once, before its two views are drawn side by side
+    for b, _ in ATLAS14:
+        atlas_stair(f"{b}@top")
+    render_all(names, (1200, 1000))
+    cv = Image.new("RGB", (W, H), (255, 255, 255))
+    dr = ImageDraw.Draw(cv)
+    cw, rh = (W - 120) // 3, 690
+    for k, (b, title) in enumerate(ATLAS14):
+        x0, y0 = 60 + (k % 3) * cw, 20 + (k // 3) * rh
+        dr.text((x0 + 10, y0 + 46), title, fill=G.RGB_TEXT_BLUE, font=font(40, True), anchor="ls")
+        for i, side in enumerate(("top", "below")):
+            meta = json.load(open(os.path.join(WORK, f"atlas_stair_{b}@{side}.json")))
+            box = G.column_crop_boxes([[meta["png"]]], pad=6)[0]
+            G.paste_fit(cv, meta["png"], box, (x0 + i * cw // 2 + 10, y0 + 70, cw // 2 - 20, rh - 90))
+    f_leg = font(30, False)
+    cx = 64
+    for rgb, txt in ((G.RGB_A, "Whole tile, course A"), (G.RGB_B, "Whole tile, course B"), (G.RGB_CUT, "Tile cut at the outline, or a step block")):
+        dr.rectangle((cx, 2106, cx + 30, 2136), fill=rgb, outline=(36, 26, 20), width=2)
+        dr.text((cx + 42, 2100), txt, fill=G.RGB_TEXT_BLUE, font=f_leg)
+        cx += int(dr.textlength(txt, font=f_leg)) + 100
+    cv.save(os.path.join(G.OUT_CATALAN, "14_guastavino_stairs_atlas_9.jpg"), quality=92)
+
+
 GALLERY03 = ["build_barrel_lopez", "build_dome_ochsendorf", "build_sail_vault_iwlab", "build_pendentive_dome", "build_cross_groin_vault",
              "build_cloister_vault", "build_gaudi_conoid", "build_helicoidal_stair", "build_funicular_pavilion", "build_gothic_ribbed_catalan",
              "build_herringbone_dome", "build_eth_2011_prototype", "build_medellin_wuf7_funnel", "build_dieste_muncunill_shed",
@@ -713,6 +764,8 @@ def main() -> None:
         build_slide08()
     if args.slide == "05":
         build_slide05()
+    if args.slide == "14":
+        build_slide14()
     if args.slide == "03":
         build_slide03()
     if args.slide == "07":

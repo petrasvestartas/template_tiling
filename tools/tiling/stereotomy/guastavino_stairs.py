@@ -311,12 +311,75 @@ def _clip_soffit_bricks_to_ribbon_ends(
             cur = clip_brick_halfspace(cur, np.array([0.0, 0.0, 0.0]), np.array([0.0, 0.0, -1.0]))
             if cur is None:
                 continue
-        # Drop razor-thin sliver remnants
-        ext_xyz = cur.vertices.max(axis=0) - cur.vertices.min(axis=0)
-        if max(ext_xyz[0], ext_xyz[1]) < 0.018:
-            continue
         kept.append(cur)
     return kept
+
+
+def _flat_course_bricks(
+    curves: Sequence, tile_l: float, tile_w: float, tile_t: float, mortar: float, layer: int, brick_type: str,
+    lift: float = 0.0, shift: float = 0.0,
+) -> List[ConvexBrick]:
+    """Flat whole tiles along the course curves (flat_tiles.along_courses: head joints opened on bends, a tight pair of
+    courses turned into headers), each a cuboid tile_t thick standing ``lift`` off the surface on its normal."""
+    from scipy.spatial import cKDTree
+    from .flat_tiles import along_courses
+
+    curves = [c for c in curves if c is not None and len(c.points) >= 2]
+    if not curves:
+        return []
+    srf = curves[0].surface
+    pts = np.vstack([c.points for c in curves])
+    uvs = np.vstack([c.uv for c in curves])
+    tree = cKDTree(pts)
+
+    def normal_at(p):
+        u, v = uvs[tree.query(p)[1]]
+        return np.asarray(srf.normal(float(u), float(v)), float)
+
+    courses = [(c.course_idx if c.course_idx is not None else k, c.points) for k, c in enumerate(curves)]
+    anchor = curves[len(curves) // 2].points[len(curves[len(curves) // 2].points) // 2]
+    tiles = along_courses(courses, normal_at, tile_l, tile_w, mortar, tile_t, anchor, shift=shift, layer=layer)
+    bricks = []
+    for i, t in enumerate(tiles):
+        frame = np.eye(4)
+        frame[:3, 0], frame[:3, 1], frame[:3, 2] = t.ex, t.ey, t.ez
+        frame[:3, 3] = t.centre + lift * t.ez
+        bricks.append(make_box_brick(frame, (t.length, t.width, t.thickness), mortar, brick_type, layer, int(t.course), i, t.ez))
+    return bricks
+
+
+def _flat_herringbone_bricks(
+    srf: NURBSSurface, v_start: float, tile_l: float, tile_w: float, tile_t: float, mortar: float, grow: float = 0.12,
+) -> List[ConvexBrick]:
+    """A 45° herringbone of flat whole tiles on the soffit band v_start <= v <= 1: laid in a conformal chart of the band
+    grown ``grow`` (in u and v, the surface carried on by its tangent planes), every tile that crosses the band's plan
+    outline cut plumb through its thickness, and at the floor."""
+    from shapely.geometry import Polygon
+    from .flat_tiles import ConformalChart, GridSurface, cut_solids, herringbone, lay
+
+    us = np.linspace(-grow, 1.0 + grow, 157)
+    vs = np.linspace(v_start - grow, 1.0 + grow, 41)
+    grid = np.zeros((len(us), len(vs), 3))
+    for i, u in enumerate(us):
+        for j, v in enumerate(vs):
+            uc, vc = float(np.clip(u, 0.0, 1.0)), float(np.clip(v, 0.0, 1.0))
+            P, Su, Sv = srf.eval_with_derivatives(uc, vc)
+            grid[i, j] = P + (u - uc) * Su + (v - vc) * Sv
+    outline = [srf.eval(float(u), v_start) for u in np.linspace(0.0, 1.0, 80)] + [srf.eval(float(u), 1.0) for u in np.linspace(1.0, 0.0, 80)]
+    plan = Polygon(np.asarray(outline)[:, :2]).buffer(0)
+    chart = ConformalChart(GridSurface(grid), step=2, u_ref=0.5, v_ref=0.5, plan=plan.buffer(tile_l))
+    tiles = lay(chart, herringbone(chart, tile_l, tile_w, mortar), tile_t, layer=0)
+    floor = (np.zeros(3), np.array([0.0, 0.0, -1.0]))
+    bricks = []
+    for i, t in enumerate(tiles):
+        solids, was_cut = cut_solids(t, plan, [floor])
+        for sd in solids:
+            frame = np.eye(4)
+            frame[:3, 0], frame[:3, 1], frame[:3, 2], frame[:3, 3] = t.ex, t.ey, t.ez, t.centre
+            bricks.append(ConvexBrick(vertices=np.asarray(sd["vertices"]), faces=[list(f) for f in sd["faces"]], frame=frame,
+                                      dims=(t.length, t.width, t.thickness), mortar=mortar, brick_type=t.kind, layer=0,
+                                      course_idx=int(t.course), brick_idx=i, surface_normal=t.ez.copy(), clipped=bool(was_cut)))
+    return bricks
 
 
 def _tile_soffit_shell(
@@ -341,6 +404,7 @@ def _tile_soffit_shell(
 
     # Optional dedicated 1-tile border band along freestanding inner edge (v ~ 0)
     v_start_margin = 0.5
+    v_start = 0.0
     if border_inner in ("longitudinal", "soldier"):
         u0, u1 = srf.domain_u
         v0, v1 = srf.domain_v
@@ -357,8 +421,9 @@ def _tile_soffit_shell(
                 lib_b = {"E": BrickData("E", u=tile_l, v=tile_w, w=tile_t, mortar=mortar)}
             else:
                 lib_b = {"E": BrickData("E", u=0.095, v=0.16, w=tile_t, mortar=mortar)}
-            border_bricks = Solver.solve(crv_b, ["E"], lib_b, layer=0, tile_to_curve_end=True)
+            border_bricks = _flat_course_bricks(crv_b, lib_b["E"].u, lib_b["E"].v, tile_t, mortar, 0, "E")
         v_start_margin = 1.65
+        v_start = (bw + mortar) / w_tot
 
     if bond == "transverse":
         # Straight transverse courses across flight width (Patent 336,047 / Pujol Fig. 6)
@@ -367,42 +432,26 @@ def _tile_soffit_shell(
         )
         crvs = [_extend_curve_ends(c, 0.55 * tile_l) for c in crvs]
         lib0 = {"A": BrickData("A", u=tile_l, v=tile_w, w=tile_t, mortar=mortar)}
-        l0_bricks = Solver.solve(crvs, ["A"], lib0, layer=0, stagger_shifts=[0.0, 0.5 * (tile_l + mortar)], tile_to_curve_end=True)
+        l0_bricks = _flat_course_bricks(crvs, tile_l, tile_w, tile_t, mortar, 0, "A")
         if two_layer:
+            # (the backing courses a little wider: lifted a tile off the soffit, twisted courses close up)
             crvs1 = CrvOnSrf.parallel_courses(
-                srf, direction="u", spacing=tile_w + mortar, offset_mode="arclength", start_margin=0.5, n_samples=120
+                srf, direction="u", spacing=tile_w + 1.5 * mortar, offset_mode="arclength", start_margin=0.5, n_samples=120
             )
             crvs1 = [_extend_curve_ends(c, ext_u) for c in crvs1]
-            lib1 = {"B": BrickData("B", u=tile_l, v=tile_w, w=tile_t, mortar=mortar)}
-            l1_bricks = Solver.solve(
-                crvs1, ["B"], lib1, layer=1, layer_z_offset=tile_t + 0.008,
-                stagger_shifts=[0.0, 0.5 * (tile_l + mortar)], tile_to_curve_end=True,
-            )
+            l1_bricks = _flat_course_bricks(crvs1, tile_l, tile_w, tile_t, mortar, 1, "B", lift=tile_t + 0.008)
 
     elif bond == "herringbone":
-        # 45° herringbone across the soffit field (St. Paul's Chapel & Baker Hall!)
-        pitch = tile_w + mortar
-        crvs = CrvOnSrf.parallel_courses(
-            srf, direction="u", spacing=pitch, offset_mode="arclength", start_margin=v_start_margin, n_samples=160
-        )
-        if border_inner is not None and len(crvs) > 2:
-            crvs = crvs[1:]
-        crvs = [_extend_curve_ends(c, ext_u) for c in crvs]
-        lib_hb = {
-            "A": BrickData("A", u=tile_l, v=tile_w, w=tile_t, mortar=mortar, alpha=+45.0, curve_step=0.145),
-            "B": BrickData("B", u=tile_l, v=tile_w, w=tile_t, mortar=mortar, alpha=-45.0, curve_step=0.145),
-        }
-        l0_bricks = Solver.solve(crvs, ["A", "B"], lib_hb, layer=0, stagger_shifts=[0.0, 0.072], tile_to_curve_end=True)
+        # 45° herringbone of flat whole tiles (St. Paul's Chapel & Baker Hall), laid in a conformal chart of the
+        # soffit past the border band, cut plumb at the soffit's plan outline and at the floor
+        l0_bricks = _flat_herringbone_bricks(srf, v_start, tile_l, tile_w, tile_t, mortar)
         if two_layer:
+            # (the backing courses a little wider: lifted a tile off the soffit, twisted courses close up)
             crvs1 = CrvOnSrf.parallel_courses(
-                srf, direction="u", spacing=tile_w + mortar, offset_mode="arclength", start_margin=0.5, n_samples=160
+                srf, direction="u", spacing=tile_w + 2.5 * mortar, offset_mode="arclength", start_margin=0.5, n_samples=160
             )
             crvs1 = [_extend_curve_ends(c, ext_u) for c in crvs1]
-            lib1 = {"C": BrickData("C", u=tile_l, v=tile_w, w=tile_t, mortar=mortar)}
-            l1_bricks = Solver.solve(
-                crvs1, ["C"], lib1, layer=1, layer_z_offset=tile_t + 0.008,
-                stagger_shifts=[0.0, 0.5 * (tile_l + mortar)], tile_to_curve_end=True,
-            )
+            l1_bricks = _flat_course_bricks(crvs1, tile_l, tile_w, tile_t, mortar, 1, "C", lift=tile_t + 0.008)
 
     else:
         # Longitudinal / concentric helical running-bond courses (Truñó Fig. 1, Union Club, Batlló, Buffalo)
@@ -412,28 +461,19 @@ def _tile_soffit_shell(
         if border_inner is not None and len(crvs) > 2:
             crvs = crvs[1:]
         crvs = [_extend_curve_ends(c, ext_u) for c in crvs]
-        lib0 = {"A": BrickData("A", u=tile_l, v=tile_w, w=tile_t, mortar=mortar)}
-        staggers = [0.0, 0.5 * (tile_l + mortar)] if bond != "polar_grid" else [0.0]
-        l0_bricks = Solver.solve(crvs, ["A"], lib0, layer=0, stagger_shifts=staggers, tile_to_curve_end=True)
+        l0_bricks = _flat_course_bricks(crvs, tile_l, tile_w, tile_t, mortar, 0, "A")
         if two_layer:
+            # (the backing courses a little wider: lifted a tile off the soffit, twisted courses close up)
             crvs1 = CrvOnSrf.parallel_courses(
-                srf, direction="u", spacing=tile_w + mortar, offset_mode="arclength", start_margin=0.5, n_samples=180
+                srf, direction="u", spacing=tile_w + 1.5 * mortar, offset_mode="arclength", start_margin=0.5, n_samples=180
             )
             crvs1 = [_extend_curve_ends(c, ext_u) for c in crvs1]
-            lib1 = {"B": BrickData("B", u=tile_l, v=tile_w, w=tile_t, mortar=mortar)}
-            l1_bricks = Solver.solve(
-                crvs1,
-                ["B"],
-                lib1,
-                layer=1,
-                layer_z_offset=tile_t + 0.008,
-                stagger_shifts=[0.25 * tile_l, 0.75 * tile_l],
-                tile_to_curve_end=True,
-            )
+            l1_bricks = _flat_course_bricks(crvs1, tile_l, tile_w, tile_t, mortar, 1, "B", lift=tile_t + 0.008, shift=0.25)
 
     # Flush-cut ALL soffit bricks cleanly to exact u=0 start, u=1 end, straight sides, and z=0 floor!
     border_bricks = _clip_soffit_bricks_to_ribbon_ends(border_bricks, srf, clip_sides=True, clip_floor=True)
-    l0_bricks = _clip_soffit_bricks_to_ribbon_ends(l0_bricks, srf, clip_sides=True, clip_floor=True)
+    if bond != "herringbone":
+        l0_bricks = _clip_soffit_bricks_to_ribbon_ends(l0_bricks, srf, clip_sides=True, clip_floor=True)
     l1_bricks = _clip_soffit_bricks_to_ribbon_ends(l1_bricks, srf, clip_sides=True, clip_floor=True)
 
     # Resolve any tight-radius intrados overlaps cleanly via R-tree bisecting!
@@ -441,11 +481,6 @@ def _tile_soffit_shell(
         l0_all, _ = CullIntersection.resolve(border_bricks + l0_bricks, mode="priority", mortar_clearance=0.005)
         border_bricks = [b for b in l0_all if b.brick_type == "E"]
         l0_bricks = [b for b in l0_all if b.brick_type != "E"]
-    else:
-        l0_bricks, _ = CullIntersection.resolve(l0_bricks, mode="bisect", mortar_clearance=0.005)
-
-    if l1_bricks:
-        l1_bricks, _ = CullIntersection.resolve(l1_bricks, mode="bisect", mortar_clearance=0.005)
 
     return l0_bricks, l1_bricks, border_bricks
 
