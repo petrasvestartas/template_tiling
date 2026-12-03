@@ -343,7 +343,9 @@ def along_courses(courses: Iterable[tuple[int, np.ndarray]], normal_at: Callable
         step = along + joint
 
         def local_step(s_t):
-            return step / (1.0 - 0.5 * across * frame(s_t, along, across)[3])
+            # the sharpest bend between this tile and the next, so a kink between two tiles still opens their joint
+            kappa = max(frame(s_t + f * step, along, across)[3] for f in (0.0, 0.5, 1.0))
+            return step / (1.0 - 0.5 * across * kappa)
 
         s0 = sl[int(np.argmin(np.linalg.norm(pl[:, :2] - np.asarray(anchor)[:2], axis=1)))] + (0.5 * (stagger % 2) + shift) * step
         if closed:

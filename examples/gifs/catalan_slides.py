@@ -512,6 +512,7 @@ def gallery_vault(builder: str):
 
 SLIDE08 = [(0, "gallery_vault:build_funicular_pavilion"), (1, "gallery_vault:build_herringbone_dome")]
 SLIDE05 = [(0, "gallery_vault:build_cross_groin_vault"), (1, "gallery_vault:build_cloister_vault")]
+SLIDE06 = [(0, "gallery_vault:build_gothic_ribbed_catalan"), (1, "gallery_vault:build_sail_vault_iwlab")]
 ABC_ROWS = [(104, 1060), (1110, 2060)]
 
 
@@ -588,6 +589,10 @@ def build_slide08() -> None:
 
 def build_slide05() -> None:
     abc_column("05_groin_cloister_abc.jpg", SLIDE05).save(os.path.join(G.OUT_CATALAN, "05_groin_cloister_abc.jpg"), quality=92)
+
+
+def build_slide06() -> None:
+    abc_column("06_gothic_sail_abc.jpg", SLIDE06).save(os.path.join(G.OUT_CATALAN, "06_gothic_sail_abc.jpg"), quality=92)
 
 
 def render_panel(job: str, w: int = 2380, h: int = 1860) -> None:
@@ -667,6 +672,8 @@ def main() -> None:
         build_slide08()
     if args.slide == "05":
         build_slide05()
+    if args.slide == "06":
+        build_slide06()
     if args.slide == "10":
         build_slide10()
     if args.slide == "12":

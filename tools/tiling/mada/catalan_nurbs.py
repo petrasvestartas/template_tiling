@@ -440,6 +440,12 @@ def build_sail_vault_iwlab():
     Z = edge_r * cu + edge_r * cv + (crown_r - 2.0 * edge_r) * cu * cv
     surf = fit_bicubic_nurbs_3d(ug, vg, hx * U, hy * Vg, Z, nu=22, nv=22)
 
+    def z_plan(x, y):
+        # the sail's height over a plan point
+        c_x = (np.cosh(a_cat) - np.cosh(a_cat * np.clip(x / hx, -1.14, 1.14))) / (np.cosh(a_cat) - 1.0)
+        c_y = (np.cosh(a_cat) - np.cosh(a_cat * np.clip(y / hy, -1.14, 1.14))) / (np.cosh(a_cat) - 1.0)
+        return edge_r * c_x + edge_r * c_y + (crown_r - 2.0 * edge_r) * c_x * c_y
+
     surfs_all = [surf]
     meshes_all = []
     fields_all = []
@@ -479,15 +485,17 @@ def build_sail_vault_iwlab():
         ])),
     ]
     # in flat tiles: each border band is a course of stretchers (a tile width wide) along its edge, in both layers
+    # (set in from the edge by the tilt of a tile's half thickness, so the band's tiles stay whole)
     b_w = FLAT_W
-    b_in = b_w + FLAT_J
+    b_e = 0.005
+    b_in = b_e + b_w + FLAT_J
     for lid in (1, 2):
         for s_name, sp_uv, pl_b in border_specs:
             inset = sp_uv.copy()
             if s_name in ("south", "north"):
-                inset[:, 1] = np.sign(sp_uv[:, 1]) * (hy - 0.5 * b_w) / hy
+                inset[:, 1] = np.sign(sp_uv[:, 1]) * (hy - b_e - 0.5 * b_w) / hy
             else:
-                inset[:, 0] = np.sign(sp_uv[:, 0]) * (hx - 0.5 * b_w) / hx
+                inset[:, 0] = np.sign(sp_uv[:, 0]) * (hx - b_e - 0.5 * b_w) / hx
             layers_all[lid - 1] += _flat_spine_layer(surf, inset, None, _flat_planes(pl_b), lid, shift=0.5 * (lid - 1))
 
     # 2. 4 interior Catalan border-parallel quadrants tucked cleanly inside the mitred perimeter arch frame!
@@ -500,7 +508,7 @@ def build_sail_vault_iwlab():
          np.array([[-1.02, -1.02], [1.02, -1.02], [0.0, 0.14]]),
          np.array([
              [0.0, 0.0, 1.0, 0.0],
-             [0.0, 1.0, 0.0, -hy_in],
+             [0.0, 1.0, 0.0, -hy_in - 0.5 * FLAT_J],
              [-nx_d, -ny_d, 0.0, g_off],
              [ nx_d, -ny_d, 0.0, g_off],
          ]),
@@ -509,7 +517,7 @@ def build_sail_vault_iwlab():
          np.array([[1.02, 1.02], [-1.02, 1.02], [0.0, -0.14]]),
          np.array([
              [0.0, 0.0, 1.0, 0.0],
-             [0.0, -1.0, 0.0, -hy_in],
+             [0.0, -1.0, 0.0, -hy_in - 0.5 * FLAT_J],
              [ nx_d,  ny_d, 0.0, g_off],
              [-nx_d,  ny_d, 0.0, g_off],
          ]),
@@ -518,7 +526,7 @@ def build_sail_vault_iwlab():
          np.array([[1.02, -1.02], [1.02, 1.02], [-0.14, 0.0]]),
          np.array([
              [0.0, 0.0, 1.0, 0.0],
-             [-1.0, 0.0, 0.0, -hx_in],
+             [-1.0, 0.0, 0.0, -hx_in - 0.5 * FLAT_J],
              [ nx_d, -ny_d, 0.0, g_off],
              [ nx_d,  ny_d, 0.0, g_off],
          ]),
@@ -527,7 +535,7 @@ def build_sail_vault_iwlab():
          np.array([[-1.02, 1.02], [-1.02, -1.02], [0.14, 0.0]]),
          np.array([
              [0.0, 0.0, 1.0, 0.0],
-             [1.0, 0.0, 0.0, -hx_in],
+             [1.0, 0.0, 0.0, -hx_in - 0.5 * FLAT_J],
              [-nx_d,  ny_d, 0.0, g_off],
              [-nx_d, -ny_d, 0.0, g_off],
          ]),
@@ -537,14 +545,18 @@ def build_sail_vault_iwlab():
     # each quadrant: courses at a geodesic distance from its border band, laid over the whole bay, cut at the mitres
     for q_name, q_uv, q_planes, q_phi in quad_defs:
         box = np.array([[-1.06, -1.06], [1.06, -1.06], [1.06, 1.06], [-1.06, 1.06]])
-        md_q = _mada_cpp.mesh_nurbs_uv_cgal(surf, box, [], 0.0, 0.040, 0.020)
+        md_q = _mada_cpp.mesh_nurbs_uv_cgal(surf, box, [], 0.0, 0.030, 0.020)
         Vq, UVq, Fq = np.asarray(md_q.V), np.asarray(md_q.UV), np.asarray(md_q.F, dtype=np.int32)
         line = q_phi(Vq)
-        sources = [int(i) for i in np.flatnonzero(np.abs(line) < 0.012)]
-        phi_q = np.asarray(_mada_cpp.exact_geodesic_distance_gc(np.ascontiguousarray(Vq, dtype=np.float64), Fq, sources), dtype=np.float64)
-        phi_q = np.where(line < 0.0, -phi_q, phi_q)
-        for lid in (1, 2):
-            layers_all[lid - 1] += _flat_course_layer(surf, UVq, Fq, phi_q, None, _flat_planes(q_planes), lid)
+        # the arc length on the surface along the plumb section square to the border line, so every course is smooth
+        g = q_phi(np.array([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]])) - q_phi(np.zeros((1, 3)))
+        t = np.linspace(0.0, 1.0, 49)
+        XY = Vq[:, None, :2] - line[:, None, None] * t[None, :, None] * g[None, None, :]
+        Zs = z_plan(XY[..., 0], XY[..., 1])
+        phi_q = np.sign(line) * np.sum(np.sqrt(np.sum(np.diff(XY, axis=1) ** 2, axis=2) + np.diff(Zs, axis=1) ** 2), axis=1)
+        # layer 1 starts with a whole course at the band (no sliver of a course beyond it), layer 2 with a half one
+        layers_all[0] += _flat_course_layer(surf, UVq, Fq, np.maximum(phi_q, -0.25 * (FLAT_W + FLAT_J)), None, _flat_planes(q_planes), 1)
+        layers_all[1] += _flat_course_layer(surf, UVq, Fq, phi_q, None, _flat_planes(q_planes), 2)
         fields_all.append(_mada_cpp.evaluate_scalar_field_gradients(np.ascontiguousarray(Vq, dtype=np.float64), Fq, np.ascontiguousarray(phi_q)))
 
     # Clean exact-bay display mesh & full-bay course visualization mesh
