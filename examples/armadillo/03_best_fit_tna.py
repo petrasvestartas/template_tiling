@@ -11,7 +11,9 @@ unknown (q = exp(u), compression only), started from the published q, and a damp
 - a penalty when a node comes closer than 10 % of the thickness to the intrados or the extrados;
 - a weak pull of every node to its place in the published plan, so the pattern stays the published one.
 - a pull of every force density to the published one times a single scale, so the forces stay those of Fig. 5 where
-  the stones allow it (REG; step 6 compares weaker and stronger pulls).
+  the stones allow it (REG; step 6 compares weaker and stronger pulls). The pull grows with the published force of
+  the edge, so the strong members of Fig. 5, the arches along the open edges and the fans at the supports, keep
+  their forces and the many light edges in between take up the fit.
 
 compas_tna `vertical_from_q` then gives the heights and the reactions from the fitted q, and the force diagram is
 placed from q as in step 1, in kN. The reactions are summed per support as in Van Mele et al., IASS 2016: A the leg,
@@ -105,7 +107,7 @@ def residual(u):
     q = np.exp(u)
     X, _ = network(q)
     out, _, middle = band(X)
-    return np.concatenate([X[:, 2] - middle, BAND * out, PLAN * (X[:, :2] - X0[free, :2]).ravel(), REG * (u - u0), 10 * thrust(q, X)]), X
+    return np.concatenate([X[:, 2] - middle, BAND * out, PLAN * (X[:, :2] - X0[free, :2]).ravel(), REG * weight * (u - u0), 10 * thrust(q, X)]), X
 
 
 def jacobian(u, X):
@@ -120,7 +122,7 @@ def jacobian(u, X):
     dz = dX[2] - gx[:, None] * dX[0] - gy[:, None] * dX[1]
     _, outside, _ = band(X)
     dT = [(TD * q * (C @ XX[:, d])) + (TD * q) @ (Ci @ dX[d]) for d in range(2)]
-    return np.vstack([dz, BAND * outside[:, None] * dz, PLAN * np.stack([dX[0], dX[1]], 1).reshape(-1, len(q)), REG * np.eye(len(q)), 10 * np.array(dT)])
+    return np.vstack([dz, BAND * outside[:, None] * dz, PLAN * np.stack([dX[0], dX[1]], 1).reshape(-1, len(q)), REG * np.diag(weight), 10 * np.array(dT)])
 
 
 # 3. best fit: the best single scale of the published q first, then damped Gauss-Newton on u = log q
@@ -132,6 +134,8 @@ for s in scales:
 scale0 = scales[np.argmin(errors)]
 u0 = np.log(np.maximum(scale0 * q0, 1e-4 * np.median(q0)))
 u = u0.copy()
+published_force = np.exp(u0) * np.linalg.norm(C @ X0[:, :2], axis=1)
+weight = np.clip(published_force / np.median(published_force), 0.3, 8.0)   # strong members held hardest
 r, X = residual(u)
 damping = 1e-2
 for _ in range(ITERATIONS):
@@ -201,26 +205,52 @@ for name, group in groups.items():
     rx, ry, rz = reaction[group].sum(0)
     print(f"   {name}: {group.sum():2d} supports, vertical {rz:5.1f} kN (paper {published[name]}), horizontal {np.hypot(rx, ry):5.1f} kN")
 
-# viewer: the stones in grey, the fitted network over them and the force diagram beside, coloured by horizontal force
+# viewer: as RhinoVAULT shows it: the stones in grey, the fitted network as pipes, radius and colour by force, and the
+# force diagram beside it, turned half a turn so it reads like Fig. 5b
 if SHOW:
+    from compas.datastructures import Mesh
     from compas.geometry import Line
+    from compas.geometry import Rotation
     from compas.geometry import Scale
     from compas.geometry import Translation
     from compas_viewer import Viewer
 
-    forces = [force.edge_length(edge) for edge in force.ordered_edges(form)]
-    low, high = min(forces), np.percentile(forces, 99)
+    STOPS = [(0.0, (0.60, 0.76, 0.92)), (0.25, (0.40, 0.75, 0.85)), (0.45, (0.58, 0.82, 0.18)), (0.65, (0.95, 0.85, 0.08)), (0.85, (0.96, 0.50, 0.10)), (1.0, (0.90, 0.10, 0.15))]
 
-    def ramp(i):
-        """compas Color.from_i, blue low to red high, its bright yellow darkened a little so it reads on white."""
-        i = min(1.0, i)
-        return Color.from_i(i).darkened(30 * max(0.0, 1.0 - abs(i - 0.75) / 0.2))
+    def rhinovault(i):
+        """RhinoVAULT force colours: pale blue for the lowest force, through green and yellow to red for the highest."""
+        i = float(np.clip(i, 0.0, 1.0))
+        for (a, ca), (b, cb) in zip(STOPS, STOPS[1:]):
+            if i <= b:
+                return Color(*(np.array(ca) + (i - a) / (b - a) * (np.array(cb) - np.array(ca))))
 
-    colors = [ramp((h - low) / (high - low)) for h in forces]
-    force_box = force.aabb()
+    def pipes(lines, radii, sides=10):
+        """one mesh of pipes, a cylinder of its own radius around every line."""
+        vertices, faces = [], []
+        angle = np.linspace(0, 2 * np.pi, sides, endpoint=False)
+        for (a, b), r in zip(lines, radii):
+            a, b = np.array(a), np.array(b)
+            w = (b - a) / np.linalg.norm(b - a)
+            u = np.cross(w, [0, 0, 1] if abs(w[2]) < 0.9 else [1, 0, 0])
+            u /= np.linalg.norm(u)
+            ring = r * (np.outer(np.cos(angle), u) + np.outer(np.sin(angle), np.cross(w, u)))
+            n = len(vertices)
+            vertices += (a + ring).tolist() + (b + ring).tolist()
+            faces += [[n + i, n + (i + 1) % sides, n + sides + (i + 1) % sides, n + sides + i] for i in range(sides)]
+            faces += [list(range(n + sides - 1, n - 1, -1)), list(range(n + sides, n + 2 * sides))]
+        return Mesh.from_vertices_and_faces(vertices, faces)
+
+    force_edges = list(force.ordered_edges(form))
+    forces = np.array([force.edge_length(edge) for edge in force_edges])
+    level = np.sqrt(np.minimum(forces / np.percentile(forces, 99.5), 1.0))      # pipe section proportional to force
+    LEVELS = 16
+    band = np.minimum((level * LEVELS).astype(int), LEVELS - 1)
+
+    dual = force.transformed(Rotation.from_axis_and_angle([0, 0, 1], np.pi))
+    force_box = dual.aabb()
     size = max(box.xsize, box.ysize) / max(force_box.xsize, force_box.ysize)
     to_side = Translation.from_vector([box.xmax + 1.5 - size * force_box.xmin, box.ymin - size * force_box.ymin, 0.0])
-    dual = force.transformed(to_side * Scale.from_factors([size, size, size]))
+    dual.transform(to_side * Scale.from_factors([size, size, size]))
 
     viewer = Viewer()
     width = box.xsize + 1.5 + dual.aabb().xsize            # the vault and the force diagram side by side
@@ -229,10 +259,14 @@ if SHOW:
     viewer.renderer.camera.position = [middle[0], middle[1] - 0.95 * width, 0.75 * width]
     group = viewer.scene.add_group(name="stones")
     for stone_ in stones:
-        group.add(stone_, facecolor=Color.grey().lightened(50), linecolor=Color.grey(), opacity=0.4)
+        group.add(stone_, facecolor=Color.grey().lightened(60), linecolor=Color.grey().lightened(20), opacity=0.35)
     thrust = viewer.scene.add_group(name="thrust network")
     diagram = viewer.scene.add_group(name="force diagram")
-    for (u_, v_), (a_, b_), color in zip(edges, force.ordered_edges(form), colors):
-        thrust.add(Line(*form.edge_coordinates((u_, v_))), linecolor=color, linewidth=2)
-        diagram.add(Line(*dual.edge_coordinates((a_, b_))), linecolor=color)
+    for n in range(LEVELS):
+        color = rhinovault((n + 0.5) / LEVELS)
+        members = [(edge, force_edge, i) for edge, force_edge, i, b in zip(edges, force_edges, level, band) if b == n]
+        if members:
+            thrust.add(pipes([form.edge_coordinates(edge) for edge, _, _ in members], [max(0.012, 0.10 * i) for _, _, i in members]), facecolor=color, show_lines=False)
+        for _, force_edge, _ in members:
+            diagram.add(Line(*dual.edge_coordinates(force_edge)), linecolor=color.darkened(15), linewidth=2)
     viewer.show()
