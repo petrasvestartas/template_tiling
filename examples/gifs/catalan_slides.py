@@ -333,7 +333,7 @@ def s12_saddle():
 def s12_groin_uncut():
     from shapely.affinity import scale
     from shapely.geometry import MultiPolygon, Point, Polygon
-    from stereotomy.flat_tiles import CourseChart, GridSurface, cut_tile, lay, running_bond, solid
+    from stereotomy.flat_tiles import CourseChart, GridSurface, cut_solids, cut_tile, lay, running_bond
 
     a, rise = 1.8, 1.4
     r = (a * a + rise * rise) / (2.0 * rise)
@@ -356,24 +356,24 @@ def s12_groin_uncut():
         for tile in lay(chart, running_bond(chart, L, WD, J), T):
             if not web.contains(Point(tile.centre[0], tile.centre[1])):
                 continue
-            pieces, _ = cut_tile(tile, rect(a, a), [floor_plane()])
+            solids, _ = cut_solids(tile, rect(a, a), [floor_plane()])
             crosses = cut_tile(tile, groin_side)[1]
-            for piece in pieces:
-                (crossing if crosses else whole).append(solid(tile, piece))
+            (crossing if crosses else whole).extend(solids)
     groups = [(meshes(whole), G.RGB_A), (meshes(crossing), G.RGB_WARN)]
     return groups, len(whole) + len(crossing), ([-1.85, -1.85, 0.0], [1.85, 1.85, 1.45]), -36.0, 34.0
 
 
 def s12_skew():
-    from stereotomy.flat_tiles import CourseChart, cut_tile, lay, running_bond, solid
+    from stereotomy.flat_tiles import CourseChart, cut_solids, lay, running_bond, volume
 
     chart = CourseChart(barrel_grid(2.555, 0.83, 2.86))
     whole, cut_, sliver = [], [], []
     for tile in lay(chart, running_bond(chart, L, WD, J, angle=np.radians(35.0)), T):
-        pieces, was_cut = cut_tile(tile, rect(5.0, 1.43), [floor_plane()])
-        for piece in pieces:
+        solids, was_cut = cut_solids(tile, rect(5.0, 1.43), [floor_plane()])
+        for sd in solids:
             # a cut piece under a fifth of a tile is a sliver: kept, but hard to lay
-            (sliver if was_cut and piece.area < 0.2 * L * WD else cut_ if was_cut else whole).append(solid(tile, piece))
+            small = volume(np.asarray(sd["vertices"]), sd["faces"]) < 0.2 * L * WD * T
+            (sliver if was_cut and small else cut_ if was_cut else whole).append(sd)
     groups = [(meshes(whole), G.RGB_A), (meshes(cut_), G.RGB_CUT), (meshes(sliver), G.RGB_WARN)]
     return groups, len(whole) + len(cut_) + len(sliver), ([-1.35, -1.5, 0.0], [1.35, 1.5, 0.9]), -32.0, 30.0
 

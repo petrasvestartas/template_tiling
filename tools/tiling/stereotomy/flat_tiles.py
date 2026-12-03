@@ -159,10 +159,12 @@ def lay(chart: CourseChart, units: Iterable[tuple[float, float, float, float, fl
 def along_courses(courses: Iterable[tuple[int, np.ndarray]], normal_at: Callable[[np.ndarray], np.ndarray],
                   length: float, width: float, joint: float, thickness: float, anchor: Sequence[float],
                   shift: float = 0.0, layer: int = 0) -> list[Tile]:
-    """Running bond along course polylines (course index, points on the surface): tiles every ``length + joint`` of
-    arc length, past both ends of each polyline, the head joints of course k measured from its point nearest
-    ``anchor`` (plan) and moved half a tile on odd courses (plus ``shift`` tiles). A tile takes its direction from
-    its chord along the course, so no kink of the polyline can turn it, and its normal from ``normal_at``."""
+    """Running bond along course polylines (course index, points on the surface): a tile every ``length + joint``
+    of arc length, past both ends of an open polyline, the head joints of course k measured from its point
+    nearest ``anchor`` (plan) and moved half a tile on odd courses (plus ``shift`` tiles); a closed ring takes a
+    whole number of tiles. A tile takes its direction from its chord along the course and its normal from
+    ``normal_at``. Where a course bends in the surface the head joints open on the outer side so the inner one
+    keeps ``joint``, and the tile moves half its sag inwards, so no two tiles of a ring or of two rings meet."""
     step = length + joint
     tiles = []
     for course, pl in courses:
@@ -170,23 +172,55 @@ def along_courses(courses: Iterable[tuple[int, np.ndarray]], normal_at: Callable
         if len(pl) < 2:
             continue
         sl = np.concatenate([[0.0], np.cumsum(np.linalg.norm(np.diff(pl, axis=0), axis=1))])
-        s0 = sl[int(np.argmin(np.linalg.norm(pl[:, :2] - np.asarray(anchor)[:2], axis=1)))] + (0.5 * (course % 2) + shift) * step
-        k0 = int(np.floor(-s0 / step)) - 1
-        for s_t in s0 + step * np.arange(k0, k0 + int(sl[-1] / step) + 3):
-            if s_t < -0.5 * length or s_t > sl[-1] + 0.5 * length:
-                continue
+        closed = sl[-1] > 3.0 * step and np.linalg.norm(pl[-1] - pl[0]) < 0.5 * step
+
+        def point(s_t):
+            # the polyline at arc length s_t, carried on straight past its ends (around a closed ring)
+            if closed:
+                s_t = s_t % sl[-1]
             s_c = float(np.clip(s_t, 0.0, sl[-1]))
             i = min(int(np.searchsorted(sl, s_c, side="right")) - 1, len(pl) - 2)
             tg = pl[i + 1] - pl[i]
-            c = pl[i] + tg * (s_c - sl[i]) / max(sl[i + 1] - sl[i], 1e-12) + tg / max(np.linalg.norm(tg), 1e-12) * (s_t - s_c)
-            ends = [pl[min(int(np.searchsorted(sl, np.clip(s_c + h, 0.0, sl[-1]))), len(pl) - 1)] for h in (-0.5 * length, 0.5 * length)]
-            if np.linalg.norm(ends[1] - ends[0]) > 0.5 * length:
-                tg = ends[1] - ends[0]
+            tg = tg / max(np.linalg.norm(tg), 1e-12)
+            return pl[i] + tg * (s_c - sl[i]) + tg * (s_t - s_c)
+
+        def frame(s_t):
+            # centre, chord direction, normal and the course's bend (curvature in the surface, towards its inside)
+            c = point(s_t)
             n = np.asarray(normal_at(c), float)
+            a, m, b = point(s_t - 0.5 * length), c, point(s_t + 0.5 * length)
+            tg = b - a if np.linalg.norm(b - a) > 0.5 * length else point(s_t + 1e-3) - point(s_t - 1e-3)
+            t1, t2 = m - a, b - m
+            t1, t2 = t1 - (t1 @ n) * n, t2 - (t2 @ n) * n
+            if min(np.linalg.norm(t1), np.linalg.norm(t2)) < 1e-9:
+                return c, tg, n, 0.0, np.zeros(3)
+            t1, t2 = t1 / np.linalg.norm(t1), t2 / np.linalg.norm(t2)
+            turn = t2 - t1
+            kappa = min(2.0 * np.arcsin(min(np.linalg.norm(turn) / 2.0, 1.0)) / (0.5 * length), 1.0 / width)
+            return c, tg, n, kappa, turn / max(np.linalg.norm(turn), 1e-12)
+
+        def local_step(s_t):
+            return step / (1.0 - 0.5 * width * frame(s_t)[3])
+
+        if closed:
+            n_t = max(int(sum(1.0 / local_step(x) for x in np.arange(0.0, sl[-1], 0.02)) * 0.02), 3)
+            s0 = sl[int(np.argmin(np.linalg.norm(pl[:, :2] - np.asarray(anchor)[:2], axis=1)))] + (0.5 * (course % 2) + shift) * step
+            places = list(s0 + sl[-1] / n_t * np.arange(n_t))
+        else:
+            s0 = sl[int(np.argmin(np.linalg.norm(pl[:, :2] - np.asarray(anchor)[:2], axis=1)))] + (0.5 * (course % 2) + shift) * step
+            places = [s0]
+            while places[-1] < sl[-1] + 0.5 * length:
+                places.append(places[-1] + local_step(places[-1]))
+            while places[0] > -0.5 * length:
+                places.insert(0, places[0] - local_step(places[0]))
+            places = [x for x in places if -0.5 * length <= x <= sl[-1] + 0.5 * length]
+        for s_t in places:
+            c, tg, n, kappa, inward = frame(s_t)
             ex = tg - (tg @ n) * n
             if np.linalg.norm(ex) < 1e-9:
                 continue
             ex /= np.linalg.norm(ex)
+            c = c + 0.0625 * length * length * kappa * inward
             tiles.append(Tile(c, ex, np.cross(n, ex), n, length, width, thickness, "A", course, layer))
     return tiles
 
@@ -398,19 +432,20 @@ def cut_solids(tile: Tile, plan: Polygon | MultiPolygon | None = None, planes: S
     for piece in pieces:
         sd = solid(tile, piece)
         V, F = np.asarray(sd["vertices"]), sd["faces"]
-        vol0 = _volume(V, F)
+        vol0 = volume(V, F)
         for o, n in cutters:
             V, F = clip_solid(V, F, o, n)
             if not F:
                 break
-        vol = _volume(V, F) if F else 0.0
+        vol = volume(V, F) if F else 0.0
         if vol > 1e-12:
             out.append({"vertices": V.tolist(), "faces": F})
         was_cut = was_cut or vol0 - vol > 1e-12
     return out, was_cut
 
 
-def _volume(V: np.ndarray, F: Sequence[Sequence[int]]) -> float:
+def volume(V: np.ndarray, F: Sequence[Sequence[int]]) -> float:
+    """The volume of a closed polyhedron with outward faces."""
     vol = 0.0
     for f in F:
         for k in range(1, len(f) - 1):
