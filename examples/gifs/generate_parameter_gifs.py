@@ -566,16 +566,24 @@ def render_gif2_frame(frame_idx: int) -> None:
     seam_segs_3d: list[tuple[np.ndarray, np.ndarray]] = []
     tiles_l3 = []
 
-    if mode_key == "smooth_global":
-        tf = sd.compute_top_course_field(M, domain_poly=Omega_tiling, mode="smooth_global")
+    if mode_key == "west_wall":
+        tf = sd.compute_top_course_field(M, domain_poly=Omega_tiling, mode="smooth_arch")
         V, T = tf["V_carrier"], tf["T_carrier"]
         phi = tf["phi"]
+        guide_polys_3d = tf.get("guide_polylines", [])
+        Vt_til, Tt_til, phi_til = tf["V_tiling"], tf["T_tiling"], tf["phi_tiling"]
+        tiles_l3 = mt.tile_field_domain(S, surf_l3, Vt_til, Tt_til, {"phi": phi_til}, Omega_tiling, layer_id=3, group_name="g2")
+    elif mode_key == "smooth_global":
+        tf = sd.compute_top_course_field(M, domain_poly=Omega_tiling, mode="smooth_global")
+        V, T = tf.get("V_tiling", tf["V_carrier"]), tf.get("T_tiling", tf["T_carrier"])
+        phi = tf.get("phi_tiling", tf["phi"])
         guide_polys_3d = tf.get("source_polylines", [])
-        tiles_l3 = mt.tile_field_domain(S, surf_l3, V, T, tf, Omega_tiling, layer_id=3, group_name="g2")
+        tiles_l3 = mt.tile_field_domain(S, surf_l3, V, T, {"phi": phi}, Omega_tiling, layer_id=3, group_name="g2")
     elif mode_key in ("arm_raw", "arm_smooth"):
         if mode_key == "arm_smooth":
             tf = sd.compute_top_course_field(M, domain_poly=Omega_tiling, mode="arm_guides")
-            V, T = tf["V_carrier"], tf["T_carrier"]
+            V, T = tf.get("V_tiling", tf["V_carrier"]), tf.get("T_tiling", tf["T_carrier"])
+            phi_arm = tf.get("phi_tiling", tf["phi"])
         else:
             # Unsmoothed raw geodesic from the 4 arm guides (`l_vec = 0`) to visualize the concave East caustic!
             P0, kinds_0, owners_0 = M["outer_loop"]
@@ -589,7 +597,7 @@ def render_gif2_frame(frame_idx: int) -> None:
                 src = bnd_v[d_b < 0.025]
                 D_arms.append(np.asarray(_mada_cpp.exact_geodesic_distance_gc(V, T, src.tolist()), dtype=np.float64))
             D_arr = np.asarray(D_arms)
-            phi = np.min(D_arr, axis=0)
+            phi_arm = np.min(D_arr, axis=0)
             arm_polys = []
             for gi in range(len(sd.TOP_GUIDES)):
                 polys = []
@@ -605,9 +613,9 @@ def render_gif2_frame(frame_idx: int) -> None:
                         if pl.is_valid and pl.area > 1e-8:
                             polys.append(pl)
                 arm_polys.append(shapely.union_all(polys).buffer(0).intersection(Omega_tiling))
-            tf = dict(phi=phi, D_arms=D_arms, arm_polys=arm_polys, guide_polylines=guide_polys_3d, seam_segs_3d=[])
+            tf = dict(phi=phi_arm, D_arms=D_arms, arm_polys=arm_polys, guide_polylines=guide_polys_3d, seam_segs_3d=[])
 
-        phi = tf["phi"]
+        phi = phi_arm
         guide_polys_3d = tf.get("guide_polylines", [])
         seam_segs_3d = tf.get("seam_segs_3d", [])
         cpp_l3 = []
@@ -623,11 +631,7 @@ def render_gif2_frame(frame_idx: int) -> None:
             tiles_l3.extend(cts)
             cpp_l3.extend(t["_cpp"] for t in cts)
     else:
-        if mode_key == "west_wall":
-            src = bnd_v[V[bnd_v, 0] < 0.03]
-            ls_w = np.column_stack([np.zeros(30), np.linspace(-4.15, -2.50, 30)])
-            guide_polys_3d.append(S.offset_point(ls_w, top["offset"] + 0.014))
-        elif mode_key == "sw_foot":
+        if mode_key == "sw_foot":
             ls = LineString([X[43], X[46]])
             src = bnd_v[[ls.distance(Point(V[vi, 0], V[vi, 1])) < 0.20 for vi in bnd_v]]
             guide_polys_3d.append(S.offset_point(np.linspace(X[43], X[46], 16), top["offset"] + 0.014))

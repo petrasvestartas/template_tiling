@@ -1,16 +1,16 @@
 """Three-layer Catalan/Guastavino masonry tiling for the MADA ribbed tile vault, powered by C++20 `_mada_cpp`.
 
 Tiles: 140 x 65 x 20 mm rigid clay tiles, ~6 mm nominal mortar joints, >= 5.0 mm 3D clearance everywhere.
-  - Layer 1 (ribs, intrados): whole 140 x 65 x 20 mm tiles laid crosswise along the hierarchical rib chains,
-    spaced by exact C++ 3D GJK clearance (6.0 mm) so bends need zero interior wedge cuts; cut only where an abutting
-    rib meets a through-rib outline, at the vault outline/wall/openings, and by the floor plane z = 0 at the feet.
+  - Layer 1 (ribs, intrados): whole 140 x 65 x 20 mm tiles laid crosswise along smooth rib chains with gradual tangent
+    transitions across gentle bends, span-modulated spacing between crossings (zero sliver chips at nodes), and crisp
+    symmetric angle-bisector mitre joints at sharp perimeter corners and V-feet.
   - Layer 2 (ribs + 16 infill patches): seated on a smooth C++ pre-cleared offset surface above Layer 1; two staggered
-    lengthwise 140 x 65 x 20 mm rows along the rib chains plus running-bond arch courses inside each of the 16 infill
-    patches, climbing level up from each foot/springing, centred between neighbouring Signed Heat course curves;
-    100% whole tiles in the interior (zero interior cuts, zero dropped-tile holes).
-  - Layer 3 (extrados shell): seated on a smooth C++ pre-cleared offset surface above Layer 2; continuous running-bond
-    courses over the global smooth top surface driven by the singularity-free Signed Heat field (level courses up from
-    every foot, phase-locked across both octagonal openings, zero interior seam cuts, zero holes, zero collisions).
+    lengthwise rows along the rib chains (with automatic three-quarter closers at node crossings) plus one-way flush-
+    start running-bond courses inside each of the 16 infill patches (`Course 0` = 100% whole uncut bricks along one
+    straight long rib side, marching smoothly across `p_dom` till the opposite end).
+  - Layer 3 (extrados shell): seated on a smooth C++ pre-cleared offset surface above Layer 2; globally smooth,
+    seam-free C2 unit-speed running-bond arch courses starting flush from `x = 0` across the opening-closed shell
+    (zero interior Voronoi seams, zero skylight-diffraction kinks, minimum cut tiles, zero collisions).
 """
 import numpy as np
 from scipy.ndimage import gaussian_filter1d
@@ -35,11 +35,51 @@ OFFSET = {
     3: 2.0 * (TILE_T + BED) + 0.5 * TILE_T,  # +0.070 m
 }
 
-# Split rib chain [32, 38, 43] at floor support node 91 so each masonry rib arch tiles up from its own foot
+# Hierarchical rib tiling chains:
+# - Gentle arch curves (<= 36 deg bends) remain continuous with C2-smoothed brick tangent frames.
+# - Sharp perimeter corners (> 40 deg: nodes 11, 48, 66, 50, 41) and V-feet meet on exact symmetric bisector mitres.
+# - Collinear cross-ribs [32, 38, 43] (1.3 deg) and [31, 39, 42] (1.0 deg) run straight across node 91 cleanly.
 RIB_TILING_CHAINS = [
-    item
-    for rank, ch in surfaces.RIB_CHAINS
-    for item in ([(rank, [32, 38]), (rank, [43])] if ch == [32, 38, 43] else [(rank, ch)])
+    # Rank 0: outer free-edge arches
+    (0, [1]),              # 3 -> 11
+    (0, [4]),              # 11 -> 15
+    (0, [7, 12, 20]),      # 18 -> 25 -> 37 -> 48 (gentle arch: 29.0, 20.1 deg)
+    (0, [23]),             # 48 -> 53
+    (0, [27]),             # 54 -> 66
+    (0, [30]),             # 66 -> 71
+    (0, [34, 40, 44]),     # 74 -> 85 -> 94 -> 99 (gentle arch: 33.0, 34.9 deg)
+    (0, [45, 41, 37]),     # 100 -> 95 -> 84 -> 79 (gentle arch: 23.5, 27.5 deg)
+    (0, [33, 25]),         # 77 -> 63 -> 50 (gentle arch: 35.8 deg)
+    (0, [21]),             # 50 -> 41
+    (0, [19]),             # 41 -> 46
+    (0, [17, 9, 0]),       # 43 -> 28 -> 8 -> 0 (gentle arch: 25.3, 23.4 deg)
+    # Rank 1: continuous interior spine ribs (< 23 deg turns)
+    (1, [5, 11, 18]),      # 11 -> 20 -> 33 -> 50
+    (1, [2, 10, 16]),      # 1 -> 13 -> 31 -> 41
+    (1, [26, 29, 36]),     # 55 -> 60 -> 73 -> 84
+    (1, [32, 38, 43]),     # 66 -> 72 -> 91 -> 95
+    # Rank 2: cross ribs (< 19 deg turns)
+    (2, [3, 6, 8]),        # 8 -> 13 -> 20 -> 25
+    (2, [13, 14, 15]),     # 28 -> 31 -> 33 -> 37
+    (2, [22]),             # 48 -> 50
+    (2, [35, 28, 24]),     # 85 -> 72 -> 60 -> 50
+    (2, [31, 39, 42]),     # 63 -> 73 -> 91 -> 94
+]
+
+# Symmetric 2D angle-bisector mitre pairs: (seg_a, end_node_a, seg_b, end_node_b)
+_RIB_MITRE_PAIRS = [
+    (1, 11, 4, 11),      # NW shoulder corner (55.1 deg)
+    (4, 15, 7, 18),      # NW V-foot 15-18
+    (20, 48, 23, 48),    # North-waist corner (60.0 deg)
+    (23, 53, 26, 55),    # Waist V-foot left (53-55)
+    (26, 55, 27, 54),    # Waist V-foot right (55-54)
+    (27, 66, 30, 66),    # NE shoulder corner (43.2 deg)
+    (30, 71, 34, 74),    # NE V-foot 71-74
+    (44, 99, 45, 100),   # East V-foot 99-100
+    (37, 79, 33, 77),    # SE V-foot 79-77
+    (25, 50, 21, 50),    # Front-center arch cusp (88.4 deg)
+    (21, 41, 19, 41),    # Front-left arch shoulder (42.3 deg)
+    (19, 46, 17, 43),    # SW V-foot 46-43
 ]
 
 
@@ -149,14 +189,12 @@ def build_tiling_domain(M, foot_ext=0.14):
             d_out = d_out / max(float(np.linalg.norm(d_out)), 1e-12)
             d_leg = d_in + d_out
             d_leg = d_leg / max(float(np.linalg.norm(d_leg)), 1e-12)
-            # Taper the floor-foot extension cleanly along the leg edges (never flaring wider than the leg!)
             d_a = 0.65 * d_in + 0.35 * d_leg
             d_a = d_a / max(float(np.linalg.norm(d_a)), 1e-12)
             d_b = 0.65 * d_out + 0.35 * d_leg
             d_b = d_b / max(float(np.linalg.norm(d_b)), 1e-12)
             pa_ext = pa + foot_ext * d_a
             pb_ext = pb + foot_ext * d_b
-            # Guard against crossing on very narrow feet
             if float((pb_ext - pa_ext) @ (pb - pa)) <= 0.04 * float(np.linalg.norm(pb - pa)) ** 2:
                 pa_ext = pa + foot_ext * d_leg
                 pb_ext = pb + foot_ext * d_leg
@@ -176,7 +214,6 @@ def build_tiling_domain(M, foot_ext=0.14):
         else:
             i += 1
 
-    # Also extend the z=0 foundation at node 91 (right octagonal opening floor foot) so Layers 2 & 3 reach z=0 cleanly!
     X = M["X"]
     if len(X) > 91 and M["cls"][91] == "S" and M["Z"][91] < 0.02:
         from shapely.geometry import Point
@@ -187,15 +224,80 @@ def build_tiling_domain(M, foot_ext=0.14):
     merged = shapely.union_all([M["Omega"]] + tabs).buffer(0)
     if merged.geom_type == "MultiPolygon":
         merged = max(merged.geoms, key=lambda g: g.area)
-    # Strip tiny hairline sliver holes created along foot-extension union seams;
-    # keep only genuine architectural openings (area > 0.05 m^2).
     real_holes = [r for r in merged.interiors if Polygon(r).area > 0.05]
     merged = Polygon(merged.exterior, real_holes).buffer(0)
     return merged
 
 
-def _chain_spine_2d(M, chain, foot_ext=0.11):
-    """Build a smooth 2D arc-length parameterized spine (s, xy, tang) along a rib chain, extended at floor feet."""
+def _build_mitre_exclusions(M, half_joint=0.5 * (JOINT + 0.0018)):
+    """Build per-segment local angle-bisector exclusion half-boxes for sharp corners & V-feet."""
+    X = M["X"]
+    segs = M["segs"]
+    excl_by_seg = {}
+
+    for seg_a, u_a, seg_b, u_b in _RIB_MITRE_PAIRS:
+        aa, _, ba = segs[seg_a]
+        pa = aa if ba == u_a else ba
+        da = X[u_a] - X[pa]
+        da /= max(float(np.linalg.norm(da)), 1e-12)
+
+        ab, _, bb = segs[seg_b]
+        pb = ab if bb == u_b else bb
+        db = X[u_b] - X[pb]
+        db /= max(float(np.linalg.norm(db)), 1e-12)
+
+        if u_a == u_b:
+            p_apex = X[u_a].copy()
+        else:
+            mat = np.column_stack([da, -db])
+            det = float(mat[0, 0] * mat[1, 1] - mat[0, 1] * mat[1, 0])
+            if abs(det) > 1e-5:
+                ts = np.linalg.solve(mat, X[u_b] - X[u_a])
+                if abs(float(ts[0])) < 0.45 and abs(float(ts[1])) < 0.45:
+                    p_apex = X[u_a] + float(ts[0]) * da
+                else:
+                    p_apex = 0.5 * (X[u_a] + X[u_b])
+            else:
+                p_apex = 0.5 * (X[u_a] + X[u_b])
+
+        va, vb = -da, -db
+        b_sum = va + vb
+        if np.linalg.norm(b_sum) < 1e-6:
+            b_dir = np.array([-da[1], da[0]])
+        else:
+            b_dir = b_sum / float(np.linalg.norm(b_sum))
+
+        n_ab = np.array([-b_dir[1], b_dir[0]])
+        if float(np.dot(va - vb, n_ab)) < 0.0:
+            n_ab = -n_ab
+
+        # Local half-box blocking seg_a from crossing onto seg_b's side of the bisector (+half_joint)
+        p_la = p_apex + half_joint * n_ab
+        box_for_a = Polygon([
+            p_la - 0.36 * b_dir,
+            p_la + 0.44 * b_dir,
+            p_la + 0.44 * b_dir - 0.40 * n_ab,
+            p_la - 0.36 * b_dir - 0.40 * n_ab,
+        ]).buffer(0)
+
+        p_lb = p_apex - half_joint * n_ab
+        box_for_b = Polygon([
+            p_lb - 0.36 * b_dir,
+            p_lb + 0.44 * b_dir,
+            p_lb + 0.44 * b_dir + 0.40 * n_ab,
+            p_lb - 0.36 * b_dir + 0.40 * n_ab,
+        ]).buffer(0)
+
+        excl_by_seg.setdefault(seg_a, []).append(box_for_a)
+        excl_by_seg.setdefault(seg_b, []).append(box_for_b)
+
+    return excl_by_seg
+
+
+def _chain_spine_2d(M, chain, foot_ext=0.12):
+    """Build a C2-smooth 2D spine (s, xy, tang) along a rib chain:
+    `xy` stays faithful to the falsework centerline (`sigma_xy = 12`, < 8 mm bend fillet) while `tang` rotates
+    gradually (`sigma_tang = 50`, 0.25 m window) across gentle arch bends so bricks fan smoothly with zero kinks."""
     X, Z, cls, ribs = M["X"], M["Z"], M["cls"], M["ribs"]
     m = len(chain)
     pts_list = []
@@ -225,8 +327,8 @@ def _chain_spine_2d(M, chain, foot_ext=0.11):
     d0 /= np.linalg.norm(d0)
     d1 = raw_xy[-1] - raw_xy[-2]
     d1 /= np.linalg.norm(d1)
-    ext0 = foot_ext + 0.08 if (cls[u_start_node] == "S" and Z[u_start_node] < 0.02) else 0.16
-    ext1 = foot_ext + 0.08 if (cls[v_end_node] == "S" and Z[v_end_node] < 0.02) else 0.16
+    ext0 = foot_ext + 0.10 if (cls[u_start_node] == "S" and Z[u_start_node] < 0.02) else 0.20
+    ext1 = foot_ext + 0.10 if (cls[v_end_node] == "S" and Z[v_end_node] < 0.02) else 0.20
     pre = raw_xy[0][None, :] - np.arange(ext0, 0.005, -0.01)[:, None] * d0[None, :]
     post = raw_xy[-1][None, :] + np.arange(0.01, ext1 + 0.005, 0.01)[:, None] * d1[None, :]
     full_xy = np.vstack([pre, raw_xy, post])
@@ -235,16 +337,38 @@ def _chain_spine_2d(M, chain, foot_ext=0.11):
     s_uni = np.arange(0.0, ds_raw[-1] + 1e-9, 0.005)
     xy_uni = np.column_stack([np.interp(s_uni, ds_raw, full_xy[:, 0]), np.interp(s_uni, ds_raw, full_xy[:, 1])])
     if m > 1:
-        xy_uni[:, 0] = gaussian_filter1d(xy_uni[:, 0], sigma=9.0, mode="nearest")
-        xy_uni[:, 1] = gaussian_filter1d(xy_uni[:, 1], sigma=9.0, mode="nearest")
+        xy_uni[:, 0] = gaussian_filter1d(xy_uni[:, 0], sigma=12.0, mode="nearest")
+        xy_uni[:, 1] = gaussian_filter1d(xy_uni[:, 1], sigma=12.0, mode="nearest")
     s_arc = np.r_[0.0, np.cumsum(np.linalg.norm(np.diff(xy_uni, axis=0), axis=1))]
     tang = np.gradient(xy_uni, s_arc, axis=0)
-    tang /= np.linalg.norm(tang, axis=1, keepdims=True)
+    tang /= np.maximum(np.linalg.norm(tang, axis=1, keepdims=True), 1e-12)
+    if m > 1:
+        tang[:, 0] = gaussian_filter1d(tang[:, 0], sigma=48.0, mode="nearest")
+        tang[:, 1] = gaussian_filter1d(tang[:, 1], sigma=48.0, mode="nearest")
+        tang /= np.maximum(np.linalg.norm(tang, axis=1, keepdims=True), 1e-12)
     return (
         s_arc,
         np.ascontiguousarray(xy_uni, dtype=np.float64),
         np.ascontiguousarray(tang, dtype=np.float64),
     )
+
+
+def _analytical_rib_corridor_2d(xy_uni, tang_uni, normal_3d, half_w_3d, dom):
+    """Construct an exact C2-smooth 2D rib corridor ribbon foreshortened by the local surface normal `normal_3d`."""
+    ez = normal_3d / np.maximum(np.linalg.norm(normal_3d, axis=1, keepdims=True), 1e-12)
+    ex = np.column_stack([
+        tang_uni[:, 0],
+        tang_uni[:, 1],
+        -(ez[:, 0] * tang_uni[:, 0] + ez[:, 1] * tang_uni[:, 1]) / np.maximum(np.abs(ez[:, 2]), 0.18),
+    ])
+    ex /= np.maximum(np.linalg.norm(ex, axis=1, keepdims=True), 1e-12)
+    ey = np.cross(ez, ex)
+    ey /= np.maximum(np.linalg.norm(ey, axis=1, keepdims=True), 1e-12)
+
+    left_2d = xy_uni + half_w_3d * ey[:, :2]
+    right_2d = xy_uni - half_w_3d * ey[:, :2]
+    ribbon = Polygon(np.vstack([left_2d, right_2d[::-1]])).buffer(0)
+    return ribbon.intersection(dom).buffer(0)
 
 
 def _midplane_footprint_2d(ct, L, W, dom):
@@ -266,19 +390,20 @@ def _smooth_brick_union(poly, close_r=0.024):
 
 
 def tile_ribs_layer1(M, Omega_tiling):
-    """Lay Layer 1 crosswise 140x65x20 mm tiles along all 18 hierarchical rib chains via C++20 `_mada_cpp`."""
-    S_cpp = M["S"]._cpp
+    """Lay Layer 1 crosswise 140x65x20 mm tiles along hierarchical rib chains with symmetric mitres & span modulation."""
+    S = M["S"]
+    S_cpp = S._cpp
     h_off = OFFSET[1]
+    mitre_excl = _build_mitre_exclusions(M)
     cpp_tiles = []
     placed_rib_corridors = []
 
     for chain_id, (_, chain) in enumerate(RIB_TILING_CHAINS):
         _, xy_uni, tang_uni = _chain_spine_2d(M, chain)
-        if placed_rib_corridors:
-            occ = shapely.union_all([fp.buffer(JOINT + 0.0016, join_style=2) for fp in placed_rib_corridors])
-            dom = Omega_tiling.difference(occ)
-        else:
-            dom = Omega_tiling
+        excls = [fp.buffer(JOINT + 0.0014, join_style=2) for fp in placed_rib_corridors]
+        for seg_k in chain:
+            excls.extend(mitre_excl.get(seg_k, ()))
+        dom = Omega_tiling.difference(shapely.union_all(excls)).buffer(0) if excls else Omega_tiling
 
         chain_cts = _mada_cpp.tile_rib_chain_layer1_cpp(
             S_cpp, float(h_off), xy_uni, tang_uni,
@@ -286,28 +411,32 @@ def tile_ribs_layer1(M, Omega_tiling):
         )
         cpp_tiles.extend(chain_cts)
         if chain_cts:
+            n3 = S.offset_normal(xy_uni, h_off)
+            corr = _analytical_rib_corridor_2d(xy_uni, tang_uni, n3, 0.5 * TILE_L, dom)
             fps = [_midplane_footprint_2d(ct, TILE_W, TILE_L, dom) for ct in chain_cts]
             fps = [p for p in fps if not p.is_empty]
-            if fps:
-                placed_rib_corridors.append(_smooth_brick_union(shapely.union_all(fps), close_r=0.022))
+            merged_corr = _smooth_brick_union(shapely.union_all([corr] + fps), close_r=0.026) if fps else corr
+            if not merged_corr.is_empty:
+                placed_rib_corridors.append(merged_corr)
 
     return [cpp_tile_to_dict(ct) for ct in cpp_tiles]
 
 
 def tile_ribs_layer2(M, Omega_tiling, surf_l2=None, lower_tiles_cpp=()):
-    """Lay Layer 2 two staggered lengthwise 140x65x20 mm rows along all 18 hierarchical rib chains via C++20."""
+    """Lay Layer 2 two staggered lengthwise 140x65x20 mm rows along hierarchical rib chains with symmetric mitres."""
     if surf_l2 is None:
         surf_l2 = _mada_cpp.SmoothOffsetGridCpp(M["S"]._cpp, float(OFFSET[2]))
+    mitre_excl = _build_mitre_exclusions(M)
     cpp_tiles = []
     placed_rib_corridors = []
+    half_w_l2 = 0.5 * (TILE_W + 0.0085) + 0.5 * TILE_W  # exact outer half-width of the two 65 mm rows
 
     for chain_id, (_, chain) in enumerate(RIB_TILING_CHAINS):
         _, xy_uni, tang_uni = _chain_spine_2d(M, chain)
-        if placed_rib_corridors:
-            occ = shapely.union_all([fp.buffer(JOINT + 0.0016, join_style=2) for fp in placed_rib_corridors])
-            dom = Omega_tiling.difference(occ)
-        else:
-            dom = Omega_tiling
+        excls = [fp.buffer(JOINT + 0.0014, join_style=2) for fp in placed_rib_corridors]
+        for seg_k in chain:
+            excls.extend(mitre_excl.get(seg_k, ()))
+        dom = Omega_tiling.difference(shapely.union_all(excls)).buffer(0) if excls else Omega_tiling
 
         chain_cts = _mada_cpp.tile_rib_chain_layer2_cpp(
             surf_l2, xy_uni, tang_uni,
@@ -315,23 +444,26 @@ def tile_ribs_layer2(M, Omega_tiling, surf_l2=None, lower_tiles_cpp=()):
         )
         cpp_tiles.extend(chain_cts)
         if chain_cts:
+            n3 = np.asarray(surf_l2.offset_normal(xy_uni))
+            corr = _analytical_rib_corridor_2d(xy_uni, tang_uni, n3, half_w_l2, dom)
             fps = [_midplane_footprint_2d(ct, TILE_L, TILE_W, dom) for ct in chain_cts]
             fps = [p for p in fps if not p.is_empty]
-            if fps:
-                placed_rib_corridors.append(_smooth_brick_union(shapely.union_all(fps), close_r=0.024))
+            merged_corr = _smooth_brick_union(shapely.union_all([corr] + fps), close_r=0.028) if fps else corr
+            if not merged_corr.is_empty:
+                placed_rib_corridors.append(merged_corr)
 
-    all_rib2_union = _smooth_brick_union(shapely.union_all(placed_rib_corridors), close_r=0.024) if placed_rib_corridors else Polygon()
+    all_rib2_union = _smooth_brick_union(shapely.union_all(placed_rib_corridors), close_r=0.028) if placed_rib_corridors else Polygon()
     return [cpp_tile_to_dict(ct) for ct in cpp_tiles], all_rib2_union
 
 
 def tile_field_domain(S, h_off_or_surf, V_mesh, F_mesh, field_res, domain_poly, layer_id, group_name, hard_obstacles_cpp=(), lower_tiles_cpp=()):
-    """Lay running-bond courses driven by Signed Heat field phi via C++20 `_mada_cpp.tile_field_domain_cpp`."""
+    """Lay running-bond courses driven by course field `phi` via C++20 `_mada_cpp.tile_field_domain_cpp`."""
     if isinstance(h_off_or_surf, _mada_cpp.SmoothOffsetGridCpp):
         surf = h_off_or_surf
     else:
         surf = _mada_cpp.SmoothOffsetGridCpp(S._cpp, float(h_off_or_surf))
 
-    cpp_field = field_res["_cpp"] if "_cpp" in field_res else _mada_cpp.evaluate_scalar_field_gradients(
+    cpp_field = field_res["_cpp"] if ("_cpp" in field_res and len(field_res["phi"]) == len(V_mesh)) else _mada_cpp.evaluate_scalar_field_gradients(
         np.ascontiguousarray(V_mesh, dtype=np.float64),
         np.ascontiguousarray(F_mesh, dtype=np.int32),
         np.ascontiguousarray(field_res["phi"], dtype=np.float64),
@@ -417,30 +549,24 @@ def audit_tiling(layers_dict, cpp_layers=None):
     return report
 
 
-def build_three_layer_tiling(M, log=print, top_mode="arm_guides"):
+def build_three_layer_tiling(M, log=print, top_mode="smooth_arch"):
     """Compute signed distance fields, stripes, and collision-free, hole-free three-layer masonry tiling in C++20.
 
-    By default (`top_mode='arm_guides'`), Layer 3 courses run parallel to the 4 outer free-edge arm chains
-    `TOP_GUIDES = [[7, 12, 20, 23], [27, 30], [45, 41, 37], [17, 9, 0]]` and meet along the crown medial spine seams,
-    matching the built MADA vault and `steps/09_stripes_on_top.jpg` & `13_tiles_all.jpg`.
+    By default (`top_mode='smooth_arch'`), Layer 3 uses a globally smooth, seam-free C2 unit-speed arch course field
+    starting flush from the straight West support wall (`x = 0`) across the opening-closed smooth shell `S`.
     """
     S = M["S"]
     X = M["X"]
     x_min, y_min = X.min(axis=0)
     x_max, y_max = X.max(axis=0)
     Omega_tiling = build_tiling_domain(M, foot_ext=0.145)
+    dom_polys_cpp = shapely_to_cpp_polys(Omega_tiling)
 
-    # 1. Course fields on the foot-extended carrier meshes
-    top_field = sd.compute_top_course_field(M, domain_poly=Omega_tiling, mode=top_mode)
-    patch_fields = sd.compute_patch_course_fields(M, Omega_tiling=Omega_tiling)
-
-    # 2. Layer 1: crosswise whole tiles along hierarchical rib chains
+    # 1. Layer 1: crosswise whole tiles along smooth hierarchical rib chains with symmetric mitres
     tiles_l1 = tile_ribs_layer1(M, Omega_tiling)
     cpp_l1 = [t["_cpp"] for t in tiles_l1]
 
-    dom_polys_cpp = shapely_to_cpp_polys(Omega_tiling)
-
-    # 3. Pre-clear smooth C2 offset surface for Layer 2 above Layer 1 (capped gentle mortar cushion inside Omega!)
+    # 2. Pre-clear smooth C2 offset surface for Layer 2 above Layer 1
     surf_l2 = _mada_cpp.SmoothOffsetGridCpp.build_cleared(
         S._cpp, float(OFFSET[2] + 0.0010), cpp_l1,
         float(x_min), float(x_max), float(y_min), float(y_max), 0.0058, dom_polys_cpp,
@@ -450,7 +576,8 @@ def build_three_layer_tiling(M, log=print, top_mode="arm_guides"):
     cpp_l2_all = [t["_cpp"] for t in tiles_l2_ribs]
     rib2_excl = rib2_footprint.buffer(JOINT + 0.0006, join_style=2)
 
-    tiles_l2_patches = []
+    # 3. Build exact clear infill domains `p_dom` between Layer 2 rib corridors, then solve one-way flush-start fields!
+    patch_domains = {}
     for f in sorted(M["patches"]):
         p = M["patches"][f]
         vs = [v for v in p["poly_idx"] if M["cls"][v] in "VS"]
@@ -460,13 +587,18 @@ def build_three_layer_tiling(M, log=print, top_mode="arm_guides"):
         geoms = [p_dom_raw] if p_dom_raw.geom_type == "Polygon" else [
             g for g in getattr(p_dom_raw, "geoms", []) if g.geom_type == "Polygon" and g.area > 0.0018
         ]
-        if not geoms:
-            continue
-        p_dom = geoms[0] if len(geoms) == 1 else shapely.MultiPolygon(geoms)
+        if geoms:
+            patch_domains[f] = geoms[0] if len(geoms) == 1 else shapely.MultiPolygon(geoms)
 
+    patch_fields = sd.compute_patch_course_fields(M, Omega_tiling=Omega_tiling, patch_domains=patch_domains)
+    patch_fields_vis = sd.compute_patch_course_fields(M)
+
+    tiles_l2_patches = []
+    for f in sorted(patch_domains):
+        p_dom = patch_domains[f]
         pf = patch_fields[f]
-        Vp_base = pf.get("V_carrier", p["V"])
-        Tp_base = pf.get("T_carrier", p["T"])
+        Vp_base = pf["V_carrier"]
+        Tp_base = pf["T_carrier"]
         Vp = np.asarray(surf_l2.offset_point(np.ascontiguousarray(Vp_base[:, :2], dtype=np.float64)))
         ptiles = tile_field_domain(
             S, surf_l2, Vp, Tp_base, pf, p_dom,
@@ -477,23 +609,24 @@ def build_three_layer_tiling(M, log=print, top_mode="arm_guides"):
 
     tiles_l2 = tiles_l2_ribs + tiles_l2_patches
 
-    # 4. Pre-clear smooth C2 offset surface for Layer 3 above Layer 2 (capped gentle mortar cushion inside Omega!)
+    # 4. Pre-clear smooth C2 offset surface for Layer 3 above Layer 2 & solve top course field
     surf_l3 = _mada_cpp.SmoothOffsetGridCpp.build_cleared(
-        S._cpp, float(OFFSET[3] + 0.0020), cpp_l2_all,
-        float(x_min), float(x_max), float(y_min), float(y_max), 0.0058, dom_polys_cpp,
+        S._cpp, float(OFFSET[3] + 0.0032), cpp_l2_all,
+        float(x_min), float(x_max), float(y_min), float(y_max), 0.0060, dom_polys_cpp,
     )
 
-    Vt_base = top_field.get("V_carrier", M["top_surface"]["V"])
-    Tt = top_field.get("T_carrier", M["top_surface"]["T"])
+    top_field = sd.compute_top_course_field(M, domain_poly=Omega_tiling, mode=top_mode)
+    Vt_base = top_field.get("V_tiling", top_field.get("V_carrier", M["top_surface"]["V"]))
+    Tt = top_field.get("T_tiling", top_field.get("T_carrier", M["top_surface"]["T"]))
+    phi_til = top_field.get("phi_tiling", top_field["phi"])
     Vt_xy = np.ascontiguousarray(Vt_base[:, :2], dtype=np.float64)
     Vt = np.asarray(surf_l3.offset_point(Vt_xy))
+
     if top_field.get("mode") == "arm_guides":
         tiles_l3 = []
         cpp_l3 = []
         arm_polys_list = list(top_field["arm_polys"])
         n_arms = len(arm_polys_list)
-        # Partition Layer 3 strictly along the C1-smooth Voronoi medial spine curves (inset by 0.5 * JOINT on each side,
-        # NEVER subtracting saw-toothed individual brick footprints -> zero shattered seam fragments and zero seam slits!)
         half_seam = 0.5 * (JOINT + 0.0020)
         for gi, (d_gi, arm_p) in enumerate(zip(top_field["D_arms"], arm_polys_list)):
             others = [arm_polys_list[j] for j in range(n_arms) if j != gi and not arm_polys_list[j].is_empty]
@@ -514,124 +647,122 @@ def build_three_layer_tiling(M, log=print, top_mode="arm_guides"):
             )
             tiles_l3.extend(arm_cts)
             cpp_l3.extend(t["_cpp"] for t in arm_cts)
-
-        # Post-pass Voronoi-seam & saddle-crease closer (matching `fill_holes` / `seam` course of built MADA vault):
-        # fills any residual pocket > 4.5 cm^2 along medial junctions or node 91 while guaranteeing >= 5.0 mm 3D GJK clearance!
-        if tiles_l3:
-            l2_centers = np.array([t["center"] for t in tiles_l2])
-            l2_tree = cKDTree(l2_centers)
-            f_centers_2d = (Vt[Tt[:, 0], :2] + Vt[Tt[:, 1], :2] + Vt[Tt[:, 2], :2]) / 3.0
-            f_tree = cKDTree(f_centers_2d)
-            G_top = top_field["G"]
-
-            for _pass_fill in range(2):
-                fps_l3 = [
-                    Polygon(t["verts"][:, :2]).convex_hull.buffer(JOINT + 0.0012, join_style=2)
-                    for t in tiles_l3
-                ]
-                rem_raw = Omega_tiling.difference(shapely.union_all(fps_l3)).buffer(0)
-                hole_polys = [rem_raw] if rem_raw.geom_type == "Polygon" else [
-                    g for g in getattr(rem_raw, "geoms", []) if g.geom_type == "Polygon"
-                ]
-                hole_polys = [g for g in hole_polys if g.area > 0.00045]
-                if not hole_polys:
-                    break
-
-                l3_centers = np.array([t["center"] for t in tiles_l3])
-                l3_tree = cKDTree(l3_centers)
-
-                for hp in sorted(hole_polys, key=lambda g: -g.area):
-                    cx, cy = float(hp.centroid.x), float(hp.centroid.y)
-                    _, fi_near = f_tree.query([cx, cy])
-                    gf = G_top[int(fi_near)]
-                    pt0 = np.asarray(surf_l3.offset_point(np.array([[cx, cy]], dtype=np.float64)))[0]
-                    ez0 = np.asarray(surf_l3.offset_normal(np.array([[cx, cy]], dtype=np.float64)))[0]
-                    ez0 /= max(float(np.linalg.norm(ez0)), 1e-12)
-                    t_dir = np.cross(ez0, gf)
-                    if np.linalg.norm(t_dir) < 1e-8:
-                        t_dir = np.array([1.0, 0.0, -ez0[0] / max(ez0[2], 1e-6)])
-                    ex0 = t_dir / float(np.linalg.norm(t_dir))
-                    ey0 = np.cross(ez0, ex0)
-                    ey0 /= max(float(np.linalg.norm(ey0)), 1e-12)
-
-                    # Cover pocket with 1 or more courses if pocket spans > 1 brick
-                    c2_hp = np.asarray(hp.exterior.coords[:-1], dtype=np.float64) - np.array([[cx, cy]])
-                    J2 = np.column_stack([ex0[:2], ey0[:2]])
-                    if abs(float(np.linalg.det(J2))) < 1e-8:
-                        continue
-                    uv_hp = np.linalg.solve(J2, c2_hp.T).T
-                    u_span = float(uv_hp[:, 0].max() - uv_hp[:, 0].min())
-                    v_span = float(uv_hp[:, 1].max() - uv_hp[:, 1].min())
-                    us = [0.0] if u_span <= TILE_L else list(
-                        np.arange(float(uv_hp[:, 0].min()) + 0.45 * TILE_L, float(uv_hp[:, 0].max()) + 0.45 * TILE_L, TILE_L + JOINT)
-                    )
-                    vs = [0.0] if v_span <= TILE_W else list(
-                        np.arange(float(uv_hp[:, 1].min()) + 0.45 * TILE_W, float(uv_hp[:, 1].max()) + 0.45 * TILE_W, TILE_W + JOINT)
-                    )
-                    for vc in vs:
-                        for uc in us:
-                            xy_c = np.array([[cx, cy]]) + uc * ex0[:2] + vc * ey0[:2]
-                            c_b = np.asarray(surf_l3.offset_point(xy_c))[0]
-                            ez_b = np.asarray(surf_l3.offset_normal(xy_c))[0]
-                            ez_b /= max(float(np.linalg.norm(ez_b)), 1e-12)
-                            ex_b = ex0 - float(np.dot(ex0, ez_b)) * ez_b
-                            ex_b /= max(float(np.linalg.norm(ex_b)), 1e-12)
-                            ey_b = np.cross(ez_b, ex_b)
-                            ey_b /= max(float(np.linalg.norm(ey_b)), 1e-12)
-
-                            accepted_ct = None
-                            for inset_try in (0.0, -0.0015, -0.0030):
-                                hp_try = hp if inset_try == 0.0 else hp.buffer(inset_try, join_style=2)
-                                if hp_try.is_empty or hp_try.area < 0.00040:
-                                    break
-                                p_cpp = shapely_to_cpp_polys(hp_try)
-                                cands_0 = _mada_cpp.make_tile_cpp(c_b, ex_b, ey_b, ez_b, p_cpp, float(TILE_L), float(TILE_W), float(TILE_T), 0.035, True)
-                                if not cands_0:
-                                    continue
-                                ct = cands_0[0]
-                                # Seat above Layer 2 if needed
-                                near_l2 = l2_tree.query_ball_point(np.asarray(ct.center), float(ct.radius) + 0.10)
-                                d_l2 = min((float(_mada_cpp.tile_distance_3d(ct, cpp_l2_all[i])) for i in near_l2), default=1.0)
-                                if d_l2 < 0.0052:
-                                    lo_z, hi_z = 0.0, 0.048
-                                    best_ct = None
-                                    for _ in range(9):
-                                        mz = 0.5 * (lo_z + hi_z)
-                                        cs_m = _mada_cpp.make_tile_cpp(c_b + mz * ez_b, ex_b, ey_b, ez_b, p_cpp, float(TILE_L), float(TILE_W), float(TILE_T), 0.035, True)
-                                        if cs_m:
-                                            dm = min((float(_mada_cpp.tile_distance_3d(cs_m[0], cpp_l2_all[i])) for i in near_l2), default=1.0)
-                                            if dm >= 0.0053:
-                                                best_ct = cs_m[0]
-                                                hi_z = mz
-                                            else:
-                                                lo_z = mz
-                                        else:
-                                            lo_z = mz
-                                    if best_ct is None:
-                                        continue
-                                    ct = best_ct
-
-                                # Check 3D GJK >= 5.0 mm against all placed Layer 3 tiles
-                                near_l3 = l3_tree.query_ball_point(np.asarray(ct.center), float(ct.radius) + 0.12)
-                                d_l3 = min((float(_mada_cpp.tile_distance_3d(ct, cpp_l3[i])) for i in near_l3), default=1.0)
-                                if d_l3 >= 0.00505:
-                                    accepted_ct = ct
-                                    break
-
-                            if accepted_ct is not None:
-                                accepted_ct.layer = 3
-                                accepted_ct.group = "top_seam_closer"
-                                td = cpp_tile_to_dict(accepted_ct)
-                                tiles_l3.append(td)
-                                cpp_l3.append(accepted_ct)
-                                l3_centers = np.vstack([l3_centers, np.asarray(accepted_ct.center)[None, :]])
-                                l3_tree = cKDTree(l3_centers)
     else:
         tiles_l3 = tile_field_domain(
-            S, surf_l3, Vt, Tt, top_field, Omega_tiling,
+            S, surf_l3, Vt, Tt, {"phi": phi_til}, Omega_tiling,
             layer_id=3, group_name="top_shell", hard_obstacles_cpp=(), lower_tiles_cpp=cpp_l2_all,
         )
         cpp_l3 = [t["_cpp"] for t in tiles_l3]
+
+    # Course-aligned residual pocket closer on Layer 3: closes any small oblique-leg or node-91 saddle triangle > 4.0 cm^2
+    # flush to Omega_tiling while strictly enforcing >= 5.05 mm 3D GJK clearance against Layer 2 and Layer 3!
+    if tiles_l3:
+        l2_centers = np.array([t["center"] for t in tiles_l2])
+        l2_tree = cKDTree(l2_centers)
+        V_vis_t = top_field["V_carrier"]
+        T_vis_t = top_field["T_carrier"]
+        f_centers_2d = (V_vis_t[T_vis_t[:, 0], :2] + V_vis_t[T_vis_t[:, 1], :2] + V_vis_t[T_vis_t[:, 2], :2]) / 3.0
+        f_tree = cKDTree(f_centers_2d)
+        G_top = top_field["G"]
+
+        for _pass_fill in range(2):
+            fps_l3 = [
+                Polygon(t["verts"][:, :2]).convex_hull.buffer(JOINT + 0.0010, join_style=2)
+                for t in tiles_l3
+            ]
+            rem_raw = Omega_tiling.difference(shapely.union_all(fps_l3)).buffer(0)
+            hole_polys = [rem_raw] if rem_raw.geom_type == "Polygon" else [
+                g for g in getattr(rem_raw, "geoms", []) if g.geom_type == "Polygon"
+            ]
+            hole_polys = [g for g in hole_polys if g.area > 0.00038]
+            if not hole_polys:
+                break
+
+            l3_centers = np.array([t["center"] for t in tiles_l3])
+            l3_tree = cKDTree(l3_centers)
+
+            for hp in sorted(hole_polys, key=lambda g: -g.area):
+                cx, cy = float(hp.centroid.x), float(hp.centroid.y)
+                _, fi_near = f_tree.query([cx, cy])
+                gf = G_top[int(fi_near)]
+                ez0 = np.asarray(surf_l3.offset_normal(np.array([[cx, cy]], dtype=np.float64)))[0]
+                ez0 /= max(float(np.linalg.norm(ez0)), 1e-12)
+                t_dir = np.cross(ez0, gf)
+                if np.linalg.norm(t_dir) < 1e-8:
+                    t_dir = np.array([0.0, 1.0, -ez0[1] / max(ez0[2], 1e-6)])
+                ex0 = t_dir / float(np.linalg.norm(t_dir))
+                ey0 = np.cross(ez0, ex0)
+                ey0 /= max(float(np.linalg.norm(ey0)), 1e-12)
+
+                c2_hp = np.asarray(hp.exterior.coords[:-1], dtype=np.float64) - np.array([[cx, cy]])
+                J2 = np.column_stack([ex0[:2], ey0[:2]])
+                if abs(float(np.linalg.det(J2))) < 1e-8:
+                    continue
+                uv_hp = np.linalg.solve(J2, c2_hp.T).T
+                u_span = float(uv_hp[:, 0].max() - uv_hp[:, 0].min())
+                v_span = float(uv_hp[:, 1].max() - uv_hp[:, 1].min())
+                us = [0.0] if u_span <= TILE_L else list(
+                    np.arange(float(uv_hp[:, 0].min()) + 0.45 * TILE_L, float(uv_hp[:, 0].max()) + 0.45 * TILE_L, TILE_L + JOINT)
+                )
+                vs = [0.0] if v_span <= TILE_W else list(
+                    np.arange(float(uv_hp[:, 1].min()) + 0.45 * TILE_W, float(uv_hp[:, 1].max()) + 0.45 * TILE_W, TILE_W + JOINT)
+                )
+                for vc in vs:
+                    for uc in us:
+                        xy_c = np.array([[cx, cy]]) + uc * ex0[:2] + vc * ey0[:2]
+                        c_b = np.asarray(surf_l3.offset_point(xy_c))[0]
+                        ez_b = np.asarray(surf_l3.offset_normal(xy_c))[0]
+                        ez_b /= max(float(np.linalg.norm(ez_b)), 1e-12)
+                        ex_b = ex0 - float(np.dot(ex0, ez_b)) * ez_b
+                        ex_b /= max(float(np.linalg.norm(ex_b)), 1e-12)
+                        ey_b = np.cross(ez_b, ex_b)
+                        ey_b /= max(float(np.linalg.norm(ey_b)), 1e-12)
+
+                        accepted_ct = None
+                        for inset_try in (0.0, -0.0012, -0.0024):
+                            hp_try = hp if inset_try == 0.0 else hp.buffer(inset_try, join_style=2)
+                            if hp_try.is_empty or hp_try.area < 0.00032:
+                                break
+                            p_cpp = shapely_to_cpp_polys(hp_try)
+                            cands_0 = _mada_cpp.make_tile_cpp(c_b, ex_b, ey_b, ez_b, p_cpp, float(TILE_L), float(TILE_W), float(TILE_T), 0.012, True)
+                            if not cands_0:
+                                continue
+                            ct = cands_0[0]
+                            near_l2 = l2_tree.query_ball_point(np.asarray(ct.center), float(ct.radius) + 0.10)
+                            d_l2 = min((float(_mada_cpp.tile_distance_3d(ct, cpp_l2_all[i])) for i in near_l2), default=1.0)
+                            if d_l2 < 0.0053:
+                                lo_z, hi_z = 0.0, 0.048
+                                best_ct = None
+                                for _ in range(9):
+                                    mz = 0.5 * (lo_z + hi_z)
+                                    cs_m = _mada_cpp.make_tile_cpp(c_b + mz * ez_b, ex_b, ey_b, ez_b, p_cpp, float(TILE_L), float(TILE_W), float(TILE_T), 0.012, True)
+                                    if cs_m:
+                                        dm = min((float(_mada_cpp.tile_distance_3d(cs_m[0], cpp_l2_all[i])) for i in near_l2), default=1.0)
+                                        if dm >= 0.0054:
+                                            best_ct = cs_m[0]
+                                            hi_z = mz
+                                        else:
+                                            lo_z = mz
+                                    else:
+                                        lo_z = mz
+                                if best_ct is None:
+                                    continue
+                                ct = best_ct
+
+                            near_l3 = l3_tree.query_ball_point(np.asarray(ct.center), float(ct.radius) + 0.12)
+                            d_l3 = min((float(_mada_cpp.tile_distance_3d(ct, cpp_l3[i])) for i in near_l3), default=1.0)
+                            if d_l3 >= 0.00505:
+                                accepted_ct = ct
+                                break
+
+                        if accepted_ct is not None:
+                            accepted_ct.layer = 3
+                            accepted_ct.group = "top_shell"
+                            td = cpp_tile_to_dict(accepted_ct)
+                            tiles_l3.append(td)
+                            cpp_l3.append(accepted_ct)
+                            l3_centers = np.vstack([l3_centers, np.asarray(accepted_ct.center)[None, :]])
+                            l3_tree = cKDTree(l3_centers)
 
     # 5. Seat masonite falsework profiles cleanly under Layer 1 rib tiles
     adjust_falsework_under_tiles(M, tiles_l1)
@@ -657,7 +788,8 @@ def build_three_layer_tiling(M, log=print, top_mode="arm_guides"):
     return dict(
         layers=layers,
         top_field=top_field,
-        patch_fields=patch_fields,
+        patch_fields=patch_fields_vis,
+        patch_fields_tiling=patch_fields,
         Omega_tiling=Omega_tiling,
         audit=audit,
     )
