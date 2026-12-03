@@ -513,6 +513,44 @@ def s08_vault(builder: str):
 SLIDE08 = [(0, "s08_vault:build_funicular_pavilion"), (1, "s08_vault:build_herringbone_dome")]
 
 
+def render_slide08_dome_field() -> str:
+    """Column b of the herringbone dome: its rim-distance field with the four bands, the rim and the oculus in red."""
+    import matplotlib
+    from compas.colors import Color
+    from compas.datastructures import Mesh
+    from compas.geometry import Polyline
+    sys.path.insert(0, os.path.join(HERE, "..", "..", "tools", "tiling", "mada"))
+    import catalan_nurbs as cn
+
+    vault = cn.build_herringbone_dome()
+    V, F = np.asarray(vault["meshes"][0].V), np.asarray(vault["meshes"][0].F, dtype=int)
+    rad = np.linalg.norm(V[:, :2], axis=1)
+    phi = (rad.max() - rad) / (rad.max() - rad.min())
+    pos, tgt = G.fit_camera_ortho_fixed(V.min(axis=0), V.max(axis=0), -40.0, 35.0, 2380, 1860, margin=0.92)
+    vw = G.make_ortho_viewer(pos, tgt)
+    cmap = matplotlib.colormaps["viridis"]
+    vw.scene.add(Mesh.from_vertices_and_faces(V.tolist(), F.tolist()), vertexcolor={i: Color(*cmap(float(phi[i]))[:3]) for i in range(len(V))},
+                 use_vertexcolors=True, show_lines=False)
+    # on the surface (plan / 2.4 m is its uv): iso-lines of the field, then in red the rim, the oculus and the four bands
+    srf = vault["surfs"][0]
+
+    def on_surface(xy):
+        return np.asarray(srf.eval_offset_points(np.ascontiguousarray(xy / 2.4, dtype=np.float64), 0.0)) + np.array([0.0, 0.0, 0.012])
+
+    t = np.linspace(0.0, 2.0 * np.pi, 361)
+    for r in np.arange(rad.min() + 0.15, rad.max(), 0.15):
+        vw.scene.add(Polyline(on_surface(np.column_stack([r * np.cos(t), r * np.sin(t)])).tolist()), linecolor=Color(0.08, 0.08, 0.08), linewidth=1.2)
+    for r in (rad.max() - 0.005, rad.min() + 0.005):
+        vw.scene.add(Polyline(on_surface(np.column_stack([r * np.cos(t), r * np.sin(t)])).tolist()), linecolor=Color(0.90, 0.12, 0.12), linewidth=4.0)
+    rr = np.linspace(rad.min(), rad.max(), 80)
+    for m in range(4):
+        vw.scene.add(Polyline(on_surface(np.column_stack([rr * np.cos(m * np.pi / 2), rr * np.sin(m * np.pi / 2)])).tolist()),
+                     linecolor=Color(0.90, 0.12, 0.12), linewidth=3.0)
+    png = os.path.join(WORK, "s08_dome_field.png")
+    G.grab_fbo(vw, png, 2380, 1860)
+    return png
+
+
 def build_slide08() -> None:
     render_all([name for _, name in SLIDE08])
     src = os.environ.get("SLIDE08_SRC", os.path.join(G.OUT_CATALAN, "08_freeform_domes_abc.jpg"))
@@ -527,6 +565,10 @@ def build_slide08() -> None:
         box = G.column_crop_boxes([[meta["png"]]], pad=6)[0]
         G.paste_fit(cv, meta["png"], box, (x0, iy0 + 30, x1 - x0, iy1 - iy0 - 60))
     dr.text((x0 + 8, 82), "c) Flat 280 × 140 × 15 mm tiles, layer 1", fill=G.RGB_TEXT_BLUE, font=font(44, True), anchor="ls")
+    # column b of the dome follows its four bands
+    field = render_slide08_dome_field()
+    dr.rectangle((1556, 1100, 2660, 2070), fill=(255, 255, 255))
+    G.paste_fit(cv, field, G.column_crop_boxes([[field]], pad=6)[0], (1575, rows[1][0] + 30, 1065, rows[1][1] - rows[1][0] - 60))
     dr.rectangle((0, 2089, W, H), fill=(255, 255, 255))
     f_leg = font(30, False)
     cx = 64
