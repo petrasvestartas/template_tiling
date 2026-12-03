@@ -1,0 +1,293 @@
+"""Static slides of the Catalan tile vaulting deck, every border made the same way.
+
+Each tiling is laid on its surface grown past the outline (``interpolating_surface`` of the preset sampled with a
+margin, no boundary planes), so the courses run over the edge; then ``cut_at_outline`` cuts every brick that
+crosses the outline exactly at it. Interior bricks are never cut, every piece at the border is kept.
+
+Usage:
+    xvfb-run -a python examples/gifs/catalan_slides.py --slide 16
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import os
+import subprocess
+import sys
+
+import numpy as np
+from PIL import Image, ImageDraw
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+sys.path.insert(0, os.path.join(HERE, "..", "..", "tools", "tiling"))
+
+import generate_parameter_gifs as G  # noqa: E402
+
+WORK = G.WORK_DIR
+FONT_DIR = os.environ.get("CATALAN_FONTS", "")
+W, H = 3840, 2160
+COLS = [(78, 1268), (1324, 2514), (2570, 3760)]
+
+
+def font(size: int, bold: bool):
+    from PIL import ImageFont
+
+    name = "OpenSans-SemiBold.woff" if bold else "OpenSans-Regular.woff"
+    path = os.path.join(FONT_DIR, name)
+    if FONT_DIR and os.path.exists(path):
+        return ImageFont.truetype(path, size)
+    return G.load_font(size, bold)
+
+
+# ============================================================================
+# Flat tiles 140 x 65 x 20 mm, 6 mm joints, laid past the outline and cut at it
+# ============================================================================
+L, WD, T, J = 0.140, 0.065, 0.020, 0.006
+
+
+def meshes(solids: list[dict]):
+    from compas.datastructures import Mesh
+
+    return [Mesh.from_vertices_and_faces(s["vertices"], s["faces"]) for s in solids]
+
+
+def groups_of(solids: list[dict], key=lambda s: s["course"] % 2, layer_rgb=None):
+    whole_a = [s for s in solids if not s["cut"] and key(s) == 0]
+    whole_b = [s for s in solids if not s["cut"] and key(s) == 1]
+    cut_ = [s for s in solids if s["cut"]]
+    return [(meshes(whole_a), G.RGB_A), (meshes(whole_b), G.RGB_B), (meshes(cut_), G.RGB_CUT)]
+
+
+def grid(fn, x0, x1, y0, y1, n=361):
+    from stereotomy.flat_tiles import GridSurface
+
+    def f(u, v):
+        x = x0 + (x1 - x0) * u
+        y = y0 + (y1 - y0) * v
+        return np.stack([x, y, fn(x, y)], axis=-1)
+
+    return GridSurface.from_function(f, n, n)
+
+
+def rect(hx, hy):
+    from shapely.geometry import box
+
+    return box(-hx, -hy, hx, hy)
+
+
+def s16_hypar():
+    from stereotomy.flat_tiles import CourseChart, cut_at_outline, herringbone, lay
+
+    srf = grid(lambda x, y: 0.75 + 0.20 * (x * x - y * y), -1.9, 1.9, -1.9, 1.9)
+    chart = CourseChart(srf)
+    tiles = lay(chart, herringbone(chart, L, WD, J), T)
+    solids = cut_at_outline(tiles, rect(1.4, 1.4))
+    return groups_of(solids, key=lambda s: 0 if s["kind"] == "A" else 1), len(solids), ([-1.45, -1.45, 0.3], [1.45, 1.45, 1.2]), -40.0, 38.0
+
+
+def floor_plane(z: float = 0.0):
+    return ((0.0, 0.0, z), (0.0, 0.0, -1.0))
+
+
+def s16_sail():
+    from stereotomy.flat_tiles import CourseChart, cut_at_outline, lay, running_bond
+
+    a, b, h = 1.6, 1.4, 1.1
+    r = (a * a + b * b + h * h) / (2.0 * h)
+    srf = grid(lambda x, y: h - r + np.sqrt(np.maximum(r * r - x * x - y * y, 0.0)), -2.05, 2.05, -1.85, 1.85)
+    chart = CourseChart(srf)
+    tiles = lay(chart, running_bond(chart, L, WD, J), T)
+    solids = cut_at_outline(tiles, rect(a, b), [floor_plane()])
+    return groups_of(solids), len(solids), ([-1.65, -1.45, 0.0], [1.65, 1.45, 1.15]), -42.0, 34.0
+
+
+def barrel_grid(span, rise, depth, along_axis=True, grow=0.35):
+    from stereotomy.flat_tiles import GridSurface
+
+    half = 0.5 * span
+    r = (half * half + rise * rise) / (2.0 * rise)
+    th_max = np.arcsin(half / r) + grow / r
+    y_max = 0.5 * depth + grow
+
+    def f(u, v):
+        if along_axis:
+            y, th = -y_max + 2 * y_max * u, -th_max + 2 * th_max * v
+        else:
+            th, y = -th_max + 2 * th_max * u, -y_max + 2 * y_max * v
+        return np.stack([r * np.sin(th), y, rise - r + r * np.cos(th)], axis=-1)
+
+    return GridSurface.from_function(f, 361, 361)
+
+
+def s16_barrel():
+    from stereotomy.flat_tiles import CourseChart, cut_at_outline, lay, running_bond
+
+    chart = CourseChart(barrel_grid(2.555, 0.83, 2.86))
+    tiles = lay(chart, running_bond(chart, L, WD, J), T)
+    solids = cut_at_outline(tiles, rect(5.0, 1.43), [floor_plane()])
+    return groups_of(solids), len(solids), ([-1.35, -1.5, 0.0], [1.35, 1.5, 0.9]), -32.0, 30.0
+
+
+def s16_two_layers():
+    from stereotomy.flat_tiles import CourseChart, cut_at_outline, lay, running_bond
+
+    c1 = CourseChart(barrel_grid(2.555, 0.83, 2.86, along_axis=True))
+    c2 = CourseChart(barrel_grid(2.555, 0.83, 2.86, along_axis=False))
+    t1 = lay(c1, running_bond(c1, L, WD, J), T, layer=0)
+    t2 = lay(c2, running_bond(c2, L, WD, J), T, layer=1, lift=T + J)
+    s1 = cut_at_outline(t1, rect(5.0, 1.43), [floor_plane()])
+    s2 = cut_at_outline(t2, rect(5.0, 1.43), [floor_plane()])
+    # layer 2 stops 3 courses short of the front so the base wythe shows
+    s2 = [s for s in s2 if np.mean([v[1] for v in s["vertices"]]) < 0.95]
+    groups = [(meshes(s1), G.RGB_MONO)] + groups_of(s2)
+    return groups, len(s1) + len(s2), ([-1.35, -1.5, 0.0], [1.35, 1.5, 0.9]), -32.0, 30.0
+
+
+def s16_groin():
+    from shapely.geometry import MultiPolygon, Polygon
+    from stereotomy.flat_tiles import CourseChart, GridSurface, cut_at_outline, lay, running_bond
+
+    a, rise = 1.8, 1.4
+    r = (a * a + rise * rise) / (2.0 * rise)
+    th_max = np.arcsin(a / r) + 0.25 / r
+    solids = []
+    for swap in (False, True):
+        def f(u, v, swap=swap):
+            x = -2.1 + 4.2 * u
+            th = -th_max + 2 * th_max * v
+            y, z = r * np.sin(th), rise - r + r * np.cos(th)
+            return np.stack([y, x, z] if swap else [x, y, z], axis=-1)
+
+        chart = CourseChart(GridSurface.from_function(f, 361, 361))
+        tiles = lay(chart, running_bond(chart, L, WD, J), T)
+        tri = [Polygon([(0, 0), (a, -a), (a, a)]), Polygon([(0, 0), (-a, a), (-a, -a)])]
+        if swap:
+            tri = [Polygon([(y, x) for x, y in t.exterior.coords]) for t in tri]
+        solids += cut_at_outline(tiles, MultiPolygon(tri), [floor_plane()])
+    return groups_of(solids), len(solids), ([-1.85, -1.85, 0.0], [1.85, 1.85, 1.45]), -36.0, 34.0
+
+
+def s16_rings():
+    from stereotomy.flat_tiles import Tile, cut_at_outline
+
+    radius, zc, top = 2.4, -0.6, np.radians(80.0)
+    lo = np.arcsin(zc / radius * -1.0) - 0.06
+    pitch = WD + J
+    tiles = []
+    k = 0
+    phi = lo
+    while phi + pitch / radius < top:
+        pm = phi + 0.5 * pitch / radius
+        rr = radius * np.cos(pm)
+        circ = 2 * np.pi * rr
+        m = int(np.floor(circ / (L + J)))
+        rest = circ - m * (L + J)
+        start = 0.5 * (L + J) * (k % 2) / rr + 1.3 * k
+        units = [L] * m + ([rest - J] if rest - J > 0.004 else [])
+        t = start
+        for ln in units:
+            tc = t + 0.5 * (ln + J) / rr
+            d = np.array([np.cos(pm) * np.cos(tc), np.cos(pm) * np.sin(tc), np.sin(pm)])
+            east = np.array([-np.sin(tc), np.cos(tc), 0.0])
+            c = np.array([0.0, 0.0, zc]) + radius * d
+            tiles.append(Tile(c, east, np.cross(d, east), d, ln, WD, T, "A" if ln == L else "C", k))
+            t += (ln + J) / rr
+        phi += pitch / radius
+        k += 1
+    solids = cut_at_outline(tiles, None, [floor_plane()])
+    for s in solids:
+        s["cut"] = s["cut"] or s["kind"] == "C"
+    return groups_of(solids), len(solids), ([-2.4, -2.4, 0.0], [2.4, 2.4, 1.8]), -40.0, 30.0
+
+
+SLIDE16 = [
+    ("s16_sail", "1. Sail Vault — Running Bond ({n} tiles)"),
+    ("s16_barrel", "2. Barrel Vault — Running Bond ({n} tiles)"),
+    ("s16_hypar", "3. Hypar Saddle — Herringbone ({n} tiles)"),
+    ("s16_two_layers", "4. Barrel Vault — Two Crossed Layers ({n} tiles)"),
+    ("s16_groin", "5. Groin Vault — Mitred Groins ({n} tiles)"),
+    ("s16_rings", "6. Dome — Closed Rings ({n} tiles)"),
+]
+
+
+# ============================================================================
+# Rendering and composition
+# ============================================================================
+def render_panel(name: str, w: int = 2380, h: int = 1860) -> None:
+    groups, n, bbox, az, el = globals()[name]()
+    pos, tgt = G.fit_camera_ortho_fixed(bbox[0], bbox[1], az, el, w, h, margin=0.92)
+    vw = G.make_ortho_viewer(pos, tgt)
+    for meshes, rgb in groups:
+        G.add_sharp_bricks(vw, meshes, rgb, linewidth=1.6)
+    png = os.path.join(WORK, f"{name}.png")
+    with open(os.path.join(WORK, f"{name}.json"), "w") as fh:
+        json.dump({"png": png, "n": n}, fh)
+    G.grab_fbo(vw, png, w, h)
+
+
+def render_all(names: list[str]) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    def one(name: str) -> None:
+        subprocess.check_call([sys.executable, os.path.abspath(__file__), "--panel", name])
+
+    with ThreadPoolExecutor(max_workers=3) as ex:
+        list(ex.map(one, names))
+
+
+def compose_grid(panels: list[tuple[str, str]], legend: list[tuple[tuple[int, int, int], str]], out: str) -> None:
+    cv = Image.new("RGB", (W, H), (255, 255, 255))
+    dr = ImageDraw.Draw(cv)
+    f_title = font(44, True)
+    f_leg = font(30, False)
+    rows = [(53, 100, 112, 1060), (1084, 1131, 1143, 2070)]
+    for k, (name, title) in enumerate(panels):
+        meta = json.load(open(os.path.join(WORK, f"{name}.json")))
+        x0, x1 = COLS[k % 3]
+        ty, ry, iy0, iy1 = rows[k // 3]
+        dr.text((x0 + 4, ty - 12), title.format(n=f"{meta['n']:,}"), fill=G.RGB_TEXT_BLUE, font=f_title)
+        dr.line([(x0, ry), (x1, ry)], fill=G.RGB_RULE_BLUE, width=3)
+        box = G.column_crop_boxes([[meta["png"]]], pad=6)[0]
+        G.paste_fit(cv, meta["png"], box, (x0, iy0 + 20, x1 - x0, iy1 - iy0 - 40))
+    dr.line([(78, 2083), (3760, 2083)], fill=G.RGB_RULE_BLUE, width=3)
+    cx = 80
+    for rgb, txt in legend:
+        dr.rectangle((cx, 2106, cx + 30, 2136), fill=rgb, outline=(36, 26, 20), width=2)
+        dr.text((cx + 42, 2100), txt, fill=G.RGB_TEXT_BLUE, font=f_leg)
+        cx += int(dr.textlength(txt, font=f_leg)) + 100
+    cv.save(out, quality=92)
+
+
+def build_slide16() -> None:
+    names = [n for n, _ in SLIDE16]
+    render_all(names)
+    compose_grid(
+        SLIDE16,
+        [
+            (G.RGB_A, "Whole tiles, course A"),
+            (G.RGB_B, "Whole tiles, course B"),
+            (G.RGB_CUT, "Tiles cut at the outline, a groin or a ring closer"),
+            (G.RGB_MONO, "First layer"),
+        ],
+        os.path.join(G.OUT_CATALAN, "16_stereotomy_cpp_family.jpg"),
+    )
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--slide", default="")
+    ap.add_argument("--panel", default="")
+    ap.add_argument("--compose-only", action="store_true")
+    args = ap.parse_args()
+    if args.panel:
+        render_panel(args.panel)
+        return
+    if args.slide == "16":
+        build_slide16()
+
+
+if __name__ == "__main__":
+    main()

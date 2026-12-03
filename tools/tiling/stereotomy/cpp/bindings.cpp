@@ -407,7 +407,7 @@ nb::dict run_polibrick_on_patches(
                 z_centered
             );
             if (!patch.boundary_planes.empty()) {
-                lb = Cutter::cut_borders(lb, patch.boundary_planes, border_inset, std::min(min_vol_ratio, 0.08));
+                lb = Cutter::cut_borders(lb, patch.boundary_planes, border_inset, 0.0);
             }
             patch_bricks.insert(patch_bricks.end(), lb.begin(), lb.end());
         }
@@ -546,7 +546,7 @@ nb::dict run_brick_pattern_on_patch(
     }
 
     if (!patch.boundary_planes.empty()) {
-        bricks = Cutter::cut_borders(bricks, patch.boundary_planes, border_inset, std::min(min_vol_ratio, 0.09));
+        bricks = Cutter::cut_borders(bricks, patch.boundary_planes, border_inset, 0.0);
         rep.placed = static_cast<int>(bricks.size());
         rep.remaining_collisions = count_collisions_rtree(bricks, true);
     }
@@ -858,7 +858,7 @@ NB_MODULE(_stereotomy_cpp, m) {
         auto clipped = Cutter::cut_borders(bricks, planes, border_inset, min_volume_ratio);
         return serialize_bricks(clipped);
     },
-    "bricks"_a, "boundary_planes"_a, "border_inset"_a = 0.0, "min_volume_ratio"_a = 0.08,
+    "bricks"_a, "boundary_planes"_a, "border_inset"_a = 0.0, "min_volume_ratio"_a = 0.0,
     "Clip bricks against boundary half-space planes (PoliBrick Cutter).");
 
     m.def("count_collisions", [](

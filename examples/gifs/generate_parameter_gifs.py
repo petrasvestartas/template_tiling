@@ -31,7 +31,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.abspath(os.path.join(HERE, "..", ".."))
 TOOLS_TILING = os.path.join(REPO, "tools", "tiling")
 MADA_DIR = os.path.join(TOOLS_TILING, "mada")
-OUT_CATALAN = "/home/pv/brg/code_teaching/Teaching/CAS/website/presentations/tna/catalan"
+OUT_CATALAN = os.environ.get("CATALAN_OUT", "/home/pv/brg/code_teaching/Teaching/CAS/website/presentations/tna/catalan")
 WORK_DIR = os.environ.get(
     "GIF_WORK_DIR",
     "/home/pv/.gemini/antigravity-cli/brain/05b95de0-7bb1-4226-b574-bcc0fa08742e/scratch/gif_frames",

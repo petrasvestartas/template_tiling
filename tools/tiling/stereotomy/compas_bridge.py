@@ -690,7 +690,7 @@ def cut_bricks(
     planes: Sequence[Any],
     *,
     inset: float = 0.0,
-    min_volume_ratio: float = 0.08,
+    min_volume_ratio: float = 0.0,
 ) -> list[Mesh]:
     """Clip COMPAS brick meshes against 3D boundary half-space planes (PoliBrick ``Cutter``).
 
