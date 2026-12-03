@@ -11,10 +11,15 @@ unknown (q = exp(u), compression only), started from the published q, and a damp
 - a penalty when a node comes closer than 10 % of the thickness to the intrados or the extrados;
 - a penalty when a node leaves the plan of the stones (closer than 4 cm to their edge), so the arches along the open
   edges run in the edge stones and not beside them; the supports are first moved the few centimetres onto the stones;
+- the same two penalties at the middle of every edge along an open edge: such an edge is a straight chord of a curved
+  stone edge, so with only its two nodes inside, its middle would cut across the opening or dip under the intrados;
+- a penalty when an edge gets shorter in plan than half its published length, so the pattern does not collapse (without
+  it the fit pulls whole fans of nodes together at the touchdowns, down to edges of a few millimetres);
 - a pull of every node to its place in the plan, so the pattern stays the published one. The plan is the published
   one corrected to the stones: in plan the stones as built do not follow the published form diagram everywhere (their
   edge lies 13 cm outside it on average and the two openings are up to 0.5 m larger), so every node of an open edge
-  is first put on the edge of the stones, 5 cm in, and the other nodes are carried along smoothly; the pull is ten
+  (the three arches and the two openings) is first put on the edge of the stones, 5 cm in and further where its edges
+  would cut the corner, and the other nodes are carried along smoothly; the pull is twenty
   times stronger on the open edges, so the arches follow the edge stones.
 - a pull of every force density to the published one times a single scale, so the forces stay those of Fig. 5 where
   the stones allow it (REG; step 6 compares weaker and stronger pulls). The pull grows with the published force of
@@ -44,7 +49,7 @@ from scipy.sparse.linalg import splu
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ITERATIONS = globals().get("ITERATIONS", 50)
-PLAN = 0.3                                            # weight of the pull to the corrected plan, against 1 for height
+PLAN = globals().get("PLAN", 0.3)                                            # weight of the pull to the corrected plan, against 1 for height
 EDGE = 0.05                                           # m, the open edges of the network this far inside the edge of the stones
 GRID = 0.05                                           # m, plan grid of the stone sampling
 BAND = globals().get("BAND", 20.0)                    # weight of the penalty for a node outside the stones
@@ -52,6 +57,7 @@ FOOT = 20.0                                           # weight of the penalty fo
 MARGIN = 0.04                                         # m, every node at least this far inside the plan of the stones
 REG = globals().get("REG", 0.1)                       # weight of the pull of every log q to the published log q
 
+SHORT = globals().get("SHORT", 5.0)                  # weight of the penalty for an edge shorter than half its published length
 SHOW = globals().get("SHOW", True)
 
 # step 2: the published network on the stones, with their self-weight
@@ -107,18 +113,29 @@ for _ in range(30):                                   # supports that sit beside
 
 # the plan corrected to the stones: the nodes of the open edges and of the two openings onto the edge of the stones,
 # EDGE inside it, the other free nodes carried along (their shift is the average of their neighbours' shifts)
-rim = {v for face in form.faces_where(_is_loaded=False) for v in form.face_vertices(face)} | set(form.vertices_on_boundary())
+openings = [face for face in form.faces_where(_is_loaded=False) if len(form.face_vertices(face)) > 3]     # 3 arches, 2 openings
+rim = {v for face in openings for v in form.face_vertices(face)}
 rim = [k_i[v] for v in rim if k_i[v] not in set(fixed)]
 inner = [i for i in free if i not in set(rim)]
 plan = X0[:, :2].copy()
-for _ in range(50):
+along = [e for e, (u_, v_) in enumerate(edges) if form.halfedge_face((u_, v_)) in openings or form.halfedge_face((v_, u_)) in openings]
+Mid = abs(C[along]) / 2                               # the middles of the edges along the open edges
+on_rim = np.zeros(len(X0))
+on_rim[rim] = 1.0
+for _ in range(100):
     off = footprint(plan[rim]) - MARGIN + EDGE
     gx, gy = slope(footprint, plan[rim])
     plan[rim] -= (off / np.maximum(np.hypot(gx, gy), 1e-9))[:, None] * np.column_stack([gx, gy])
+    middle = Mid @ plan                               # an edge is a chord of the curved edge: its middle inside too
+    off = np.maximum(footprint(middle) - MARGIN + EDGE, 0.0)
+    gx, gy = slope(footprint, middle)
+    push = (off / np.maximum(np.hypot(gx, gy), 1e-9))[:, None] * np.column_stack([gx, gy])
+    plan -= on_rim[:, None] * (Mid.T @ push)
 shift = plan - X0[:, :2]
 L = (C.T @ C).tocsr()
 shift[inner] = splu(L[inner][:, inner].tocsc()).solve(-(L[inner][:, rim] @ shift[rim]))
 plan = X0[:, :2] + shift
+length0 = np.linalg.norm(C @ X0[:, :2], axis=1)       # the published edge lengths in plan
 pull = np.ones(len(X0))
 pull[rim] = 20.0
 print(f"3. plan: the {len(rim)} nodes of the open edges were {100 * np.abs(footprint(X0[rim, :2]) - MARGIN + EDGE).mean():.0f} cm (mean, {100 * np.abs(footprint(X0[rim, :2]) - MARGIN + EDGE).max():.0f} cm at most) "
@@ -159,7 +176,11 @@ def residual(u):
     q = np.exp(u)
     X, _ = network(q)
     out, _, middle = band(X)
-    return np.concatenate([X[:, 2] - middle, BAND * out, FOOT * np.maximum(footprint(X[:, :2]), 0.0), PLAN * (pull[free, None] * (X[:, :2] - plan[free])).ravel(), REG * weight * (u - u0), 10 * thrust(q, X)]), X
+    XX = X0.copy()
+    XX[free] = X
+    chord, _, _ = band(Mid @ XX)
+    short = np.maximum(0.25 - np.sum((C @ XX[:, :2]) ** 2, axis=1) / length0**2, 0.0)
+    return np.concatenate([X[:, 2] - middle, BAND * out, BAND * chord, SHORT * short, FOOT * np.maximum(footprint(X[:, :2]), 0.0), FOOT * np.maximum(footprint(Mid @ XX[:, :2]), 0.0), PLAN * (pull[free, None] * (X[:, :2] - plan[free])).ravel(), REG * weight * (u - u0), 10 * thrust(q, X)]), X
 
 
 def jacobian(u, X):
@@ -176,7 +197,18 @@ def jacobian(u, X):
     dT = [(TD * q * (C @ XX[:, d])) + (TD * q) @ (Ci @ dX[d]) for d in range(2)]
     fx, fy = slope(footprint, X[:, :2])
     away = (footprint(X[:, :2]) > 0)[:, None]
-    return np.vstack([dz, BAND * outside[:, None] * dz, FOOT * away * (fx[:, None] * dX[0] + fy[:, None] * dX[1]), PLAN * np.stack([pull[free, None] * dX[0], pull[free, None] * dX[1]], 1).reshape(-1, len(q)), REG * np.diag(weight), 10 * np.array(dT)])
+    M = Mid @ XX
+    mx, my = slope(footprint, M[:, :2])
+    chord = (footprint(M[:, :2]) > 0)[:, None]
+    Mi = Mid[:, free]
+    _, off, _ = band(M)                               # the middles of the open-edge edges inside the thickness too
+    sx = (np.sum(stone(M[:, :2] + [h, 0]), 0) - np.sum(stone(M[:, :2] - [h, 0]), 0)) / (4 * h)
+    sy = (np.sum(stone(M[:, :2] + [0, h]), 0) - np.sum(stone(M[:, :2] - [0, h]), 0)) / (4 * h)
+    dm = Mi @ dX[2] - sx[:, None] * (Mi @ dX[0]) - sy[:, None] * (Mi @ dX[1])
+    D = C @ XX[:, :2]
+    short = (np.sum(D**2, axis=1) < 0.25 * length0**2)[:, None]
+    dshort = -2 * short * (D[:, :1] * (Ci @ dX[0]) + D[:, 1:] * (Ci @ dX[1])) / length0[:, None] ** 2
+    return np.vstack([dz, BAND * outside[:, None] * dz, BAND * off[:, None] * dm, SHORT * dshort, FOOT * away * (fx[:, None] * dX[0] + fy[:, None] * dX[1]), FOOT * chord * (mx[:, None] * (Mi @ dX[0]) + my[:, None] * (Mi @ dX[1])), PLAN * np.stack([pull[free, None] * dX[0], pull[free, None] * dX[1]], 1).reshape(-1, len(q)), REG * np.diag(weight), 10 * np.array(dT)])
 
 
 # 3. best fit: the best single scale of the published q first, then damped Gauss-Newton on u = log q
@@ -245,8 +277,18 @@ force_vectors = solution[[j for _, j in force_edges]] - solution[[i for i, _ in 
 cosine = np.abs(np.einsum("ij,ij->i", form_vectors, force_vectors)) / np.linalg.norm(form_vectors, axis=1) / np.linalg.norm(force_vectors, axis=1)
 angle = np.degrees(np.arccos(np.clip(cosine, 0, 1)))
 carrying = np.linalg.norm(force_vectors, axis=1) > 0.01 * np.linalg.norm(force_vectors, axis=1).max()
-print(f"   force diagram: {len(force_edges)} edges, largest angle to their form edge {angle[carrying].max():.2f} deg "
-      f"(the {carrying.sum()} edges above 1 % of the largest force; the others carry almost nothing)")
+print(f"   force diagram: {len(force_edges)} edges, largest angle to their form edge {angle.max():.2f} deg over all edges, "
+      f"{angle[carrying].max():.2f} deg over the {carrying.sum()} edges above 1 % of the largest force")
+
+# equilibrium: at every free node the edge forces q (xi - xj) and the load sum to zero; and the edges along the open
+# edges sampled at eleven points against the stones, by vertical rays
+out_of_balance = np.asarray(C.T @ (q[:, None] * (C @ xyz)))[free] - P
+samples = np.array([xyz[k_i[u_]] + t * (xyz[k_i[v_]] - xyz[k_i[u_]]) for u_, v_ in (edges[e] for e in along) for t in np.linspace(0, 1, 11)])
+zb, zt = ray(samples[:, :2])
+print(f"   equilibrium: largest out-of-balance force at a free node {np.abs(out_of_balance[:, :2]).max():.0e} kN horizontal, {np.abs(out_of_balance[:, 2]).max():.0e} kN vertical")
+print(f"   open edges: {len(along)} edges sampled at {len(samples)} points, {(~np.isfinite(zb)).sum()} beside the stones in plan, "
+      f"{((samples[:, 2] < zb) | (samples[:, 2] > zt)).sum()} under the intrados or over the extrados (at most {100 * np.nanmax(np.maximum(zb - samples[:, 2], samples[:, 2] - zt)):.0f} cm); "
+      f"shortest edge {np.min(np.linalg.norm(C @ xyz[:, :2], axis=1) / length0):.2f} of its published length")
 
 # 5. reactions per support (Van Mele et al. 2016): A the leg, D the internal touchdown, B and C the linear supports
 supports = list(form.vertices_where(is_support=True))
