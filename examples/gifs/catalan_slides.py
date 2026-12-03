@@ -320,6 +320,109 @@ def build_slide17() -> None:
 
 
 # ============================================================================
+# Slide 12: the edge cases of panels 1 to 3 in flat tiles (the thick-brick arches of panel 4 stay)
+# ============================================================================
+def s12_saddle():
+    from stereotomy.flat_tiles import CourseChart, cut_at_outline, lay, running_bond
+
+    chart = CourseChart(grid(lambda x, y: 0.75 + 0.20 * (x * x - y * y), -1.9, 1.9, -1.9, 1.9))
+    solids = cut_at_outline(lay(chart, running_bond(chart, L, WD, J), T), rect(1.4, 1.4))
+    return groups_of(solids), len(solids), ([-1.45, -1.45, 0.3], [1.45, 1.45, 1.2]), -40.0, 38.0
+
+
+def s12_groin_uncut():
+    from shapely.affinity import scale
+    from shapely.geometry import MultiPolygon, Point, Polygon
+    from stereotomy.flat_tiles import CourseChart, GridSurface, cut_tile, lay, running_bond, solid
+
+    a, rise = 1.8, 1.4
+    r = (a * a + rise * rise) / (2.0 * rise)
+    th_max = np.arcsin(a / r) + 0.25 / r
+    whole, crossing = [], []
+    for swap in (False, True):
+        def f(u, v, swap=swap):
+            x = -2.1 + 4.2 * u
+            th = -th_max + 2 * th_max * v
+            y, z = r * np.sin(th), rise - r + r * np.cos(th)
+            return np.stack([y, x, z] if swap else [x, y, z], axis=-1)
+
+        chart = CourseChart(GridSurface.from_function(f, 361, 361))
+        tri = [Polygon([(0, 0), (a, -a), (a, a)]), Polygon([(0, 0), (-a, a), (-a, -a)])]
+        if swap:
+            tri = [Polygon([(y, x) for x, y in t.exterior.coords]) for t in tri]
+        web = MultiPolygon(tri)
+        groin_side = scale(web, 3.0, 3.0, origin=(0.0, 0.0))
+        # each web keeps the tiles whose centre is on its side of the groin, whole: those crossing the groin overlap the other web
+        for tile in lay(chart, running_bond(chart, L, WD, J), T):
+            if not web.contains(Point(tile.centre[0], tile.centre[1])):
+                continue
+            pieces, _ = cut_tile(tile, rect(a, a), [floor_plane()])
+            crosses = cut_tile(tile, groin_side)[1]
+            for piece in pieces:
+                (crossing if crosses else whole).append(solid(tile, piece))
+    groups = [(meshes(whole), G.RGB_A), (meshes(crossing), G.RGB_WARN)]
+    return groups, len(whole) + len(crossing), ([-1.85, -1.85, 0.0], [1.85, 1.85, 1.45]), -36.0, 34.0
+
+
+def s12_skew():
+    from stereotomy.flat_tiles import CourseChart, cut_tile, lay, running_bond, solid
+
+    chart = CourseChart(barrel_grid(2.555, 0.83, 2.86))
+    whole, cut_, sliver = [], [], []
+    for tile in lay(chart, running_bond(chart, L, WD, J, angle=np.radians(35.0)), T):
+        pieces, was_cut = cut_tile(tile, rect(5.0, 1.43), [floor_plane()])
+        for piece in pieces:
+            # a cut piece under a fifth of a tile is a sliver: kept, but hard to lay
+            (sliver if was_cut and piece.area < 0.2 * L * WD else cut_ if was_cut else whole).append(solid(tile, piece))
+    groups = [(meshes(whole), G.RGB_A), (meshes(cut_), G.RGB_CUT), (meshes(sliver), G.RGB_WARN)]
+    return groups, len(whole) + len(cut_) + len(sliver), ([-1.35, -1.5, 0.0], [1.35, 1.5, 0.9]), -32.0, 30.0
+
+
+# (row, column, half, panel, label); halves of the 2 x 2 grid of the original slide
+SLIDE12 = [
+    (0, 0, 0, "s16_sail", "K > 0: sail vault, cut at the outline"),
+    (0, 0, 1, "s12_saddle", "K < 0: hypar, cut at the outline"),
+    (0, 1, 0, "s12_groin_uncut", "Not cut at the groins: tiles overlap"),
+    (0, 1, 1, "s16_groin", "Cut at 45° mitres"),
+    (1, 0, 0, "s12_skew", "Skewed courses: small slivers"),
+    (1, 0, 1, "s16_barrel", "Border-aligned courses: one cut each"),
+]
+
+
+def build_slide12() -> None:
+    render_all(sorted({name for *_, name, _ in SLIDE12}))
+    src = os.environ.get("SLIDE12_SRC", os.path.join(G.OUT_CATALAN, "12_geometric_edge_cases.jpg"))
+    cv = Image.open(src).convert("RGB")
+    dr = ImageDraw.Draw(cv)
+    cols = [(78, 1885), (1955, 3762)]
+    rows = [(130, 950, 982), (1165, 2010, 2018)]
+    for row, col, half, name, label in SLIDE12:
+        meta = json.load(open(os.path.join(WORK, f"{name}.json")))
+        x0, x1 = cols[col]
+        hw = (x1 - x0) // 2
+        cx0 = x0 + half * hw
+        iy0, iy1, ly = rows[row]
+        dr.rectangle((cx0, iy0, cx0 + hw, ly + 46), fill=(255, 255, 255))
+        box = G.column_crop_boxes([[meta["png"]]], pad=6)[0]
+        G.paste_fit(cv, meta["png"], box, (cx0 + 10, iy0, hw - 20, iy1 - iy0))
+        dr.text((cx0 + 10, ly), label, fill=G.RGB_TEXT_BLUE, font=font(32, True))
+    f_title = font(44, True)
+    for (x0, x1), y, title in (((1955, 3762), 30, "2. Groin Seams: Not Cut vs. Cut at 45° Mitres"),
+                               ((78, 1885), 1065, "3. Course Direction at the Border: Skewed vs. Aligned")):
+        dr.rectangle((x0, y - 10, x1, y + 62), fill=(255, 255, 255))
+        dr.text((x0 + 2, y), title, fill=G.RGB_TEXT_BLUE, font=f_title)
+    dr.rectangle((0, 2095, W, H), fill=(255, 255, 255))
+    f_leg = font(30, False)
+    cx = 80
+    for rgb, txt in ((G.RGB_A, "Whole tile or brick"), (G.RGB_B, "Whole tile, course B"), (G.RGB_CUT, "Tile cut at the outline or a mitre"),
+                     (G.RGB_WARN, "Overlapping tile, sliver or pinched brick")):
+        dr.rectangle((cx, 2106, cx + 30, 2136), fill=rgb, outline=(36, 26, 20), width=2)
+        dr.text((cx + 42, 2100), txt, fill=G.RGB_TEXT_BLUE, font=f_leg)
+        cx += int(dr.textlength(txt, font=f_leg)) + 100
+    cv.save(os.path.join(G.OUT_CATALAN, "12_geometric_edge_cases.jpg"), quality=92)
+
+
+# ============================================================================
 # GIF 20: flat-tile parameter sweep (course angle, bond, vault)
 # ============================================================================
 def sail_chart(a=1.6, b=1.4, h=1.1):
@@ -485,6 +588,8 @@ def main() -> None:
         build_slide16()
     if args.slide == "10":
         build_slide10()
+    if args.slide == "12":
+        build_slide12()
     if args.slide == "17":
         build_slide17()
     if args.slide == "20":
