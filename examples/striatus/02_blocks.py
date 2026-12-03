@@ -1,4 +1,4 @@
-"""Step 2 of the Striatus bridge: the deck blocks rebuilt from the thrust network of step 1.
+"""Step 2 of the Striatus bridge: the deck and balustrade blocks rebuilt from the thrust network of step 1.
 
 Bhooshan et al. 2022 cut the deck into blocks on the form-found surface: each block is a patch of faces of the design
 mesh, thickened along the surface normals to its extrados and intrados, its side faces running along the normals so
@@ -6,7 +6,10 @@ that the joints stand perpendicular to the thrust (stereotomy, Figs. 5 and 6). T
 network of step 1: the 16 deck pieces of the model as built (64 faces each, data["blocks"]), thickened by the deck's
 depth as built (data["depth"], top to bottom of the blocks), and the same blocks cut from the deck's middle surface as
 built for comparison. The joints follow the normals and are not planarised, unlike the printed blocks.
-It prints how far the rebuilt blocks are from the blocks as built and whether the thrust network stays inside them.
+The 128 balustrade blocks stand on the free edges of the deck. Each is lofted between its two planar joints as built
+(data["balustrades"]: the joint outlines at 133 deck nodes and the pair of nodes of every block) and carried onto the
+thrust network by the rigid motion of the deck around each joint, so their joints stay planar.
+It prints how far the rebuilt blocks are from the blocks as built and whether the thrust network stays inside the deck.
 
     pip install compas compas_tna compas_viewer
     python 02_blocks.py
@@ -66,13 +69,72 @@ built_top, built_bottom = envelope(built)
 rebuilt = [block(top, bottom, patch) for patch in data["blocks"]]
 as_built = [block(built_top, built_bottom, patch) for patch in data["blocks"]]
 
-# 3. checks: distance of every rebuilt block corner to the block as built, the thrust inside the blocks as built
+# 3. balustrades: 128 blocks on the free edges, each lofted between its two planar joints as built. On the thrust
+# surface every joint moves with the deck around it: the rigid motion (rotation and translation) that best maps the
+# deck nodes within eight rings of the joint's node as built onto the thrust network, so a joint stays planar and the
+# two blocks that share it stay closed.
+joints = {int(v): np.array(points) for v, points in data["balustrades"]["joints"].items()}
+deck = Mesh.from_vertices_and_faces(built.tolist(), faces)
+
+
+def motion(vertex, rings=8):
+    """Rotation and translation of the deck patch around a node, from the deck as built to the thrust network."""
+    near = {vertex}
+    for _ in range(rings):
+        near |= {u for w in near for u in deck.vertex_neighbors(w)}
+    a, b = built[sorted(near)], thrust[sorted(near)]
+    u, _, vt = np.linalg.svd((a - a.mean(axis=0)).T @ (b - b.mean(axis=0)))
+    rotation = vt.T @ np.diag([1, 1, np.sign(np.linalg.det(vt.T @ u.T))]) @ u.T
+    return rotation, b.mean(axis=0) - rotation @ a.mean(axis=0)
+
+
+def matched(a, b):
+    """Two joint outlines with the same number of points: both sampled at the corners of either, by length."""
+    if len(a) == len(b):
+        return a, b
+    closed = [np.vstack([p, p[:1]]) for p in (a, b)]
+    lengths = [np.r_[0, np.cumsum(np.linalg.norm(np.diff(c, axis=0), axis=1))] for c in closed]
+    lengths = [s / s[-1] for s in lengths]
+    u = np.unique(np.round(np.r_[lengths[0][:-1], lengths[1][:-1]], 6))
+    return [np.array([np.interp(u, s, c[:, k]) for k in range(3)]).T for c, s in zip(closed, lengths)]
+
+
+def balustrade(ends):
+    """One balustrade block: its two joints lofted with quads, capped with the joints."""
+    a, b = matched(*ends)
+    count = len(a)
+    polygons = [[i, (i + 1) % count, count + (i + 1) % count, count + i] for i in range(count)]
+    polygons += [list(range(count))[::-1], list(range(count, 2 * count))]
+    return Mesh.from_vertices_and_faces(np.vstack([a, b]).tolist(), polygons)
+
+
+moved = {}
+for vertex, points in joints.items():
+    rotation, translation = motion(vertex)
+    moved[vertex] = points @ rotation.T + translation
+pieces = data["balustrades"]["pieces"]
+rebuilt_balustrades = [balustrade((moved[u], moved[v])) for u, v in pieces]
+built_balustrades = [balustrade((joints[u], joints[v])) for u, v in pieces]
+
+
+def flatness(meshes):
+    """Largest distance of a joint corner to the plane of its joint, over all balustrade blocks, in mm."""
+    joint_faces = [np.array(m.face_coordinates(f)) for m in meshes for f in list(m.faces())[-2:]]
+    corners = [p - p.mean(axis=0) for p in joint_faces]
+    return 1000 * max(np.abs(c @ np.linalg.svd(c)[2][2]).max() for c in corners)
+
+
+# 4. checks: distance of every rebuilt block corner to the block as built, flat joints, the thrust inside the deck
 gap = np.linalg.norm(np.vstack([top - built_top, bottom - built_bottom]), axis=1)
 offset = np.abs(np.einsum("ij,ij->i", thrust - built, normals(built)))
 inside = offset <= 0.5 * depth + 1e-9
+corners = np.vstack([np.array(m.vertices_attributes("xyz")) - np.array(n.vertices_attributes("xyz")) for m, n in zip(rebuilt_balustrades, built_balustrades)])
+gap_b = np.linalg.norm(corners, axis=1)
 interior = [v for v in range(len(built)) if v not in set(data["supports"])]
 print(f"2. blocks: {len(rebuilt)} deck blocks, {sum(m.number_of_faces() for m, _ in rebuilt)} faces")
 print(f"   rebuilt from the thrust network: {np.sqrt(np.mean(gap ** 2)):.3f} m RMS ({gap.max():.2f} m at most) from the blocks as built")
+print(f"   {len(pieces)} balustrade blocks: {np.sqrt(np.mean(gap_b ** 2)):.3f} m RMS ({gap_b.max():.2f} m at most) from the balustrades as built")
+print(f"   joints planar to {flatness(rebuilt_balustrades):.1f} mm, as built {flatness(built_balustrades):.1f} mm")
 print(f"   thrust network inside the deck as built at {100 * inside[interior].mean():.0f} % of its nodes")
 
 # viewer: the blocks as built above, the blocks rebuilt from the thrust network below, with the thrust network
@@ -91,7 +153,7 @@ if SHOW_BLOCKS:
         return Color.from_i(i).darkened(30 * max(0.0, 1.0 - abs(i - 0.75) / 0.2))
 
     box = form.aabb()
-    shift = Translation.from_vector([0, 0, -(box.zsize + 2.0)])  # the rebuilt blocks under the blocks as built
+    shift = Translation.from_vector([0, 0, -(box.zsize + 3.5)])  # the rebuilt blocks under the blocks as built
     viewer = Viewer()
     viewer.config.renderer.show_grid = False
     middle = [box.xmin + box.xsize / 2, box.ymin + box.ysize / 2, box.zmin - 1.0]
@@ -105,6 +167,13 @@ if SHOW_BLOCKS:
             group.add(mesh.transformed(move), facecolor=Color.grey().lightened(70), show_lines=False, opacity=0.6)
             for a, b in outline:
                 group.add(Line(a, b).transformed(move), linecolor=Color.grey().darkened(40), linewidth=2)
+    for group, blocks, move in ((above, built_balustrades, Translation()), (below, rebuilt_balustrades, shift)):
+        for mesh in blocks:
+            group.add(mesh.transformed(move), facecolor=Color.grey().lightened(50), linecolor=Color.grey().darkened(40), show_lines=False, opacity=0.6)
+            for f in list(mesh.faces())[-2:]:  # the two joints of every balustrade block
+                points = mesh.face_coordinates(f)
+                for a, b in zip(points, points[1:] + points[:1]):
+                    group.add(Line(a, b).transformed(move), linecolor=Color.grey().darkened(40), linewidth=2)
     for (u, v), h in zip(edges, forces):
         a, b = form.edge_coordinates((u, v))
         below.add(Line(a, b).transformed(shift), linecolor=ramp((h - low) / (high - low)), linewidth=2)

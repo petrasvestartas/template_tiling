@@ -9,14 +9,14 @@ compas_viewer at the end, nothing written to disk. `compas`, `compas_tna` and `c
 pip install compas compas_tna compas_skeleton compas_viewer
 cd examples/striatus
 python 01_tna_form_finding.py        # the Striatus deck's thrust network and its force diagram
-python 02_blocks.py                  # the deck blocks rebuilt from the thrust network
+python 02_blocks.py                  # the deck and balustrade blocks rebuilt from the thrust network
 python 03_skeleton.py                # the form diagram from a spine graph with compas_skeleton
 ```
 
 | example | takes | leaves | what it shows |
 |---|---|---|---|
 | `01_tna_form_finding.py` | `data/templates/striatus/striatus_form_diagram.json` | `form`, `force`, `data` | the deck plan as built (1173 nodes, 1024 quads, 45 supports at the five arm ends), the dual force diagram, `horizontal_nodal` with the form diagram allowed to move a little (alpha 95), `vertical_from_q` at the force scale fitted to the deck as built. Shown: the as-built deck in grey, the thrust network, the form diagram in plan and the force diagram beside it, every edge coloured by its horizontal force (blue low, red high; the range is printed) |
-| `02_blocks.py` | step 1's `form`, `data["blocks"]`, `data["depth"]` | 16 closed block meshes | the 16 deck blocks cut from the thrust network as in Bhooshan et al. 2022: each a patch of 64 faces, thickened by the deck's depth along the surface normals, joints along the normals (not planarised). Shown: the same blocks cut from the deck as built above, the blocks from the thrust network below with the network coloured by force |
+| `02_blocks.py` | step 1's `form`, `data["blocks"]`, `data["depth"]`, `data["balustrades"]` | 16 deck and 128 balustrade block meshes | the 16 deck blocks cut from the thrust network as in Bhooshan et al. 2022: each a patch of 64 faces, thickened by the deck's depth along the surface normals, joints along the normals (not planarised). The 128 balustrade blocks lofted between their planar joints as built and carried onto the thrust network by the rigid motion of the deck around each joint, so the joints stay planar. Shown: the same blocks cut from the deck as built above, the blocks from the thrust network below with the network coloured by force |
 | `03_skeleton.py` | the spine graph (3 branch nodes, 5 feet) | `skeleton`, `form`, `force` | the form diagram designed from scratch with compas_skeleton: lines → SkeletonGraph loops offset by `node_width` → SkeletonMesh of 14 quads → creased subdivision (`density` 2) → 224-quad form diagram; supports at the feet, free edges relaxed, dual force diagram, vertical equilibrium for the 2.2 m rise as built (0.18 m RMS from the deck as built). Shown: spine graph (black) and coarse mesh (grey) under the form diagram, thrust network, force diagram |
 
 ## The data
@@ -32,6 +32,9 @@ halfway down to their bottom quads, subdivided once.
 - `supports`: the 45 nodes on the five arm ends that rest on the steel footings.
 - `depth`: per node, the deck's depth as built, top to bottom of the blocks (0.17 m mean, 0.26 m at most).
 - `blocks`: the 16 deck pieces of the model as built, each a list of 64 faces.
+- `balustrades`: `joints`, the planar joint outlines of the balustrade blocks as built (13 or 14 corners, x, y, z in
+  metres) keyed by the deck node on the open edge they stand on (133 nodes); `pieces`, the two joint nodes of each of the
+  128 blocks.
 - `density`: 15 kN/m³, 2400 kg/m³ concrete at about 60 % solid (Dell'Endice et al. 2023, §2.4.1).
 
 Self-weight 84 kN for the deck and 187 kN for the balustrades, 27 t in all (the papers give about 25 t).
@@ -44,7 +47,8 @@ surface, the crown 1.49 m against 1.53 m as built. The quad form diagram is not 
 quad mesh has fewer free force densities than equations), so the form diagram has to move a little; held fixed, the
 best fit is 0.14 m RMS with 5° between form and force edges. The blocks rebuilt from the thrust network are 0.135 m RMS
 (0.36 m at most) from the same blocks cut from the deck as built; the thrust network stays inside the deck as built at
-55 % of its nodes, since its 0.11 m RMS is more than half the 0.17 m depth.
+55 % of its nodes, since its 0.11 m RMS is more than half the 0.17 m depth. The balustrade blocks carried onto the
+thrust network are 0.127 m RMS (0.27 m at most) from the balustrades as built, their joints as flat as built.
 
 ## References
 
