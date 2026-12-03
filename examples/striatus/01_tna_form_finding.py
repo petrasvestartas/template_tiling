@@ -80,7 +80,6 @@ if SHOW:
     from compas.geometry import Scale
     from compas.geometry import Translation
     from compas_viewer import Viewer
-    from compas_viewer.scene import Tag
 
     # colours: one ramp from the lowest to the highest horizontal force, the same on a form edge and its force edge
     force_edges = list(force.ordered_edges(form))
@@ -117,12 +116,4 @@ if SHOW:
         plan.add(Line([a[0], a[1], floor], [b[0], b[1], floor]), linecolor=color)
         dual.add(Line(*force.edge_coordinates((a_, b_))), linecolor=color)
 
-    # legend: the ramp under the force diagram, with its two ends in kN
-    legend = viewer.scene.add_group(name=f"legend {low:.2f} - {high:.2f} kN")
-    x0, y0, width = box.xmax + 1.5, box.ymin - 1.0, 0.6 * box.xsize
-    for i in range(20):
-        start, end = x0 + width * i / 20, x0 + width * (i + 1) / 20
-        legend.add(Line([start, y0, floor], [end, y0, floor]), linecolor=ramp(i / 19), linewidth=8)
-    legend.add(Tag(f"{low:.1f} kN", [x0 - 1.2, y0, floor]))
-    legend.add(Tag(f"{high:.1f} kN", [x0 + width + 0.1, y0, floor]))
     viewer.show()
