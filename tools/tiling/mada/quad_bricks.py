@@ -625,11 +625,16 @@ def lay_tiles(X, groups, region, surf, lower, gap=0.005, iters=400):
         tree = cKDTree(np.array([t.center for t in tiles]))
         added = 0
         for hole in sorted(holes, key=lambda g: -g.area):
-            p = hole.representative_point()
-            xy = np.array([[p.x, p.y]])
-            c, ez = lift(surf, xy)[0], normal(surf, xy)[0]
-            if c[2] < 0.005:
+            # the hole's deepest point above the floor: a hole at a foot reaches below it
+            x0, y0, x1, y1 = hole.bounds
+            gx, gy = np.meshgrid(np.arange(x0, x1, 0.004), np.arange(y0, y1, 0.004))
+            xy = np.column_stack([gx.ravel(), gy.ravel()])
+            xy = np.vstack([xy[contains_xy(hole, xy[:, 0], xy[:, 1])], hole.representative_point().coords[0]])
+            xy = xy[lift(surf, xy)[:, 2] >= 0.005]
+            if len(xy) == 0:
                 continue
+            xy = xy[[int(np.argmax(shapely.distance(hole.exterior, shapely.points(xy))))]]
+            c, ez = lift(surf, xy)[0], normal(surf, xy)[0]
             ex = np.asarray(tiles[tree.query(c)[1]].ex)
             ex = ex - (ex @ ez) * ez
             ex /= np.linalg.norm(ex)
