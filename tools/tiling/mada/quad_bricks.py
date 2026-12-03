@@ -1,0 +1,664 @@
+"""Bricks matched on a quad mesh: a layer surface remeshed at half a brick cell, neighbouring quads paired into bricks
+by an integer program, the cells relaxed toward their templates on the surface, and one tile laid on every cell.
+
+The pipeline follows a colleague's Grasshopper definition (QuadriFlow remesh of a mesh grown past its border,
+adjacency list, `optimal_bricks` edge matching with a stacking penalty, trim), automated end to end. The remesher is
+Instant Meshes (Jakob et al. 2015, `pip install pynanoinstantmeshes`): it keeps the quad size within about 1 % and
+leaves a few triangles and pentagons where it has to, which become closers. QuadriFlow (Huang et al. 2018,
+`pip install pyQuadriFlow`, no macOS wheel) gives pure quads by letting their size drift by about 6 %, more than
+140 mm bricks with 6 mm joints can follow.
+"""
+import time
+
+import numpy as np
+import shapely
+from scipy.cluster.vq import kmeans2
+from scipy.optimize import Bounds
+from scipy.optimize import LinearConstraint
+from scipy.optimize import milp
+from scipy.sparse import coo_matrix
+from scipy.sparse import identity
+from scipy.sparse.linalg import factorized
+from scipy.spatial import ConvexHull
+from scipy.spatial import Delaunay
+from scipy.spatial import cKDTree
+from shapely import contains_xy
+from shapely import make_valid
+from shapely.geometry import Polygon
+
+from cpp_ext import _mada_cpp
+from masonry_tiling import shapely_to_cpp_polys
+
+CELL = 0.073                                   # half a brick cell: (140 + 6) / 2 along the course, 65 + 8 across
+TILE_L, TILE_W, TILE_T, HALF_L = 0.140, 0.065, 0.020, 0.067
+RANK = {"closer": 0, "half": 1, "brick": 2}     # which tile gives way when two are too close
+
+
+# ----------------------------------------------------------------------------------------------------------------------
+# surface
+# ----------------------------------------------------------------------------------------------------------------------
+
+def lift(surf, P):
+    """Points straight above or below P on the layer surface."""
+    return np.asarray(surf.offset_point(np.ascontiguousarray(P[:, :2], dtype=np.float64)))
+
+
+def normal(surf, P):
+    return np.asarray(surf.offset_normal(np.ascontiguousarray(P[:, :2], dtype=np.float64)))
+
+
+def project(surf, X):
+    """Closest points on the layer surface: two steps along the normal, then onto it."""
+    for _ in range(2):
+        Q, N = lift(surf, X), normal(surf, X)
+        X = X - ((X - Q) * N).sum(1)[:, None] * N
+    return lift(surf, X)
+
+
+def grown_mesh(region, surf, distance=0.25, spacing=0.035):
+    """Triangle mesh of the region grown by `distance` in plan and lifted onto the layer surface, so the remesher makes
+    whole cells across the border (they are trimmed when the tiles are cut at the outline)."""
+    grown = region.buffer(distance, join_style="mitre", mitre_limit=3.0)
+    x0, y0, x1, y1 = grown.bounds
+    gx, gy = np.meshgrid(np.arange(x0, x1, spacing), np.arange(y0, y1, spacing * np.sqrt(3) / 2))
+    gx[1::2] += 0.5 * spacing
+    P = np.column_stack([gx.ravel(), gy.ravel()])
+    P = P[contains_xy(grown.buffer(-0.4 * spacing), P[:, 0], P[:, 1])]
+    rings = []
+    for ring in [grown.exterior] + list(grown.interiors):
+        n = max(int(ring.length / spacing), 8)
+        rings.append(np.array([ring.interpolate(t, normalized=True).coords[0] for t in np.linspace(0, 1, n, endpoint=False)]))
+    P = np.vstack([P] + rings)
+    T = Delaunay(P).simplices
+    c = P[T].mean(1)
+    T = T[contains_xy(grown, c[:, 0], c[:, 1])]
+    V = lift(surf, P)
+    n = np.cross(V[T[:, 1]] - V[T[:, 0]], V[T[:, 2]] - V[T[:, 0]])
+    T[n[:, 2] < 0] = T[n[:, 2] < 0][:, ::-1]
+    return V, T
+
+
+def face_count(V, T, edge):
+    return int(round(0.5 * np.linalg.norm(np.cross(V[T[:, 1]] - V[T[:, 0]], V[T[:, 2]] - V[T[:, 0]]), axis=1).sum() / edge ** 2))
+
+
+# ----------------------------------------------------------------------------------------------------------------------
+# remeshing
+# ----------------------------------------------------------------------------------------------------------------------
+
+def instant_meshes(V, T, edge=CELL, **options):
+    """Instant Meshes at `edge`: quads, and a few triangles and pentagons where the size has to stay even (`options`
+    go to the remesher: `deterministic`, `smooth_iter`, `align_to_boundaries`, `extrinsic`). The pip wrapper always
+    subdivides its result into pure quads; that is undone here, every face being the ring of small quads around one
+    face-centre vertex."""
+    import pynanoinstantmeshes
+
+    options = {"scale": -1.0, "deterministic": True, **options}
+    SV, SF = pynanoinstantmeshes.remesh(V.astype(np.float32), T.astype(np.uint32), face_count(V, T, edge), **options)
+    SV, SF = np.asarray(SV, dtype=float), np.asarray(SF, dtype=int)
+    n = len(SV)
+    he = halfedges(SF)
+    boundary = np.zeros(n, bool)
+    for a, b in he:
+        if (b, a) not in he:
+            boundary[a] = boundary[b] = True
+
+    # the subdivided mesh is bipartite: edge midpoints on one side, old vertices and face centres on the other
+    adjacency = [[] for _ in range(n)]
+    for a, b in he:
+        adjacency[a].append(b)
+    colour = two_colour(adjacency, range(n))
+    valence = np.bincount(SF.ravel(), minlength=n)
+    mid = int(np.argmin([((colour == k) & ~boundary & (valence != 4)).sum() for k in (0, 1)]))
+
+    # old vertices and face centres are the two ends of every small quad's other diagonal
+    diagonal = [[] for _ in range(n)]
+    for q in SF:
+        s = 0 if colour[q[0]] != mid else 1
+        diagonal[q[s]].append(q[s + 2])
+        diagonal[q[s + 2]].append(q[s])
+    side = two_colour(diagonal, np.flatnonzero(colour != mid))
+    first = {}
+    for f, q in enumerate(SF):
+        for v in q:
+            first.setdefault(v, f)
+    options = []
+    for centre in (0, 1):
+        polygons = []
+        for c in np.flatnonzero((colour != mid) & (side == centre) & ~boundary):
+            ring, f = [], first[c]
+            for _ in range(12):
+                q = list(SF[f])
+                j = q.index(c)
+                ring.append(q[(j + 2) % 4])
+                f = he.get((q[(j + 1) % 4], c))
+                if f is None or f == first[c]:
+                    break
+            if f == first[c]:
+                polygons.append(ring)
+        options.append(polygons)
+    polygons = max(options, key=lambda p: sum(len(r) == 4 for r in p))
+    used = np.unique(np.concatenate(polygons))
+    remap = -np.ones(n, int)
+    remap[used] = np.arange(len(used))
+    QV = SV[used]
+    QP = []
+    for r in polygons:
+        r = list(remap[r])
+        P = QV[r]
+        QP.append(r if np.cross(P[1] - P[0], P[-1] - P[0])[2] > 0 else r[::-1])
+    return QV, QP
+
+
+def quadriflow(V, T, edge=CELL, seed=0):
+    """QuadriFlow at `edge`: pure quads, coincident vertices welded and degenerate quads dropped."""
+    from pyQuadriFlow.pyQuadriFlow import pyquadriflow
+
+    result = pyquadriflow(face_count(V, T, edge), seed, V.tolist(), T.tolist(), False, False, False, False, False)
+    QV, QF = np.array(result["vertices"], dtype=float), np.array(result["faces"], dtype=int)
+    first = np.array([min(g) for g in cKDTree(QV).query_ball_point(QV, 1e-6)])
+    QF = first[QF]
+    QF = QF[np.array([len(set(q)) == 4 for q in QF])]
+    used = np.unique(QF)
+    remap = -np.ones(len(QV), int)
+    remap[used] = np.arange(len(used))
+    QF, QV = remap[QF], QV[used]
+    if np.median(np.cross(QV[QF[:, 1]] - QV[QF[:, 0]], QV[QF[:, 3]] - QV[QF[:, 0]])[:, 2]) < 0:
+        QF = QF[:, ::-1]
+    return QV, [list(q) for q in QF]
+
+
+def two_colour(adjacency, vertices):
+    colour = -np.ones(len(adjacency), int)
+    for s in vertices:
+        if colour[s] >= 0:
+            continue
+        colour[s] = 0
+        stack = [s]
+        while stack:
+            v = stack.pop()
+            for u in adjacency[v]:
+                if colour[u] < 0:
+                    colour[u] = 1 - colour[v]
+                    stack.append(u)
+    return colour
+
+
+def halfedges(QP):
+    he = {}
+    for f, q in enumerate(QP):
+        for i in range(len(q)):
+            he[(q[i], q[(i + 1) % len(q)])] = f
+    return he
+
+
+# ----------------------------------------------------------------------------------------------------------------------
+# brick matching
+# ----------------------------------------------------------------------------------------------------------------------
+
+def brick_matching(QV, QP, weight, course=None, align=0.5, stack=1.0, window=300, passes=2, time_limit=20.0):
+    """Quads paired into bricks, the colleague's `optimal_bricks` on the whole layer: maximise sum w_e x_e minus
+    `stack` times the regular vertices where the bricks on either side have their head joints in line, every quad in
+    at most one brick. w_e is the mean weight of the two quads, raised by `align` where the brick runs along `course`.
+    One integer program (HiGHS) per window of about `window` quads, everything outside held, windows redrawn every
+    pass. Returns the paired quads and the number of stacked vertices."""
+    t0 = time.time()
+    he = halfedges(QP)
+    quad = np.array([len(q) == 4 for q in QP]) & (weight > 0)
+    keys = sorted({(min(f, g), max(f, g)) for (a, b), f in he.items() for g in [he.get((b, a))]
+                   if g is not None and quad[f] and quad[g]})
+    index = {e: k for k, e in enumerate(keys)}
+    E = np.array(keys)
+    C = np.array([QV[q].mean(0) for q in QP])
+    w = 0.5 * (weight[E[:, 0]] + weight[E[:, 1]])
+    if course is not None:
+        d = C[E[:, 1]] - C[E[:, 0]]
+        d /= np.linalg.norm(d, axis=1, keepdims=True)
+        a = 0.5 * (np.abs((d * course[E[:, 0]]).sum(1)) + np.abs((d * course[E[:, 1]]).sum(1)))
+        w = w * (1.0 + align * (2.0 * a - 1.0))
+    face_edges = [[] for _ in range(len(QP))]
+    for k, (f, g) in enumerate(keys):
+        face_edges[f].append(k)
+        face_edges[g].append(k)
+
+    # stacked pairs: the two bricks across a vertex where four quads meet, both lying the same way
+    first = {}
+    for f, q in enumerate(QP):
+        for v in q:
+            first.setdefault(v, f)
+    stacked_pairs = []
+    for v, f0 in first.items():
+        ring, f = [f0], f0
+        while len(QP[f]) == 4 and len(ring) <= 4:
+            q = QP[f]
+            f = he.get((q[(q.index(v) + 1) % 4], v))
+            if f is None or f == f0:
+                break
+            ring.append(f)
+        if f != f0 or len(ring) != 4 or any(len(QP[g]) != 4 for g in ring):
+            continue
+        a_, b_, c_, d_ = ring
+        for p, q in (((a_, b_), (c_, d_)), ((b_, c_), (d_, a_))):
+            p, q = (min(p), max(p)), (min(q), max(q))
+            if p in index and q in index:
+                stacked_pairs.append((index[p], index[q]))
+    SP = np.array(stacked_pairs, dtype=int).reshape(-1, 2)
+    stacks_of = [[] for _ in range(len(keys))]
+    for s, (p, q) in enumerate(SP):
+        stacks_of[p].append(s)
+        stacks_of[q].append(s)
+
+    x = np.zeros(len(keys), bool)
+    active = np.flatnonzero(quad)
+    n_windows = max(1, int(round(len(active) / window)))
+    for it in range(passes):
+        _, label = kmeans2(C[active, :2], n_windows, seed=it + 1, minit="++")
+        for lab in range(n_windows):
+            inside = np.zeros(len(QP), bool)
+            inside[active[label == lab]] = True
+            free = np.flatnonzero(inside[E[:, 0]] & inside[E[:, 1]])
+            held = x.copy()
+            held[free] = False
+            taken = np.zeros(len(QP), bool)
+            taken[E[held].ravel()] = True
+            free = free[~taken[E[free, 0]] & ~taken[E[free, 1]]]
+            if len(free) == 0:
+                continue
+            column = -np.ones(len(keys), int)
+            column[free] = np.arange(len(free))
+            cost = -w[free].copy()
+            rows, cols, vals, r = [], [], [], 0
+            for f in np.flatnonzero(inside & ~taken):
+                ks = [column[k] for k in face_edges[f] if column[k] >= 0]
+                if len(ks) > 1:
+                    rows += [r] * len(ks)
+                    cols += ks
+                    vals += [1.0] * len(ks)
+                    r += 1
+            n_stack = 0
+            for k in free:
+                for s in stacks_of[k]:
+                    other = SP[s, 1] if SP[s, 0] == k else SP[s, 0]
+                    if column[other] < 0 and held[other]:
+                        cost[column[k]] += stack
+                    elif column[other] >= 0 and k < other:
+                        rows += [r, r, r]
+                        cols += [column[k], column[other], len(free) + n_stack]
+                        vals += [1.0, 1.0, -1.0]
+                        r += 1
+                        n_stack += 1
+            if r == 0:
+                continue
+            A = coo_matrix((vals, (rows, cols)), shape=(r, len(free) + n_stack)).tocsr()
+            result = milp(np.concatenate([cost, np.full(n_stack, stack)]),
+                          integrality=np.concatenate([np.ones(len(free)), np.zeros(n_stack)]),
+                          bounds=Bounds(0, 1), constraints=LinearConstraint(A, -np.inf, np.ones(r)),
+                          options=dict(time_limit=time_limit, disp=False, mip_rel_gap=1e-4))
+            if result.x is None:
+                continue
+            trial = held.copy()
+            trial[free] = np.round(result.x[:len(free)]).astype(bool)
+            score_trial = w[trial].sum() - stack * (trial[SP[:, 0]] & trial[SP[:, 1]]).sum()
+            score_x = w[x].sum() - stack * (x[SP[:, 0]] & x[SP[:, 1]]).sum()
+            if score_trial >= score_x - 1e-9:
+                x = trial
+    stacked = int((x[SP[:, 0]] & x[SP[:, 1]]).sum())
+    print("   brick matching: %d windows x %d passes, %.0f s" % (n_windows, passes, time.time() - t0))
+    return E[x], stacked
+
+
+def cells(QV, QP, pairs, weight, course):
+    """Every cell with its template, sizes including the joints: bricks (two quads, 6 vertices, the shared edge
+    first), halves (an unpaired quad, edge 0-1 along the course) and closers (a triangle or pentagon)."""
+    he = halfedges(QP)
+    bricks = []
+    for f, g in pairs:
+        q = QP[f]
+        for i in range(4):
+            u, v = q[i], q[(i + 1) % 4]
+            if he.get((v, u)) == g:
+                break
+        p = QP[g]
+        j = p.index(v)
+        bricks.append([u, v, q[(i + 2) % 4], q[(i + 3) % 4], p[(j + 2) % 4], p[(j + 3) % 4]])
+    paired = np.zeros(len(QP), bool)
+    paired[np.asarray(pairs, dtype=int).ravel()] = True
+    groups = [("brick", np.array(bricks, dtype=int).reshape(-1, 6),
+               CELL * np.array([[0, -0.5], [0, 0.5], [-1, 0.5], [-1, -0.5], [1, -0.5], [1, 0.5]]))]
+    halves = []
+    for f in np.flatnonzero((weight > 0) & ~paired):
+        q = QP[f]
+        if len(q) != 4:
+            continue
+        P = QV[q]
+        e0, e1 = P[1] - P[0] + P[2] - P[3], P[2] - P[1] + P[3] - P[0]
+        if course is not None and abs(e1 @ course[f]) / np.linalg.norm(e1) > abs(e0 @ course[f]) / np.linalg.norm(e0):
+            q = q[1:] + q[:1]
+        halves.append(q)
+    groups.append(("half", np.array(halves, dtype=int).reshape(-1, 4), 0.5 * CELL * np.array([[-1, -1], [1, -1], [1, 1], [-1, 1]])))
+    for k in sorted({len(q) for q in QP} - {4}):
+        polygons = [q for f, q in enumerate(QP) if len(q) == k and weight[f] > 0]
+        a = 2 * np.pi * np.arange(k) / k
+        groups.append(("closer", np.array(polygons, dtype=int).reshape(-1, k),
+                       CELL / (2 * np.sin(np.pi / k)) * np.column_stack([np.cos(a), np.sin(a)])))
+    return [g for g in groups if len(g[1])]
+
+
+# ----------------------------------------------------------------------------------------------------------------------
+# relaxation
+# ----------------------------------------------------------------------------------------------------------------------
+
+def best_frames(X, template):
+    """Best-fit 3 x 2 orthonormal frame of every cell (rows of X) onto its centred template."""
+    Xc = X - X.mean(1, keepdims=True)
+    U, _, Vt = np.linalg.svd(np.einsum("nki,kj->nij", Xc, template - template.mean(0)), full_matrices=False)
+    return U @ Vt
+
+
+def relax(QV, groups, surf, iters=300, anchor=0.005):
+    """Projective-dynamics shape matching of every cell to its template, the vertices held on the surface and weakly
+    where the remesher put them, so the mesh does not drift."""
+    n = len(QV)
+    rows, cols, vals = [], [], []
+    for _, cl, _ in groups:
+        k = cl.shape[1]
+        for a in range(k):
+            for b in range(k):
+                rows.append(cl[:, a])
+                cols.append(cl[:, b])
+                vals.append(np.full(len(cl), (1.0 if a == b else 0.0) - 1.0 / k))
+    K = coo_matrix((np.concatenate(vals), (np.concatenate(rows), np.concatenate(cols))), shape=(n, n)).tocsc()
+    solve = factorized((K + anchor * identity(n)).tocsc())
+    X0 = project(surf, QV.copy())
+    X = X0.copy()
+    for _ in range(iters):
+        rhs = anchor * X0
+        for _, cl, template in groups:
+            R = best_frames(X[cl], template)
+            np.add.at(rhs, cl.ravel(), np.einsum("nij,kj->nki", R, template - template.mean(0)).reshape(-1, 3))
+        X = project(surf, np.column_stack([solve(rhs[:, i]) for i in range(3)]))
+    return X
+
+
+def separate(c, ex, ez, shapes, surf, gap=0.005, iters=400, pull=0.002):
+    """Rigid tiles pushed apart on the surface until every joint is at least `gap`, plus what the tilt between two
+    tiles takes from it at their faces: a separating-axis test on every neighbouring pair in the plane between the
+    two, moves averaged per tile, each tile held weakly at its cell."""
+    n = len(c)
+    k = max(len(s) for s in shapes)
+    S = np.array([np.vstack([s, np.repeat(s[-1:], k - len(s), 0)]) for s in shapes])
+    valid = np.array([[i < len(s) for i in range(k)] for s in shapes])
+    radius = np.linalg.norm(S, axis=2).max(1)
+    c0 = c.copy()
+    pairs = np.array(sorted(cKDTree(c).query_pairs(2 * radius.max() + gap)), dtype=int).reshape(-1, 2)
+    pairs = pairs[np.linalg.norm(c[pairs[:, 0]] - c[pairs[:, 1]], axis=1) < radius[pairs[:, 0]] + radius[pairs[:, 1]] + gap]
+    I, J = pairs[:, 0], pairs[:, 1]
+    ey = np.cross(ez, ex)
+    rng = np.arange(len(I))
+    for _ in range(iters):
+        nrm = ez[I] + ez[J]
+        nrm /= np.linalg.norm(nrm, axis=1, keepdims=True)
+        e1 = ex[I] - (ex[I] * nrm).sum(1)[:, None] * nrm
+        e1 /= np.linalg.norm(e1, axis=1, keepdims=True)
+        e2 = np.cross(nrm, e1)
+        o = 0.5 * (c[I] + c[J])
+        outlines, axes = [], []
+        for t in (I, J):
+            P = c[t][:, None] + S[t][:, :, :1] * ex[t][:, None] + S[t][:, :, 1:] * ey[t][:, None] - o[:, None]
+            P = np.stack([(P * e1[:, None]).sum(2), (P * e2[:, None]).sum(2)], 2)
+            d = np.roll(P, -1, 1) - P
+            ax = np.stack([d[:, :, 1], -d[:, :, 0]], 2)
+            length = np.linalg.norm(ax, axis=2, keepdims=True)
+            outlines.append(P)
+            axes.append(np.where(length > 1e-9, ax / np.maximum(length, 1e-12), 0.0))
+        A, B = outlines
+        AX = np.concatenate(axes, 1)
+        pa = np.einsum("pkd,pad->pak", A, AX)
+        pb = np.einsum("pkd,pad->pak", B, AX)
+        va, vb = valid[I][:, None, :], valid[J][:, None, :]
+        sep_ab = np.where(vb, pb, 1e3).min(2) - np.where(va, pa, -1e3).max(2)
+        sep_ba = np.where(va, pa, 1e3).min(2) - np.where(vb, pb, -1e3).max(2)
+        sep = np.where(np.linalg.norm(AX, axis=2) > 0, np.maximum(sep_ab, sep_ba), -1e3)
+        best = sep.argmax(1)
+        s = sep[rng, best]
+        direction = AX[rng, best] * np.where(sep_ab[rng, best] >= sep_ba[rng, best], 1.0, -1.0)[:, None]
+        tilt = np.sqrt(np.clip(0.5 * (1.0 - (ez[I] * ez[J]).sum(1)), 0.0, 1.0))
+        push = np.maximum(gap + TILE_T * tilt - s, 0.0)
+        if push.max() < 1e-5:
+            break
+        d3 = (direction[:, :1] * e1 + direction[:, 1:] * e2) * (0.5 * push)[:, None]
+        move = np.zeros_like(c)
+        np.add.at(move, J, d3)
+        np.add.at(move, I, -d3)
+        count = np.bincount(np.concatenate([I[push > 0], J[push > 0]]), minlength=n)
+        c = project(surf, c + move / np.maximum(count, 1)[:, None] - pull * (c - c0))
+        ez = normal(surf, c)
+        ex = ex - (ex * ez).sum(1)[:, None] * ez
+        ex /= np.linalg.norm(ex, axis=1, keepdims=True)
+        ey = np.cross(ez, ex)
+    return c, ex, ez
+
+
+# ----------------------------------------------------------------------------------------------------------------------
+# tiles
+# ----------------------------------------------------------------------------------------------------------------------
+
+def tile_from_parts(tile, parts):
+    """A tile rebuilt from convex parts (after a fit cut), with its frame and flags."""
+    made = _mada_cpp.TileCpp()
+    V, faces, offset = np.vstack(parts), [], 0
+    for p in parts:
+        m = p.mean(0)
+        for f in ConvexHull(p).simplices:
+            nf = np.cross(p[f[1]] - p[f[0]], p[f[2]] - p[f[0]])
+            faces.append([int(v + offset) for v in (f if nf @ (p[f[0]] - m) > 0 else f[::-1])])
+        offset += len(p)
+    made.verts, made.faces, made.parts = V, faces, [np.asarray(p) for p in parts]
+    made.center = V.mean(0)
+    made.radius = float(np.linalg.norm(V - V.mean(0), axis=1).max())
+    made.c, made.ex, made.ey, made.ez = np.asarray(tile.c), np.asarray(tile.ex), np.asarray(tile.ey), np.asarray(tile.ez)
+    made.is_cut, made.outline_cut, made.floor_cut = True, bool(tile.outline_cut), bool(tile.floor_cut)
+    made.layer, made.group = int(tile.layer), str(tile.group)
+    return made
+
+
+def fit_cut(tile, obstacle, gap, bevel=False):
+    """The tile cut by the plane that keeps it `gap` off the obstacle and removes the least: the obstacle's and the
+    tile's own side directions in the tile's plane and the line between their centres, and with `bevel` (an obstacle
+    in the layer below) the obstacle's normal and that line in 3D. None if nothing keeps a quarter of it."""
+    ez = np.asarray(tile.ez)
+    O = np.asarray(obstacle.verts)
+    away = np.asarray(tile.center) - np.asarray(obstacle.center)
+    parts = [np.asarray(p) for p in tile.parts]
+    full = sum(ConvexHull(p).volume for p in parts)
+    best, best_volume = None, 0.25 * full
+    candidates = [np.asarray(a) - (np.asarray(a) @ ez) * ez for a in (obstacle.ex, obstacle.ey, tile.ex, tile.ey, away)]
+    if bevel:
+        candidates += [np.asarray(obstacle.ez), away]
+    for a in candidates:
+        if np.linalg.norm(a) < 1e-9:
+            continue
+        n = a / np.linalg.norm(a)
+        n = n if n @ away > 0 else -n
+        h = (O @ n).max() + gap
+        kept, volume = [], 0.0
+        for P in parts:
+            s = P @ n - h
+            if (s <= 1e-9).all():
+                continue
+            if (s < 0).any():
+                edges = {tuple(sorted(e)) for f in ConvexHull(P).simplices for e in ((f[0], f[1]), (f[1], f[2]), (f[2], f[0]))}
+                cross = [P[i] + s[i] / (s[i] - s[j]) * (P[j] - P[i]) for i, j in edges if s[i] * s[j] < 0]
+                P = np.vstack([P[s >= 0]] + cross)
+            try:
+                hull = ConvexHull(P)
+            except Exception:
+                continue
+            kept.append(P[hull.vertices])
+            volume += hull.volume
+        if kept and volume > best_volume:
+            best, best_volume = kept, volume
+    return None if best is None else tile_from_parts(tile, best)
+
+
+def lay_tiles(X, groups, region, surf, lower, gap=0.005, iters=400):
+    """One tile per cell touching the region: bricks and halves on their cell's best-fit frame, pushed apart to
+    `gap`; closers cut to their cell less every neighbour and a joint; all cut exactly at the outline, seated 5.5 mm
+    above the layer below, cut back in 3D where still tighter than step 4 accepts (1.4 mm whole, 3.4 mm cut), and
+    the pockets left closed as step 4 closes its own. Returns the tiles and their kinds."""
+    kinds, cs, exs, ezs, shapes = [], [], [], [], []
+    for kind, cl, template in groups:
+        R = best_frames(X[cl], template)
+        centres = lift(surf, X[cl].mean(1))
+        normals = normal(surf, centres)
+        outline = [X[c][[3, 0, 4, 5, 1, 2]] if kind == "brick" else X[c] for c in cl]
+        keep = shapely.intersects([Polygon(P[:, :2]) for P in outline], region)
+        for i in np.flatnonzero(keep):
+            c, ez = centres[i], normals[i]
+            ex = R[i][:, 0] - (R[i][:, 0] @ ez) * ez
+            ex /= np.linalg.norm(ex)
+            ey = np.cross(ez, ex)
+            if kind == "closer":
+                shape = np.column_stack([(X[cl[i]] - c) @ ex, (X[cl[i]] - c) @ ey])
+            else:
+                L = TILE_L if kind == "brick" else HALF_L
+                shape = 0.5 * np.array([[-L, -TILE_W], [L, -TILE_W], [L, TILE_W], [-L, TILE_W]])
+            kinds.append(kind)
+            cs.append(c)
+            exs.append(ex)
+            ezs.append(ez)
+            shapes.append(shape)
+    cs, exs, ezs, kinds = np.array(cs), np.array(exs), np.array(ezs), np.array(kinds)
+
+    # bricks and halves pushed apart to a full joint
+    m = np.flatnonzero(kinds != "closer")
+    cs[m], exs[m], ezs[m] = separate(cs[m], exs[m], ezs[m], [shapes[i] for i in m], surf, gap=gap, iters=iters)
+
+    # closers: their cell less every neighbouring tile grown by a joint, in the closer's own plane
+    tree = cKDTree(cs)
+    for i in np.flatnonzero(kinds == "closer"):
+        c, ex, ez = cs[i], exs[i], ezs[i]
+        ey = np.cross(ez, ex)
+        piece = Polygon(shapes[i])
+        for j in tree.query_ball_point(c, 0.25):
+            if kinds[j] == "closer":
+                continue
+            P = cs[j] + shapes[j][:, :1] * exs[j] + shapes[j][:, 1:] * np.cross(ezs[j], exs[j])
+            tilt = np.sqrt(max(0.0, 0.5 * (1.0 - float(ez @ ezs[j]))))
+            piece = piece.difference(Polygon(np.column_stack([(P - c) @ ex, (P - c) @ ey])).buffer(gap + TILE_T * tilt + 0.0005, join_style="mitre"))
+        if piece.geom_type != "Polygon":
+            piece = max(getattr(piece, "geoms", []), key=lambda g: g.area, default=Polygon())
+        shapes[i] = np.array(piece.exterior.coords)[:-1] if piece.area > 5e-4 else None
+
+    # tiles cut exactly at the outline: bricks and halves by the tiling domain, closers by their own piece in plan
+    domain = shapely_to_cpp_polys(region)
+    tiles, tile_kinds = [], []
+    for kind, c, ex, ez, shape in zip(kinds, cs, exs, ezs, shapes):
+        if shape is None:
+            continue
+        ey = np.cross(ez, ex)
+        if kind == "closer":
+            plan = make_valid(Polygon((c + shape[:, :1] * ex + shape[:, 1:] * ey)[:, :2])).intersection(region)
+            made = _mada_cpp.make_tile_cpp(c, ex, ey, ez, shapely_to_cpp_polys(plan), 0.2, 0.2, TILE_T, 0.0, True)
+        else:
+            L = TILE_L if kind == "brick" else HALF_L
+            made = _mada_cpp.make_tile_cpp(c, ex, ey, ez, domain, L, TILE_W, TILE_T, 0.0018, True)
+        for tile in made:
+            tile.layer, tile.group = 3, kind
+            tiles.append(tile)
+            tile_kinds.append(kind)
+
+    # bed: a tile closer than 5.5 mm to the layer below is lifted along its normal
+    lower_tree = cKDTree(np.array([t.center for t in lower]))
+    for tile in tiles:
+        for _ in range(8):
+            near = lower_tree.query_ball_point(tile.center, tile.radius + 0.12)
+            d = min([_mada_cpp.tile_distance_3d(tile, lower[j]) for j in near] or [1.0])
+            if d >= 0.0055:
+                break
+            dz = np.asarray(tile.ez) * (0.006 - d)
+            tile.verts = np.asarray(tile.verts) + dz
+            tile.parts = [np.asarray(p) + dz for p in tile.parts]
+            tile.center = np.asarray(tile.center) + dz
+            tile.c = np.asarray(tile.c) + dz
+
+    # bed bevels: a tile still closer than 5.2 mm to the layer below is cut to 5.5 mm off it
+    for k, tile in enumerate(tiles):
+        for j in lower_tree.query_ball_point(tile.center, tile.radius + 0.12):
+            if _mada_cpp.tile_distance_3d(tiles[k], lower[j]) < 0.0052:
+                made = fit_cut(tiles[k], lower[j], 0.0055, bevel=True)
+                if made is not None:
+                    tiles[k] = made
+
+    # fit cuts: closers and halves give way first, then the shorter tile
+    def need(i, j):
+        return 0.0034 if (tiles[i].is_cut or tiles[j].is_cut) else 0.0014
+
+    for _ in range(4):
+        C = np.array([t.center for t in tiles])
+        R = np.array([t.radius for t in tiles])
+        P = cKDTree(C).query_pairs(2 * R.max() + 0.004, output_type="ndarray")
+        P = P[np.linalg.norm(C[P[:, 0]] - C[P[:, 1]], axis=1) < R[P[:, 0]] + R[P[:, 1]] + 0.004]
+        tight = [(i, j) for i, j in P if _mada_cpp.tile_distance_3d(tiles[i], tiles[j]) < need(i, j)]
+        if not tight:
+            break
+        for i, j in tight:
+            if _mada_cpp.tile_distance_3d(tiles[i], tiles[j]) >= need(i, j):
+                continue
+            size = [(RANK[tile_kinds[t]], ConvexHull(np.asarray(tiles[t].verts)).volume) for t in (i, j)]
+            k, o = (i, j) if size[0] <= size[1] else (j, i)
+            made = fit_cut(tiles[k], tiles[o], 0.0038)
+            if made is None:
+                k, o = o, k
+                made = fit_cut(tiles[k], tiles[o], 0.0038)
+            if made is not None:
+                tiles[k] = made
+
+    # pockets: every hole left larger than 0.45 cm2 above the floor closed by a tile cut to it, as step 4 closes its own
+    for _ in range(3):
+        footprints = [Polygon(np.asarray(t.verts)[:, :2]).convex_hull.buffer(0.0065, join_style="mitre") for t in tiles]
+        rest = region.difference(shapely.union_all(footprints))
+        holes = [g for g in getattr(rest, "geoms", [rest]) if g.geom_type == "Polygon" and g.area > 4.5e-5]
+        tree = cKDTree(np.array([t.center for t in tiles]))
+        added = 0
+        for hole in sorted(holes, key=lambda g: -g.area):
+            p = hole.representative_point()
+            xy = np.array([[p.x, p.y]])
+            c, ez = lift(surf, xy)[0], normal(surf, xy)[0]
+            if c[2] < 0.005:
+                continue
+            ex = np.asarray(tiles[tree.query(c)[1]].ex)
+            ex = ex - (ex @ ez) * ez
+            ex /= np.linalg.norm(ex)
+            for tile in _mada_cpp.close_residual_pocket_cpp(surf, c, ex, np.cross(ez, ex), ez, domain, tiles, lower, 3, "closer", 0.165, 0.082):
+                tiles.append(tile)
+                tile_kinds.append("closer")
+                added += 1
+        if added == 0:
+            break
+    return tiles, tile_kinds
+
+
+# ----------------------------------------------------------------------------------------------------------------------
+# measures
+# ----------------------------------------------------------------------------------------------------------------------
+
+def stacked_joints(tiles, tol=0.015):
+    """Head joints running on across a bed joint, among whole 140 mm tiles: two near-parallel tiles in neighbouring
+    courses (centres 40 to 110 mm apart across the course, overlapping along it) with a head end of one within `tol`
+    of a head end of the other. Returns (stacked, neighbouring pairs)."""
+    whole = [t for t in tiles if not t.is_cut and np.ptp(np.asarray(t.verts) @ np.asarray(t.ex)) > 0.13]
+    C = np.array([t.c for t in whole])
+    stacked = checked = 0
+    for i, j in cKDTree(C).query_pairs(0.2):
+        a, b = whole[i], whole[j]
+        ex, ey = np.asarray(a.ex), np.asarray(a.ey)
+        if abs(ex @ np.asarray(b.ex)) < 0.866 or not 0.04 < abs((C[j] - C[i]) @ ey) < 0.11:
+            continue
+        u = (np.asarray(a.verts) - C[i]) @ ex
+        v = (np.asarray(b.verts) - C[i]) @ ex
+        if min(u.max(), v.max()) - max(u.min(), v.min()) < -0.005:
+            continue
+        checked += 1
+        stacked += min(abs(p - q) for p in (u.min(), u.max()) for q in (v.min(), v.max())) < tol
+    return stacked, checked

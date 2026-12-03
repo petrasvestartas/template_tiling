@@ -352,6 +352,7 @@ void SmoothShellCpp::offset_single(double x, double y, double h, Eigen::Vector3d
         pt = Eigen::Vector3d(x, y, fv);
         return;
     }
+    // foot point q of the normal offset: q + h n(q) lies straight above or below (x, y)
     double qx = x, qy = y;
     for (int it = 0; it < 7; ++it) {
         Eigen::Vector3d n = normal_single(qx, qy);
@@ -361,6 +362,63 @@ void SmoothShellCpp::offset_single(double x, double y, double h, Eigen::Vector3d
     nrm = normal_single(qx, qy);
     double fq = eval_f_single(qx, qy);
     pt = Eigen::Vector3d(x, y, fq + h * nrm.z());
+
+    // where the surface curves tighter than the offset (a valley narrower than h) the normal offset folds over itself
+    // and the iteration above lands on the wrong sheet: there the offset is the envelope of the balls of radius |h|
+    // centred on the surface, z(x, y) = max over |q - p| <= |h| of f(q) + sqrt(h^2 - |q - p|^2) (min for h < 0)
+    const double r = std::abs(h);
+    const double s = h > 0.0 ? 1.0 : -1.0;
+    auto ball = [&](double ux, double uy, double& d2) {
+        d2 = (ux - x) * (ux - x) + (uy - y) * (uy - y);
+        return s * eval_f_single(ux, uy) + std::sqrt(std::max(r * r - d2, 0.0));
+    };
+    double d2 = 0.0;
+    double best_g = s * pt.z();
+    double bx = qx, by = qy;
+    bool higher = false;
+    for (int k = 0; k < 8; ++k) {
+        const double a = k * (M_PI / 4.0);
+        const double ux = x + 0.75 * r * std::cos(a), uy = y + 0.75 * r * std::sin(a);
+        const double g = ball(ux, uy, d2);
+        if (g > best_g + 1e-7) {
+            best_g = g;
+            bx = ux;
+            by = uy;
+            higher = true;
+        }
+    }
+    if (!higher) return;
+
+    // the highest ball: gradient ascent on g inside the disk, from the best probe
+    double step_len = 0.25 * r;
+    for (int it = 0; it < 40 && step_len > 1e-6 * r; ++it) {
+        double fv, fx, fy, fxx, fxy, fyy;
+        eval_jet_single(bx, by, fv, fx, fy, fxx, fxy, fyy);
+        const double dd = std::max(std::sqrt(std::max(r * r - ((bx - x) * (bx - x) + (by - y) * (by - y)), 0.0)), 1e-3 * r);
+        const double gx = s * fx - (bx - x) / dd;
+        const double gy = s * fy - (by - y) / dd;
+        const double gn = std::hypot(gx, gy);
+        if (gn < 1e-12) break;
+        double ux = bx + step_len * gx / gn, uy = by + step_len * gy / gn;
+        const double du = std::hypot(ux - x, uy - y);
+        if (du > 0.999 * r) {
+            ux = x + (ux - x) * 0.999 * r / du;
+            uy = y + (uy - y) * 0.999 * r / du;
+        }
+        const double g = ball(ux, uy, d2);
+        if (g > best_g) {
+            best_g = g;
+            bx = ux;
+            by = uy;
+            step_len *= 1.2;
+        } else {
+            step_len *= 0.5;
+        }
+    }
+    const Eigen::Vector3d foot(bx, by, eval_f_single(bx, by));
+    pt = Eigen::Vector3d(x, y, s * best_g);
+    const Eigen::Vector3d dir = s * (pt - foot);
+    nrm = dir.norm() > 1e-12 ? Eigen::Vector3d(dir.normalized()) : normal_single(bx, by);
 }
 
 Eigen::VectorXd SmoothShellCpp::f(const Eigen::MatrixXd& xy, int du_ord, int dv_ord) const {

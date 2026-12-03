@@ -180,16 +180,17 @@ def _clip_bary_halfspace(bary, vals):
     return np.asarray(out) if len(out) >= 3 else None
 
 
-def compute_top_course_field(M, domain_poly=None, mode="smooth_arch"):
+def compute_top_course_field(M, domain_poly=None, mode="smooth_arch", slits=None):
     """Compute top-shell course field on M['top_surface'] (and optional foot-extended `domain_poly`).
 
     Parameters
     ----------
     mode : {'smooth_arch', 'arm_guides', 'smooth_global'}
-        'smooth_arch' (default): globally smooth, seam-free C2 unit-speed transverse arch course field starting flush
-        with 100% whole bricks along the straight West support wall (`x = 0`) and marching smoothly across the opening-
-        closed smooth shell `S` to `x = 8.50 m` (zero interior Voronoi seams, zero skylight-diffraction kinks at
-        `node 91`, smooth arch rings down every V-leg to `z = 0`, and minimum cut tiles).
+        'smooth_arch' (default): globally smooth C2 unit-speed transverse arch course field starting flush with 100%
+        whole bricks along the straight West support wall (`x = 0`) and marching smoothly across the opening-closed
+        smooth shell `S` to `x = 8.50 m` (smooth arch rings down every V-leg to `z = 0`, and minimum cut tiles).
+    slits : shapely geometry, optional
+        Cut out of the solving domain in 'smooth_arch' (a crease seam): the field runs down to it from each side.
         'arm_guides': 4 outer free-edge arm chains (`TOP_GUIDES`) meeting along medial Voronoi seams.
         'smooth_global': global Signed Heat field from the floor supports.
     """
@@ -219,6 +220,8 @@ def compute_top_course_field(M, domain_poly=None, mode="smooth_arch"):
         minx, miny, maxx, maxy = hull_closed.bounds
         west_clip = Polygon([[0.0, miny - 1.0], [maxx + 1.0, miny - 1.0], [maxx + 1.0, maxy + 1.0], [0.0, maxy + 1.0]])
         closed_dom = hull_closed.intersection(west_clip).buffer(0)
+        if slits is not None:
+            closed_dom = closed_dom.difference(slits).buffer(0)
         if closed_dom.geom_type == "MultiPolygon":
             closed_dom = max(closed_dom.geoms, key=lambda g: g.area)
 

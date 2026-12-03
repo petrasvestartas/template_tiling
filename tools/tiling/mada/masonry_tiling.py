@@ -8,14 +8,15 @@ Tiles: 140 x 65 x 20 mm rigid clay tiles, ~6 mm nominal mortar joints, >= 5.0 mm
     lengthwise rows along the rib chains (with automatic three-quarter closers at node crossings) plus one-way flush-
     start running-bond courses inside each of the 16 infill patches (`Course 0` = 100% whole uncut bricks along one
     straight long rib side, marching smoothly across `p_dom` till the opposite end).
-  - Layer 3 (extrados shell): seated on a smooth C++ pre-cleared offset surface above Layer 2; globally smooth,
-    seam-free C2 unit-speed running-bond arch courses starting flush from `x = 0` across the opening-closed shell
-    (zero interior Voronoi seams, zero skylight-diffraction kinks, minimum cut tiles, zero collisions).
+  - Layer 3 (extrados shell): seated on a smooth C++ pre-cleared offset surface above Layer 2; globally smooth C2
+    unit-speed running-bond arch courses starting flush from `x = 0` across the opening-closed shell, cut a joint apart
+    only on the two valley creases (`TOP_CREASES`: east of the node 91 foot and through the waist foot).
 """
 import numpy as np
 from scipy.ndimage import gaussian_filter1d
 from scipy.spatial import cKDTree
 import shapely
+from shapely.geometry import LineString
 from shapely.geometry import Polygon
 
 from cpp_ext import _mada_cpp
@@ -64,6 +65,14 @@ RIB_TILING_CHAINS = [
     (2, [13, 14, 15]),     # 28 -> 31 -> 33 -> 37
     (2, [35, 28, 24]),     # 85 -> 72 -> 60 -> 50
     (2, [31, 39, 42]),     # 63 -> 73 -> 91 -> 94
+]
+
+# Valley creases of the top surface in plan, each a parabola through three points: east from the node 91 foot along the
+# valley of the right lobe, and through the waist foot (53-55). A flat tile cannot bed across them (the slopes turn by up
+# to 110 deg within a tile), so layer 3 is cut on them a joint apart and each side is bedded on its own slope.
+TOP_CREASES = [
+    ((7.00, -2.535), (7.31, -2.483), (7.60, -2.460)),
+    ((4.772, -2.12), (4.755, -2.27), (4.745, -2.42)),
 ]
 
 # Symmetric 2D angle-bisector mitre pairs: (seg_a, end_node_a, seg_b, end_node_b)
@@ -548,8 +557,9 @@ def audit_tiling(layers_dict, cpp_layers=None):
 def build_three_layer_tiling(M, log=print, top_mode="smooth_arch"):
     """Compute signed distance fields, stripes, and collision-free, hole-free three-layer masonry tiling in C++20.
 
-    By default (`top_mode='smooth_arch'`), Layer 3 uses a globally smooth, seam-free C2 unit-speed arch course field
-    starting flush from the straight West support wall (`x = 0`) across the opening-closed smooth shell `S`.
+    By default (`top_mode='smooth_arch'`), Layer 3 uses a globally smooth C2 unit-speed arch course field starting
+    flush from the straight West support wall (`x = 0`) across the opening-closed smooth shell `S`, with a seam on each
+    valley crease (`TOP_CREASES`).
     """
     S = M["S"]
     X = M["X"]
@@ -687,7 +697,19 @@ def build_three_layer_tiling(M, log=print, top_mode="smooth_arch"):
         float(x_min), float(x_max), float(y_min), float(y_max), 0.0060, dom_polys_cpp,
     )
 
-    top_field = sd.compute_top_course_field(M, domain_poly=Omega_tiling, mode=top_mode)
+    # layer 3 domain: the tiling domain slit a joint wide along every valley crease. The course field is solved with the
+    # node 91 crease open (the courses cross it, so each side runs down into it instead of bending round the foot); the
+    # waist crease runs along the courses and stays closed in the field
+    t_par = np.linspace(0.0, 1.0, 31)[:, None]
+    crease_lines = []
+    for a, b, c in TOP_CREASES:
+        a, b, c = np.asarray(a), np.asarray(b), np.asarray(c)
+        b_ctrl = 2.0 * b - 0.5 * (a + c)
+        crease_lines.append(LineString((1.0 - t_par) ** 2 * a + 2.0 * t_par * (1.0 - t_par) * b_ctrl + t_par ** 2 * c))
+    Omega_l3 = Omega_tiling.difference(shapely.union_all(crease_lines).buffer(0.5 * JOINT, cap_style=2)).buffer(0)
+    dom_l3_cpp = shapely_to_cpp_polys(Omega_l3)
+    top_field = sd.compute_top_course_field(M, domain_poly=Omega_tiling, mode=top_mode,
+                                            slits=crease_lines[0].buffer(0.005, cap_style=2))
     Vt_base = top_field.get("V_tiling", top_field.get("V_carrier", M["top_surface"]["V"]))
     Tt = top_field.get("T_tiling", top_field.get("T_carrier", M["top_surface"]["T"]))
     phi_til = top_field.get("phi_tiling", top_field["phi"])
@@ -721,7 +743,7 @@ def build_three_layer_tiling(M, log=print, top_mode="smooth_arch"):
             cpp_l3.extend(t["_cpp"] for t in arm_cts)
     else:
         tiles_l3 = tile_field_domain(
-            S, surf_l3, Vt, Tt, {"phi": phi_til}, Omega_tiling,
+            S, surf_l3, Vt, Tt, {"phi": phi_til}, Omega_l3,
             layer_id=3, group_name="top_shell", hard_obstacles_cpp=(), lower_tiles_cpp=cpp_l2_all,
         )
         cpp_l3 = [t["_cpp"] for t in tiles_l3]
@@ -740,7 +762,7 @@ def build_three_layer_tiling(M, log=print, top_mode="smooth_arch"):
                 Polygon(t["verts"][:, :2]).convex_hull.buffer(JOINT + 0.0005, join_style=2)
                 for t in tiles_l3
             ]
-            rem_raw = Omega_tiling.difference(shapely.union_all(fps_l3)).buffer(0)
+            rem_raw = Omega_l3.difference(shapely.union_all(fps_l3)).buffer(0)
             hole_polys = [rem_raw] if rem_raw.geom_type == "Polygon" else [
                 g for g in getattr(rem_raw, "geoms", []) if g.geom_type == "Polygon"
             ]
@@ -789,7 +811,7 @@ def build_three_layer_tiling(M, log=print, top_mode="smooth_arch"):
                         ey_b /= max(float(np.linalg.norm(ey_b)), 1e-12)
 
                         closed_cts = _mada_cpp.close_residual_pocket_cpp(
-                            surf_l3, c_b, ex_b, ey_b, ez_b, dom_polys_cpp, cpp_l3, cpp_l2_all, 3, "top_shell", 0.165, 0.082,
+                            surf_l3, c_b, ex_b, ey_b, ez_b, dom_l3_cpp, cpp_l3, cpp_l2_all, 3, "top_shell", 0.165, 0.082,
                         )
                         for cct in closed_cts:
                             tiles_l3.append(cpp_tile_to_dict(cct))
