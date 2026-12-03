@@ -671,12 +671,7 @@ def build_cross_groin_vault():
                 )
             return _src
 
-        res_w = _tile_patch_layers(
-            surf, outer_uv, [], make_src(ca, sa),
-            tile_L=0.280, tile_W=0.140, tile_T=0.016, joint_nom=0.007, bed=0.010,
-            n_layers=2, l2_cross=False, clip_planes=planes, h_uv=0.048, h_edge_uv=0.032,
-            prior_layer_obstacles=layers_all, name=f"groin_w{rot_k}",
-        )
+        res_w = _flat_patch_layers(surf, outer_uv, [], make_src(ca, sa), planes, h_uv=0.048, h_edge_uv=0.032)
         # Clean trimmed display mesh exactly along the 45 deg groin diagonals
         us_d = np.linspace(-1.0, 1.0, 41)
         vd_d = np.clip(np.abs(R * np.sin(theta * us_d)) / half, 0.0, 1.0)
@@ -685,7 +680,7 @@ def build_cross_groin_vault():
         meshes.append(_mada_cpp.mesh_nurbs_uv_cgal(surf, disp_uv, [], 0.0, 0.06, 0.04))
         fields.append(res_w["field"])
         for lid in range(2):
-            layers_all[lid].extend(res_w["layers_cpp"][lid])
+            layers_all[lid].extend(res_w["layers"][lid])
 
     return _pack_vault_result(
         "05_cross_groin_vault",
@@ -730,7 +725,7 @@ def build_cloister_vault():
             [0.0, 0.0, 1.0, 0.0],
             [n_g1[0], n_g1[1], 0.0, g_off],
             [n_g2[0], n_g2[1], 0.0, g_off],
-            [n_wall[0], n_wall[1], 0.0, -half],
+            [n_wall[0], n_wall[1], 0.0, -half - 0.03],  # the wall face: tiles bed against it, their thickness lies past the surface line
         ])
 
         def make_src(c_a, s_a):
@@ -745,17 +740,12 @@ def build_cloister_vault():
                 )
             return _src
 
-        res_w = _tile_patch_layers(
-            surf, outer_uv, [], make_src(ca, sa),
-            tile_L=0.280, tile_W=0.140, tile_T=0.016, joint_nom=0.007, bed=0.010,
-            n_layers=2, l2_cross=False, clip_planes=planes, h_uv=0.048, h_edge_uv=0.032,
-            prior_layer_obstacles=layers_all, name=f"cloister_w{rot_k}",
-        )
+        res_w = _flat_patch_layers(surf, outer_uv, [], make_src(ca, sa), planes, h_uv=0.048, h_edge_uv=0.032)
         surfs.append(surf)
         meshes.append(_mada_cpp.mesh_nurbs_uv_cgal(surf, np.array([[-1.0, 1.0], [0.0, 0.0], [1.0, 1.0]]), [], 0.0, 0.06, 0.04))
         fields.append(res_w["field"])
         for lid in range(2):
-            layers_all[lid].extend(res_w["layers_cpp"][lid])
+            layers_all[lid].extend(res_w["layers"][lid])
 
     return _pack_vault_result(
         "06_cloister_vault",

@@ -497,20 +497,22 @@ def build_gif20() -> None:
 # Rendering and composition
 # ============================================================================
 # ============================================================================
-# Slide 08: column c of the free-form domes, the gallery vaults in flat tiles (columns a and b stay)
+# Slides 05, 06, 08: column c of the a-b-c gallery slides, the gallery vaults in flat tiles (columns a and b stay)
 # ============================================================================
-def s08_vault(builder: str):
+def gallery_vault(builder: str):
     sys.path.insert(0, os.path.join(HERE, "..", "..", "tools", "tiling", "mada"))
     import catalan_nurbs as cn
 
     vault = getattr(cn, builder)()
     solids = [{"vertices": np.asarray(t["verts"]).tolist(), "faces": t["faces"], "cut": t["is_cut"], "course": t["course"]} for t in vault["layers"][1]]
     allv = np.vstack([np.asarray(sd["vertices"]) for sd in solids])
-    view = {"build_funicular_pavilion": (-40.0, 40.0), "build_herringbone_dome": (-40.0, 35.0)}[builder]
+    view = {"build_funicular_pavilion": (-40.0, 40.0)}.get(builder, (-40.0, 35.0))
     return groups_of(solids), len(solids), (allv.min(axis=0), allv.max(axis=0)), *view
 
 
-SLIDE08 = [(0, "s08_vault:build_funicular_pavilion"), (1, "s08_vault:build_herringbone_dome")]
+SLIDE08 = [(0, "gallery_vault:build_funicular_pavilion"), (1, "gallery_vault:build_herringbone_dome")]
+SLIDE05 = [(0, "gallery_vault:build_cross_groin_vault"), (1, "gallery_vault:build_cloister_vault")]
+ABC_ROWS = [(104, 1060), (1110, 2060)]
 
 
 def render_slide08_dome_field() -> str:
@@ -551,33 +553,41 @@ def render_slide08_dome_field() -> str:
     return png
 
 
-def build_slide08() -> None:
-    render_all([name for _, name in SLIDE08])
-    src = os.environ.get("SLIDE08_SRC", os.path.join(G.OUT_CATALAN, "08_freeform_domes_abc.jpg"))
+def abc_column(jpg: str, panels: list[tuple[int, str]]) -> Image.Image:
+    """The slide with its column c redrawn: each row's vault in flat tiles, the column title and the legend."""
+    render_all([name for _, name in panels])
+    src = os.environ.get(f"SLIDE{jpg[:2]}_SRC", os.path.join(G.OUT_CATALAN, jpg))
     cv = Image.open(src).convert("RGB")
     dr = ImageDraw.Draw(cv)
     x0, x1 = 2692, 3786
-    rows = [(104, 1060), (1110, 2060)]
     dr.rectangle((x0 - 6, 0, W, 2070), fill=(255, 255, 255))
-    for row, name in SLIDE08:
+    for row, name in panels:
         meta = json.load(open(os.path.join(WORK, f"{name.replace(':', '_')}.json")))
-        iy0, iy1 = rows[row]
+        iy0, iy1 = ABC_ROWS[row]
         box = G.column_crop_boxes([[meta["png"]]], pad=6)[0]
         G.paste_fit(cv, meta["png"], box, (x0, iy0 + 30, x1 - x0, iy1 - iy0 - 60))
     dr.text((x0 + 8, 82), "c) Flat 280 × 140 × 15 mm tiles, layer 1", fill=G.RGB_TEXT_BLUE, font=font(44, True), anchor="ls")
-    # column b of the dome follows its four bands
-    field = render_slide08_dome_field()
-    dr.rectangle((1556, 1100, 2660, 2070), fill=(255, 255, 255))
-    G.paste_fit(cv, field, G.column_crop_boxes([[field]], pad=6)[0], (1575, rows[1][0] + 30, 1065, rows[1][1] - rows[1][0] - 60))
     dr.rectangle((0, 2089, W, H), fill=(255, 255, 255))
     f_leg = font(30, False)
     cx = 64
-    for rgb, txt in ((G.RGB_A, "Whole tile, course A"), (G.RGB_B, "Whole tile, course B"),
-                     (G.RGB_CUT, "Tile cut at the outline, a band, a gore or the floor")):
+    for rgb, txt in ((G.RGB_A, "Whole tile, course A"), (G.RGB_B, "Whole tile, course B"), (G.RGB_CUT, "Tile cut at the outline")):
         dr.rectangle((cx, 2106, cx + 30, 2136), fill=rgb, outline=(36, 26, 20), width=2)
         dr.text((cx + 42, 2100), txt, fill=G.RGB_TEXT_BLUE, font=f_leg)
         cx += int(dr.textlength(txt, font=f_leg)) + 100
+    return cv
+
+
+def build_slide08() -> None:
+    cv = abc_column("08_freeform_domes_abc.jpg", SLIDE08)
+    # column b of the dome follows its four bands
+    field = render_slide08_dome_field()
+    ImageDraw.Draw(cv).rectangle((1556, 1100, 2660, 2070), fill=(255, 255, 255))
+    G.paste_fit(cv, field, G.column_crop_boxes([[field]], pad=6)[0], (1575, ABC_ROWS[1][0] + 30, 1065, ABC_ROWS[1][1] - ABC_ROWS[1][0] - 60))
     cv.save(os.path.join(G.OUT_CATALAN, "08_freeform_domes_abc.jpg"), quality=92)
+
+
+def build_slide05() -> None:
+    abc_column("05_groin_cloister_abc.jpg", SLIDE05).save(os.path.join(G.OUT_CATALAN, "05_groin_cloister_abc.jpg"), quality=92)
 
 
 def render_panel(job: str, w: int = 2380, h: int = 1860) -> None:
@@ -655,6 +665,8 @@ def main() -> None:
         build_slide16()
     if args.slide == "08":
         build_slide08()
+    if args.slide == "05":
+        build_slide05()
     if args.slide == "10":
         build_slide10()
     if args.slide == "12":
