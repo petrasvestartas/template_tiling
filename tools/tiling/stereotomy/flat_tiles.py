@@ -123,6 +123,79 @@ class CourseChart:
         return float(np.nanmin(self.s)), float(np.nanmax(self.s)), float(self.bs[0]), float(self.bs[-1])
 
 
+class ConformalChart:
+    """A conformal flattening (Boundary First Flattening, free boundary) of a grid surface used as the chart (a, b):
+    angles are kept and the plane is scaled so that no distance in it is longer than on the surface, so a bond laid
+    without overlaps in the chart maps back without overlaps; its joints open where the map shrinks. The chart's a
+    axis runs along the surface's u lines at the reference point. With ``plan``, only the part of the surface over it
+    sets the scale (the outline grown by a tile), so the joints stay tight where the tiles are kept."""
+
+    def __init__(self, srf: GridSurface, step: int = 3, u_ref: float = 0.5, v_ref: float = 0.5, plan: Polygon | None = None):
+        import os
+        import sys
+
+        import matplotlib.tri as mtri
+
+        here = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "mada")
+        if here not in sys.path:
+            sys.path.insert(0, here)
+        import bff
+
+        self.srf = srf
+        iu, iv = np.arange(0, srf.nu, step), np.arange(0, srf.nv, step)
+        P = srf.p[np.ix_(iu, iv)]
+        N = srf.n[np.ix_(iu, iv)]
+        m, n = len(iu), len(iv)
+        idx = np.arange(m * n).reshape(m, n)
+        quads = np.stack([idx[:-1, :-1], idx[1:, :-1], idx[1:, 1:], idx[:-1, 1:]], axis=-1).reshape(-1, 4)
+        F = np.vstack([quads[:, [0, 1, 2]], quads[:, [0, 2, 3]]])
+        V = P.reshape(-1, 3)
+        uv, _ = bff.flatten(V, F)
+
+        # scale: the most stretched triangle, away from the grid's border, keeps its size
+        a3 = 0.5 * np.linalg.norm(np.cross(V[F[:, 1]] - V[F[:, 0]], V[F[:, 2]] - V[F[:, 0]]), axis=1)
+        d1, d2 = uv[F[:, 1]] - uv[F[:, 0]], uv[F[:, 2]] - uv[F[:, 0]]
+        a2 = 0.5 * np.abs(d1[:, 0] * d2[:, 1] - d1[:, 1] * d2[:, 0])
+        ij = np.column_stack(np.unravel_index(F[:, 0], (m, n)))
+        inner = (ij[:, 0] > 2) & (ij[:, 0] < m - 4) & (ij[:, 1] > 2) & (ij[:, 1] < n - 4)
+        if plan is not None:
+            from shapely import contains_xy
+
+            mid = V[F].mean(axis=1)
+            inner &= contains_xy(plan, mid[:, 0], mid[:, 1])
+        uv = uv / float(np.max(np.sqrt(a2[inner] / a3[inner])))
+
+        # origin at the reference point, the a axis along the u line there
+        r0 = idx[int(round(u_ref * (m - 1))), int(round(v_ref * (n - 1)))]
+        r1 = idx[min(int(round(u_ref * (m - 1))) + 1, m - 1), int(round(v_ref * (n - 1)))]
+        d = uv[r1] - uv[r0]
+        th = -np.arctan2(d[1], d[0])
+        rot = np.array([[np.cos(th), -np.sin(th)], [np.sin(th), np.cos(th)]])
+        self.uv = (uv - uv[r0]) @ rot.T
+        self.V, self.N, self.F = V, N.reshape(-1, 3), F
+        self.tri = mtri.Triangulation(self.uv[:, 0], self.uv[:, 1], F)
+        self.finder = self.tri.get_trifinder()
+
+    def frame(self, a: float, b: float) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
+        """Point, course tangent (the image of the a axis) and normal at chart (a, b); None off the surface."""
+        f = int(self.finder(a, b))
+        if f < 0:
+            return None
+        i, j, k = self.F[f]
+        M = np.column_stack([self.uv[j] - self.uv[i], self.uv[k] - self.uv[i]])
+        w = np.linalg.solve(M, np.array([a, b]) - self.uv[i])
+        p = self.V[i] + w[0] * (self.V[j] - self.V[i]) + w[1] * (self.V[k] - self.V[i])
+        n = (1.0 - w.sum()) * self.N[i] + w[0] * self.N[j] + w[1] * self.N[k]
+        n = n / np.linalg.norm(n)
+        da = np.linalg.solve(M, np.array([1.0, 0.0]))
+        t = da[0] * (self.V[j] - self.V[i]) + da[1] * (self.V[k] - self.V[i])
+        t = t - np.dot(t, n) * n
+        return p, t / np.linalg.norm(t), n
+
+    def extent(self) -> tuple[float, float, float, float]:
+        return float(self.uv[:, 0].min()), float(self.uv[:, 0].max()), float(self.uv[:, 1].min()), float(self.uv[:, 1].max())
+
+
 # ============================================================================
 # Tiles
 # ============================================================================

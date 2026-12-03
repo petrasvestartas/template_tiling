@@ -79,10 +79,10 @@ def rect(hx, hy):
 
 
 def s16_hypar():
-    from stereotomy.flat_tiles import CourseChart, cut_at_outline, herringbone, lay
+    from stereotomy.flat_tiles import ConformalChart, cut_at_outline, herringbone, lay
 
     srf = grid(lambda x, y: 0.75 + 0.20 * (x * x - y * y), -1.9, 1.9, -1.9, 1.9)
-    chart = CourseChart(srf)
+    chart = ConformalChart(srf, plan=rect(1.4 + L, 1.4 + L))
     tiles = lay(chart, herringbone(chart, L, WD, J), T)
     solids = cut_at_outline(tiles, rect(1.4, 1.4))
     return groups_of(solids, key=lambda s: 0 if s["kind"] == "A" else 1), len(solids), ([-1.45, -1.45, 0.3], [1.45, 1.45, 1.2]), -40.0, 38.0
@@ -93,16 +93,10 @@ def floor_plane(z: float = 0.0):
 
 
 def s16_sail():
-    from stereotomy.flat_tiles import CourseChart, cut_at_outline, lay, running_bond
+    from stereotomy.flat_tiles import cut_at_outline
 
-    a, b, h = 1.6, 1.4, 1.1
-    r = (a * a + b * b + h * h) / (2.0 * h)
-    srf = grid(lambda x, y: h - r + np.sqrt(np.maximum(r * r - x * x - y * y, 0.0)), -2.05, 2.05, -1.85, 1.85)
-    chart = CourseChart(srf)
-    tiles = lay(chart, running_bond(chart, L, WD, J), T)
-    solids = cut_at_outline(tiles, rect(a, b), [floor_plane()])
+    solids = cut_at_outline(sail_tiles(), rect(1.6, 1.4), [floor_plane()])
     return groups_of(solids), len(solids), ([-1.65, -1.45, 0.0], [1.65, 1.45, 1.15]), -42.0, 34.0
-
 
 def barrel_grid(span, rise, depth, along_axis=True, grow=0.35):
     from stereotomy.flat_tiles import GridSurface
@@ -147,8 +141,7 @@ def s16_two_layers():
 
 
 def s16_groin():
-    from shapely.geometry import MultiPolygon, Polygon
-    from stereotomy.flat_tiles import CourseChart, GridSurface, cut_at_outline, lay, running_bond
+    from stereotomy.flat_tiles import ConformalChart, GridSurface, cut_solids, lay, running_bond
 
     a, rise = 1.8, 1.4
     r = (a * a + rise * rise) / (2.0 * rise)
@@ -161,45 +154,35 @@ def s16_groin():
             y, z = r * np.sin(th), rise - r + r * np.cos(th)
             return np.stack([y, x, z] if swap else [x, y, z], axis=-1)
 
-        chart = CourseChart(GridSurface.from_function(f, 361, 361))
+        chart = ConformalChart(GridSurface.from_function(f, 361, 361), plan=rect(a + L, a + L))
         tiles = lay(chart, running_bond(chart, L, WD, J), T)
-        tri = [Polygon([(0, 0), (a, -a), (a, a)]), Polygon([(0, 0), (-a, a), (-a, -a)])]
-        if swap:
-            tri = [Polygon([(y, x) for x, y in t.exterior.coords]) for t in tri]
-        solids += cut_at_outline(tiles, MultiPolygon(tri), [floor_plane()])
+        # each web is the triangle between the two groins and its wall: three plumb planes clip a tile exactly,
+        # the groin planes half a joint off the groin so the webs meet across a mortar joint
+        g = 0.5 * J / np.sqrt(2.0)
+        for sx in (1.0, -1.0):
+            web = [((sx * g, -g, 0.0), (-sx, 1.0, 0.0)), ((sx * g, g, 0.0), (-sx, -1.0, 0.0)), ((sx * a, 0.0, 0.0), (sx, 0.0, 0.0))]
+            if swap:
+                web = [((o[1], o[0], o[2]), (n[1], n[0], n[2])) for o, n in web]
+            for t in tiles:
+                pieces, was_cut = cut_solids(t, None, web + [floor_plane()])
+                solids += [dict(piece, kind=t.kind, course=t.course, layer=t.layer, cut=was_cut) for piece in pieces]
     return groups_of(solids), len(solids), ([-1.85, -1.85, 0.0], [1.85, 1.85, 1.45]), -36.0, 34.0
 
 
 def s16_rings():
-    from stereotomy.flat_tiles import Tile, cut_at_outline
+    from stereotomy.flat_tiles import along_courses, cut_at_outline
 
     radius, zc, top = 2.4, -0.6, np.radians(80.0)
-    lo = np.arcsin(zc / radius * -1.0) - 0.06
-    pitch = WD + J
-    tiles = []
-    k = 0
-    phi = lo
-    while phi + pitch / radius < top:
-        pm = phi + 0.5 * pitch / radius
-        rr = radius * np.cos(pm)
-        circ = 2 * np.pi * rr
-        m = int(np.floor(circ / (L + J)))
-        rest = circ - m * (L + J)
-        start = 0.5 * (L + J) * (k % 2) / rr + 1.3 * k
-        units = [L] * m + ([rest - J] if rest - J > 0.004 else [])
-        t = start
-        for ln in units:
-            tc = t + 0.5 * (ln + J) / rr
-            d = np.array([np.cos(pm) * np.cos(tc), np.cos(pm) * np.sin(tc), np.sin(pm)])
-            east = np.array([-np.sin(tc), np.cos(tc), 0.0])
-            c = np.array([0.0, 0.0, zc]) + radius * d
-            tiles.append(Tile(c, east, np.cross(d, east), d, ln, WD, T, "A" if ln == L else "C", k))
-            t += (ln + J) / rr
-        phi += pitch / radius
-        k += 1
+    centre = np.array([0.0, 0.0, zc])
+    pitch = (WD + J) / radius
+    lat = np.arange(np.arcsin(-zc / radius) - 0.06 + 0.5 * pitch, top, pitch)
+    lon = np.linspace(0.0, 2.0 * np.pi, 721)
+    courses = [(k, centre + radius * np.column_stack([np.cos(p) * np.cos(lon), np.cos(p) * np.sin(lon), np.full_like(lon, np.sin(p))]))
+               for k, p in enumerate(lat)]
+    tiles = along_courses(courses, lambda c: (c - centre) / np.linalg.norm(c - centre), L, WD, J, T, (radius, 0.0))
     solids = cut_at_outline(tiles, None, [floor_plane()])
     for s in solids:
-        s["cut"] = s["cut"] or s["kind"] == "C"
+        s["cut"] = s["cut"] or s["kind"] == "H"
     return groups_of(solids), len(solids), ([-2.4, -2.4, 0.0], [2.4, 2.4, 1.8]), -40.0, 30.0
 
 
@@ -230,16 +213,11 @@ def s10_grammar():
 
 
 def s10_marching():
-    from stereotomy.flat_tiles import CourseChart, cut_at_outline, lay, running_bond
+    from stereotomy.flat_tiles import cut_at_outline
 
-    a, b, h = 1.7, 1.5, 0.95
-    r = (a * a + b * b + h * h) / (2.0 * h)
-    srf = grid(lambda x, y: h - r + np.sqrt(np.maximum(r * r - x * x - y * y, 0.0)), -2.2, 2.2, -2.0, 2.0)
-    chart = CourseChart(srf)
-    tiles = lay(chart, running_bond(chart, L, WD, J, angle=np.radians(45.0)), T)
-    solids = cut_at_outline(tiles, rect(a, b), [floor_plane()])
+    a, b = 1.7, 1.5
+    solids = cut_at_outline(sail_tiles(np.radians(45.0), a=a, b=b, h=0.95), rect(a, b), [floor_plane()])
     return groups_of(solids), len(solids), ([-1.75, -1.55, 0.0], [1.75, 1.55, 1.0]), -45.0, 30.0
-
 
 def build_slide10() -> None:
     render_all(["s10_grammar", "s10_marching"])
@@ -253,6 +231,11 @@ def build_slide10() -> None:
         G.paste_fit(cv, meta["png"], box, (x0, 1060, x1 - x0, 820))
     dr.rectangle((2883, 1985, 3778, 2030), fill=(255, 255, 255))
     dr.text((2887, 2015), "+ Laid past the edge, every tile cut at the outline", fill=G.RGB_TEXT_BLUE, font=font(29, True), anchor="ls")
+    # the heat-field panel is not checked for collisions here, so its caption claims only what it shows
+    dr.rectangle((998, 1985, 1900, 2030), fill=(255, 255, 255))
+    dr.text((1003, 2015), "+ Courses run around the openings", fill=G.RGB_TEXT_BLUE, font=font(29, True), anchor="ls")
+    dr.rectangle((1938, 1985, 2840, 2030), fill=(255, 255, 255))
+    dr.text((1946, 2015), "- Guide curves authored per patch", fill=G.RGB_TEXT_BLUE, font=font(29, True), anchor="ls")
     cv.save(os.path.join(G.OUT_CATALAN, "10_algorithms_comparison.jpg"), quality=92)
 
 
@@ -260,18 +243,16 @@ def build_slide10() -> None:
 # Slide 17: the three tile panels of the state of the art, redone in flat tiles (the block panels stay)
 # ============================================================================
 def s17_stack45():
-    from stereotomy.flat_tiles import cut_at_outline, lay, running_bond
+    from stereotomy.flat_tiles import cut_at_outline
 
-    chart = sail_chart()
-    tiles = lay(chart, running_bond(chart, L, WD, J, stagger=(0.0,), angle=np.pi / 4), T)
-    solids = cut_at_outline(tiles, rect(1.6, 1.4), [floor_plane()])
+    solids = cut_at_outline(sail_tiles(np.pi / 4, stack=True), rect(1.6, 1.4), [floor_plane()])
     return groups_of(solids), len(solids), ([-1.65, -1.45, 0.0], [1.65, 1.45, 1.15]), -42.0, 34.0
 
 
 def s17_hypar_lines():
-    from stereotomy.flat_tiles import CourseChart, cut_at_outline, lay, running_bond
+    from stereotomy.flat_tiles import ConformalChart, cut_at_outline, lay, running_bond
 
-    chart = CourseChart(grid(lambda x, y: 0.75 + 0.20 * (x * x - y * y), -1.9, 1.9, -1.9, 1.9))
+    chart = ConformalChart(grid(lambda x, y: 0.75 + 0.20 * (x * x - y * y), -1.9, 1.9, -1.9, 1.9), plan=rect(1.4 + L, 1.4 + L))
     tiles = lay(chart, running_bond(chart, L, WD, J, angle=np.pi / 4), T)
     solids = cut_at_outline(tiles, rect(1.4, 1.4))
     return groups_of(solids), len(solids), ([-1.45, -1.45, 0.3], [1.45, 1.45, 1.2]), -40.0, 38.0
@@ -425,11 +406,25 @@ def build_slide12() -> None:
 # ============================================================================
 # GIF 20: flat-tile parameter sweep (course angle, bond, vault)
 # ============================================================================
-def sail_chart(a=1.6, b=1.4, h=1.1):
-    from stereotomy.flat_tiles import CourseChart
+def sail_tiles(angle=0.0, stack=False, a=1.6, b=1.4, h=1.1):
+    """Flat tiles on the sail (the sphere through the corners of the 2a x 2b plan): courses at ``angle`` in plan,
+    each a small circle at a whole number of course pitches from the great circle along them, so the courses
+    keep their width, laid in running bond (or stack bond) along each course."""
+    from stereotomy.flat_tiles import along_courses
 
     r = (a * a + b * b + h * h) / (2.0 * h)
-    return CourseChart(grid(lambda x, y: h - r + np.sqrt(np.maximum(r * r - x * x - y * y, 0.0)), -2.05, 2.05, -1.85, 1.85))
+    centre = np.array([0.0, 0.0, h - r])
+    d, e, z = np.array([np.cos(angle), np.sin(angle), 0.0]), np.array([-np.sin(angle), np.cos(angle), 0.0]), np.array([0.0, 0.0, 1.0])
+    t = np.linspace(0.0, np.pi, 1441)
+    tiles = []
+    for k in range(-int(np.hypot(a, b) / (WD + J)) - 2, int(np.hypot(a, b) / (WD + J)) + 3):
+        beta = k * (WD + J) / r
+        pl = centre + r * (np.cos(beta) * (np.outer(np.cos(t), d) + np.outer(np.sin(t), z)) + np.sin(beta) * e)
+        pl = pl[pl[:, 2] > -0.05]
+        if len(pl) > 1:
+            tiles += along_courses([(k, pl)], lambda c: (c - centre) / np.linalg.norm(c - centre), L, WD, J, T, (0.0, 0.0),
+                                   shift=-0.5 * (k % 2) if stack else 0.0)
+    return tiles
 
 
 G20_ANGLES = [0.0, 18.0, 36.0, 54.0, 72.0, 90.0]
@@ -439,11 +434,9 @@ G20_VAULT_NAMES = ["Sail vault", "Barrel vault", "Groin vault", "Hypar saddle", 
 
 
 def g20_angle(i: str):
-    from stereotomy.flat_tiles import cut_at_outline, lay, running_bond
+    from stereotomy.flat_tiles import cut_at_outline
 
-    chart = sail_chart()
-    tiles = lay(chart, running_bond(chart, L, WD, J, angle=np.radians(G20_ANGLES[int(i)])), T)
-    solids = cut_at_outline(tiles, rect(1.6, 1.4), [floor_plane()])
+    solids = cut_at_outline(sail_tiles(np.radians(G20_ANGLES[int(i)])), rect(1.6, 1.4), [floor_plane()])
     return groups_of(solids), len(solids), ([-1.65, -1.45, 0.0], [1.65, 1.45, 1.15]), -42.0, 34.0
 
 
