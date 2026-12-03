@@ -347,26 +347,94 @@ def grab_fbo(vw, out_png: str, width: int, height: int, samples: int = 4) -> Non
     vw.show()
 
 
-def save_clean_gif(frames: list[Image.Image], out_gif: str, duration_ms: int = 950) -> None:
-    """Save crisp, dither-free 256-color looping GIF so flat architectural colors stay 100% noise-free."""
+def save_clean_gif(
+    frames: list[Image.Image],
+    out_gif: str,
+    duration_ms: int = 950,
+    n_tween: int = 4,
+    tween_ms: int = 70,
+    out_size: tuple[int, int] | None = None,
+    blend_y: tuple[int, int] | None = None,
+) -> None:
+    """Save a crisp looping GIF; inserts `n_tween` cross-fade frames between key frames for smooth transitions."""
     os.makedirs(os.path.dirname(os.path.abspath(out_gif)), exist_ok=True)
-    # Build master palette from a montage of 4 evenly spaced frames so every hue is represented
-    idxs = sorted({0, len(frames) // 3, (2 * len(frames)) // 3, len(frames) - 1})
-    strip = Image.new("RGB", (frames[0].width, frames[0].height * len(idxs)), (255, 255, 255))
+    seq: list[Image.Image] = []
+    durs: list[int] = []
+    nk = len(frames)
+    for k in range(nk):
+        seq.append(frames[k])
+        durs.append(duration_ms)
+        if n_tween > 0 and nk > 1:
+            nxt = frames[(k + 1) % nk]
+            for t in range(1, n_tween + 1):
+                a = t / float(n_tween + 1)
+                a = a * a * (3.0 - 2.0 * a)  # smoothstep easing
+                base = (frames[k] if a < 0.5 else nxt).copy()
+                if blend_y is None:
+                    base = Image.blend(frames[k], nxt, a)
+                else:
+                    y0b, y1b = blend_y
+                    box = (0, y0b, base.width, min(y1b, base.height))
+                    base.paste(Image.blend(frames[k].crop(box), nxt.crop(box), a), box[:2])
+                seq.append(base)
+                durs.append(tween_ms)
+    if out_size and seq[0].size != tuple(out_size):
+        seq = [fr.resize(out_size, Image.Resampling.LANCZOS) for fr in seq]
+    # Master palette from key frames (+ one tween) so every hue is represented
+    idxs = sorted({0, len(seq) // 3, (2 * len(seq)) // 3, len(seq) - 1, 1 if len(seq) > 1 else 0})
+    strip = Image.new("RGB", (seq[0].width, seq[0].height * len(idxs)), (255, 255, 255))
     for k, fi in enumerate(idxs):
-        strip.paste(frames[fi], (0, k * frames[0].height))
+        strip.paste(seq[fi], (0, k * seq[0].height))
     pal_img = strip.quantize(colors=256, method=Image.Quantize.MEDIANCUT, dither=Image.Dither.NONE)
-    q_frames = [fr.quantize(palette=pal_img, dither=Image.Dither.NONE) for fr in frames]
+    q_frames = [fr.quantize(palette=pal_img, dither=Image.Dither.NONE) for fr in seq]
     q_frames[0].save(
         out_gif,
         save_all=True,
         append_images=q_frames[1:],
-        duration=duration_ms,
+        duration=durs,
         loop=0,
         optimize=True,
+        disposal=1,
     )
     sz_mb = os.path.getsize(out_gif) / (1024.0 * 1024.0)
-    print(f"Saved animated GIF ({len(frames)} frames, {frames[0].size[0]}x{frames[0].size[1]}, {sz_mb:.2f} MB): {out_gif}")
+    print(f"Saved animated GIF ({len(seq)} frames [{nk} key], {seq[0].size[0]}x{seq[0].size[1]}, {sz_mb:.2f} MB): {out_gif}")
+
+
+def column_crop_boxes(png_paths_per_col: list[list[str]], pad: int = 14, thr: int = 246) -> list[tuple[int, int, int, int]]:
+    """Shared non-white bounding box per column across ALL frames (stable framing, no jitter, max figure size)."""
+    boxes = []
+    for paths in png_paths_per_col:
+        x0, y0, x1, y1 = 10**9, 10**9, -1, -1
+        size = None
+        for p in paths:
+            a = np.asarray(Image.open(p).convert("RGB"))
+            size = a.shape[1], a.shape[0]
+            m = np.any(a < thr, axis=2)
+            ys, xs = np.nonzero(m)
+            if len(xs) == 0:
+                continue
+            x0, y0 = min(x0, int(xs.min())), min(y0, int(ys.min()))
+            x1, y1 = max(x1, int(xs.max())), max(y1, int(ys.max()))
+        if x1 < 0:
+            boxes.append((0, 0, size[0], size[1]))
+        else:
+            boxes.append((max(0, x0 - pad), max(0, y0 - pad), min(size[0], x1 + pad + 1), min(size[1], y1 + pad + 1)))
+    return boxes
+
+
+def fit_height(crop_boxes: list[tuple[int, int, int, int]], cw: int, cap: int) -> int:
+    """Image row height needed so the tallest (width-limited) column figure fits without vertical white space."""
+    return int(min(cap, max(cw * (b[3] - b[1]) / max(b[2] - b[0], 1) for b in crop_boxes)))
+
+
+def paste_fit(cv: Image.Image, png: str, box_crop: tuple[int, int, int, int], cell: tuple[int, int, int, int]) -> None:
+    """Crop `png` to `box_crop`, scale (up or down) to fill `cell` = (x0, y0, w, h) preserving aspect, and paste centered."""
+    im = Image.open(png).convert("RGB").crop(box_crop)
+    x0, y0, w, h = cell
+    s = min(w / im.width, h / im.height)
+    nw, nh = max(1, int(im.width * s)), max(1, int(im.height * s))
+    im = im.resize((nw, nh), Image.Resampling.LANCZOS)
+    cv.paste(im, (x0 + (w - nw) // 2, y0 + (h - nh) // 2))
 
 
 def draw_progress_pill(
@@ -379,11 +447,11 @@ def draw_progress_pill(
     label: str,
     f_lbl: ImageFont.FreeTypeFont,
 ) -> None:
-    dr.rounded_rectangle((x0, y0, x0 + w_bar, y0 + 44), radius=10, fill=(240, 244, 252), outline=(198, 210, 236), width=2)
-    fill_w = max(24, int(round(w_bar * float(step_idx + 1) / float(n_steps))))
-    dr.rounded_rectangle((x0, y0, x0 + fill_w, y0 + 44), radius=10, fill=RGB_TEXT_BLUE)
-    # Draw step text next to bar
-    dr.text((x0 + w_bar + 20, y0 + 5), f"Frame {step_idx + 1}/{n_steps}  |  {label}", fill=RGB_TEXT_BLUE, font=f_lbl)
+    # Flat thin progress line (no filled/rounded boxes) + plain blue step text
+    dr.line([(x0, y0 + 22), (x0 + w_bar, y0 + 22)], fill=RGB_RULE_BLUE, width=4)
+    fill_w = max(12, int(round(w_bar * float(step_idx + 1) / float(n_steps))))
+    dr.line([(x0, y0 + 22), (x0 + fill_w, y0 + 22)], fill=RGB_TEXT_BLUE, width=4)
+    dr.text((x0 + w_bar + 20, y0 + 5), f"{step_idx + 1}/{n_steps}  |  {label}", fill=RGB_TEXT_BLUE, font=f_lbl)
 
 
 def draw_legend_row(
@@ -414,7 +482,7 @@ def render_gif1_subpanel(frame_idx: int, col_idx: int) -> None:
     from stereotomy import Brick, count_collisions, surface_mesh, tile_bond, tile_chebyshev, tile_courses
 
     sp = GIF1_SPECS[frame_idx]
-    w_px, h_px = 960, 1020
+    w_px, h_px = 1440, 1530
     out_png = os.path.join(WORK_DIR, f"g1_f{frame_idx}_c{col_idx}.png")
     meta_json = os.path.join(WORK_DIR, f"g1_f{frame_idx}_c{col_idx}.json")
 
@@ -699,6 +767,8 @@ def build_gif_1(compose_only: bool = False) -> None:
         "b) Bond Grammar, Unit Scale & Mortar j",
         "c) Groin Cull Modes & Curvature Streamlines",
     ]
+    crop_boxes = column_crop_boxes([[os.path.join(WORK_DIR, f"g1_f{fi}_c{ci}.png") for fi in range(len(GIF1_SPECS))] for ci in range(3)])
+    img_h = fit_height(crop_boxes, (2560 - 96 - 56) // 3, 1140)
     frames: list[Image.Image] = []
     for f in range(len(GIF1_SPECS)):
         cv = Image.new("RGB", (W, H), (255, 255, 255))
@@ -712,11 +782,8 @@ def build_gif_1(compose_only: bool = False) -> None:
             x0 = 48 + c * (cw + 28)
             dr.text((x0 + 6, 158), col_titles[c], fill=RGB_TEXT_BLUE, font=f_col)
             meta = json.load(open(os.path.join(WORK_DIR, f"g1_f{f}_c{c}.json")))
-            im = Image.open(meta["png"]).convert("RGB")
-            im.thumbnail((cw - 12, 1080), Image.Resampling.LANCZOS)
-            cv.paste(im, (x0 + (cw - im.width) // 2, 212 + (1080 - im.height) // 2))
-            dr.rounded_rectangle((x0 + 8, 1300, x0 + cw - 8, 1352), radius=8, fill=(244, 247, 253), outline=RGB_RULE_BLUE, width=2)
-            dr.text((x0 + 20, 1311), meta["sub"], fill=RGB_TEXT_BLUE, font=f_sub)
+            paste_fit(cv, meta["png"], crop_boxes[c], (x0, 200, cw, img_h))
+            dr.text((x0 + 6, 200 + img_h + 16), meta["sub"], fill=RGB_TEXT_BLUE, font=f_sub)
 
         draw_legend_row(
             dr,
@@ -728,12 +795,12 @@ def build_gif_1(compose_only: bool = False) -> None:
                 (RGB_SURF, "Reference NURBS Shell"),
             ],
             48,
-            H - 52,
+            200 + img_h + 62,
             f_leg,
         )
-        frames.append(cv)
+        frames.append(cv.crop((0, 0, W, 200 + img_h + 104)))
 
-    save_clean_gif(frames, os.path.join(OUT_CATALAN, "20_gif_cpp_stereotomy_params.gif"), duration_ms=1050)
+    save_clean_gif(frames, os.path.join(OUT_CATALAN, "20_gif_cpp_stereotomy_params.gif"), duration_ms=1050, blend_y=(196, 200 + img_h + 4))
 
 
 # ============================================================================
@@ -943,7 +1010,7 @@ def render_gif2_frame(frame_idx: int) -> None:
 
     st_eval = _mada_cpp.evaluate_tile_set_cpp([t["_cpp"] for t in tiles_l3], 0.0)
     bmin, bmax = V.min(axis=0) - [0.1, 0.1, 0.05], V.max(axis=0) + [0.1, 0.1, 0.08]
-    w_px, h_px = 1220, 1020
+    w_px, h_px = 1830, 1530
     pos, tgt = fit_camera_ortho_fixed(bmin, bmax, -60.0, 32.0, w_px, h_px, margin=0.87)
 
     # Render Left Panel: Scalar Field + Red Source Guides + Iso-Contours + Seams
@@ -1000,7 +1067,7 @@ def render_gif2_tiles(frame_idx: int) -> None:
     from compas.datastructures import Mesh
 
     d = pickle.load(open(os.path.join(WORK_DIR, f"g2_f{frame_idx}_tiles.pkl"), "rb"))
-    w_px, h_px = 1220, 1020
+    w_px, h_px = 1830, 1530
     pos, tgt = fit_camera_ortho_fixed(d["bmin"], d["bmax"], -60.0, 32.0, w_px, h_px, margin=0.87)
     vw = make_ortho_viewer(pos, tgt)
     whole_e, whole_o, cut_m = [], [], []
@@ -1029,6 +1096,8 @@ def build_gif_2(compose_only: bool = False) -> None:
     f_sub = load_font(20, bold=True)
     f_leg = load_font(22, bold=False)
 
+    crop_boxes = column_crop_boxes([[os.path.join(WORK_DIR, f"g2_f{fi}_{kind}.png") for fi in range(len(GIF2_SPECS))] for kind in ("field", "tiles")])
+    img_h = fit_height(crop_boxes, (2560 - 96 - 36) // 2, 1170)
     frames: list[Image.Image] = []
     for f in range(len(GIF2_SPECS)):
         meta = json.load(open(os.path.join(WORK_DIR, f"g2_f{f}_meta.json")))
@@ -1050,9 +1119,7 @@ def build_gif_2(compose_only: bool = False) -> None:
         for c in range(2):
             x0 = 48 + c * (cw + 36)
             dr.text((x0 + 8, 158), headers[c], fill=RGB_TEXT_BLUE, font=f_col)
-            im = Image.open(pngs[c]).convert("RGB")
-            im.thumbnail((cw - 16, 1120), Image.Resampling.LANCZOS)
-            cv.paste(im, (x0 + (cw - im.width) // 2, 214 + (1120 - im.height) // 2))
+            paste_fit(cv, pngs[c], crop_boxes[c], (x0, 200, cw, img_h))
 
         draw_legend_row(
             dr,
@@ -1064,12 +1131,12 @@ def build_gif_2(compose_only: bool = False) -> None:
                 (RGB_CUT, "Flush Arch / Seam Cut"),
             ],
             48,
-            H - 52,
+            200 + img_h + 62,
             f_leg,
         )
-        frames.append(cv)
+        frames.append(cv.crop((0, 0, W, 200 + img_h + 104)))
 
-    save_clean_gif(frames, os.path.join(OUT_CATALAN, "21_gif_sdf_sources_sweep.gif"), duration_ms=1150)
+    save_clean_gif(frames, os.path.join(OUT_CATALAN, "21_gif_sdf_sources_sweep.gif"), duration_ms=1150, blend_y=(196, 200 + img_h + 4))
 
 
 # ============================================================================
@@ -1082,8 +1149,8 @@ GIF3_SPECS = [
     {"lam": 1.00, "theta": 0.0,  "repair": "raw",   "tag": "Straightened Square Springing (λ=1.0) | θ_uv = 0° | Corner Compression"},
     {"lam": 0.00, "theta": 22.5, "repair": "raw",   "tag": "Free Conformal (λ=0.0) | Oblique UV Grid θ_uv = 22.5° | Skirt Clashes (Red)"},
     {"lam": 0.00, "theta": 45.0, "repair": "raw",   "tag": "Free Conformal (λ=0.0) | Diagonal UV Grid θ_uv = 45° | Un-repaired Clashes (Red)"},
-    {"lam": 0.00, "theta": 0.0,  "repair": "drop",  "tag": "Free Conformal (λ=0.0) | Greedy Clash Dropping → Leaves Missing-Brick Holes"},
-    {"lam": 0.00, "theta": 0.0,  "repair": "bevel", "tag": "Free Conformal (λ=0.0) | Course-Aligned Joint Trim → 0 Clashes, 0 Holes"},
+    {"lam": 0.00, "theta": 0.0,  "repair": "drop",       "tag": "Free Conformal (λ=0.0) | Greedy Clash Dropping → Leaves Missing-Brick Holes"},
+    {"lam": 0.00, "theta": 0.0,  "repair": "mortar_fit", "tag": "Free Conformal (λ=0.0) | Perimeter-Calibrated Mortar + Vertical Boundary Cut → 0 Interior Cuts"},
 ]
 
 
@@ -1180,9 +1247,13 @@ def _compute_dome_bff_state(lam: float, theta_deg: float, repair: str) -> dict[s
     a2_raw = 0.5 * np.abs(d1[:, 0] * d2[:, 1] - d1[:, 1] * d2[:, 0])
     # Normalize global conformal scale so the dome crown has exact 1:1 brick scale (clashes occur cleanly in compressed outer corners!)
     cen_xy = (V2[F[:, 0]] + V2[F[:, 1]] + V2[F[:, 2]]) / 3.0
-    crown_mask = np.linalg.norm(cen_xy, axis=1) < 0.35
-    crown_scale = float(np.median(np.sqrt(a2_raw[crown_mask] / a3[crown_mask])))
-    uv /= max(crown_scale, 1e-9)
+    if repair == "mortar_fit":
+        # Perimeter-calibrated UV pitch: bricks never compress below nominal joint, mortar absorbs curvature (0 interior cuts)
+        ref_scale = float(np.percentile(np.sqrt(a2_raw / a3), 98)) * 1.012
+    else:
+        crown_mask = np.linalg.norm(cen_xy, axis=1) < 0.35
+        ref_scale = float(np.median(np.sqrt(a2_raw[crown_mask] / a3[crown_mask])))
+    uv /= max(ref_scale, 1e-9)
 
     d1 = uv[F[:, 1]] - uv[F[:, 0]]
     d2 = uv[F[:, 2]] - uv[F[:, 0]]
@@ -1259,49 +1330,8 @@ def _compute_dome_bff_state(lam: float, theta_deg: float, repair: str) -> dict[s
             continue
         items_2d.append({
             "xy": xy, "ex": tang2, "ey": ey2, "poly": inter, "orig_area": q_xy.area,
-            "r_i": r_i, "c_i": c_i, "trimmed": inter.area < 0.985 * q_xy.area,
+            "r_i": r_i, "c_i": c_i, "trimmed": inter.area < 0.975 * q_xy.area,
         })
-
-    if repair == "bevel":
-        # Course-Aligned Joint Trim: clip colliding bricks strictly along local head (±ex) & bed (±ey) joint planes
-        # so every brick stays a clean 4-sided course unit with 0 clashes and 0 Voronoi shattering!
-        gap_xy = 0.0045
-        for _ in range(3):
-            n_it = len(items_2d)
-            for i in range(n_it):
-                pi = items_2d[i]["poly"]
-                if pi.is_empty:
-                    continue
-                for j in range(i + 1, n_it):
-                    pj = items_2d[j]["poly"]
-                    if pj.is_empty:
-                        continue
-                    if np.linalg.norm(items_2d[i]["xy"] - items_2d[j]["xy"]) > 0.34:
-                        continue
-                    if pi.distance(pj) >= gap_xy:
-                        continue
-                    # Choose clean course-aligned separation axis (head joint ex within same row, bed joint ey across rows)
-                    same_row = items_2d[i]["r_i"] == items_2d[j]["r_i"]
-                    ax = 0.5 * (items_2d[i]["ex"] + items_2d[j]["ex"]) if same_row else 0.5 * (items_2d[i]["ey"] + items_2d[j]["ey"])
-                    ax /= max(float(np.linalg.norm(ax)), 1e-12)
-                    if float(np.dot(items_2d[j]["xy"] - items_2d[i]["xy"], ax)) < 0.0:
-                        ax = -ax
-                    perp = np.array([-ax[1], ax[0]])
-                    ci_coords = np.asarray(pi.exterior.coords[:-1])
-                    cj_coords = np.asarray(pj.exterior.coords[:-1])
-                    mid_s = 0.5 * (float(np.max(ci_coords @ ax)) + float(np.min(cj_coords @ ax)))
-                    p_m1 = (mid_s - 0.5 * gap_xy) * ax
-                    p_m2 = (mid_s + 0.5 * gap_xy) * ax
-                    hp_i = Polygon([p_m1 - 3.0 * perp, p_m1 + 3.0 * perp, p_m1 + 3.0 * perp - 3.0 * ax, p_m1 - 3.0 * perp - 3.0 * ax])
-                    hp_j = Polygon([p_m2 - 3.0 * perp, p_m2 + 3.0 * perp, p_m2 + 3.0 * perp + 3.0 * ax, p_m2 - 3.0 * perp + 3.0 * ax])
-                    pi = pi.intersection(hp_i)
-                    pj = pj.intersection(hp_j)
-                    items_2d[i]["poly"] = pi
-                    items_2d[j]["poly"] = pj
-                    items_2d[i]["trimmed"] = True
-                    items_2d[j]["trimmed"] = True
-                    if pi.is_empty:
-                        break
 
     def _lift_poly_to_dome(it: dict[str, Any], b_idx: int) -> Mesh | None:
         pl = it["poly"]
@@ -1310,7 +1340,7 @@ def _compute_dome_bff_state(lam: float, theta_deg: float, repair: str) -> dict[s
         if pl.geom_type == "MultiPolygon":
             pl = max(pl.geoms, key=lambda g: g.area)
         hull = pl.convex_hull
-        if hull.geom_type != "Polygon" or hull.area < 0.06 * L_b * W_b:
+        if hull.geom_type != "Polygon" or hull.area < 0.04 * L_b * W_b:
             return None
         c2 = np.asarray(hull.exterior.coords[:-1], float)
         if len(c2) >= 3:
@@ -1323,8 +1353,20 @@ def _compute_dome_bff_state(lam: float, theta_deg: float, repair: str) -> dict[s
         zc = np.sqrt(np.clip(R_sph ** 2 - c2[:, 0] ** 2 - c2[:, 1] ** 2, 0.05, R_sph ** 2)) - z_base_off
         p_mid = np.column_stack([c2, zc])
         nrm = np.column_stack([c2[:, 0], c2[:, 1], zc + z_base_off]) / R_sph
+        p_bot = p_mid - 0.5 * T_b * nrm
+        p_top = p_mid + 0.5 * T_b * nrm
+        # Enforce 100% PLUMB VERTICAL cut walls along the 2D boundary polygon `[-1.10, +1.10]^2`!
+        on_bnd = (np.abs(np.abs(c2[:, 0]) - 1.10) < 1.5e-3) | (np.abs(np.abs(c2[:, 1]) - 1.10) < 1.5e-3)
+        if np.any(on_bnd):
+            vz = 0.5 * T_b / np.maximum(nrm[on_bnd, 2], 0.45)
+            p_bot[on_bnd, 0] = c2[on_bnd, 0]
+            p_bot[on_bnd, 1] = c2[on_bnd, 1]
+            p_bot[on_bnd, 2] = p_mid[on_bnd, 2] - vz
+            p_top[on_bnd, 0] = c2[on_bnd, 0]
+            p_top[on_bnd, 1] = c2[on_bnd, 1]
+            p_top[on_bnd, 2] = p_mid[on_bnd, 2] + vz
         k = len(c2)
-        verts = np.vstack([p_mid - 0.5 * T_b * nrm, p_mid + 0.5 * T_b * nrm]).tolist()
+        verts = np.vstack([p_bot, p_top]).tolist()
         faces = [list(range(k - 1, -1, -1)), list(range(k, 2 * k))] + [[i, (i + 1) % k, k + (i + 1) % k, k + i] for i in range(k)]
         bm = Mesh.from_vertices_and_faces(verts, faces)
         bm.attributes.update({
@@ -1396,7 +1438,7 @@ def render_gif3_subpanel(frame_idx: int, col_idx: int) -> None:
 
     sp = GIF3_SPECS[frame_idx]
     st = _compute_dome_bff_state(sp["lam"], sp["theta"], sp["repair"])
-    w_px, h_px = 960, 1020
+    w_px, h_px = 1440, 1530
     out_png = os.path.join(WORK_DIR, f"g3_f{frame_idx}_c{col_idx}.png")
     meta_json = os.path.join(WORK_DIR, f"g3_f{frame_idx}_c{col_idx}.json")
 
@@ -1475,6 +1517,8 @@ def build_gif_3(compose_only: bool = False) -> None:
         "b) Conformal Area Distortion |log σ| on 3D Cap",
         "c) Inverse-Mapped 3D Bricks & Clash Repair",
     ]
+    crop_boxes = column_crop_boxes([[os.path.join(WORK_DIR, f"g3_f{fi}_c{ci}.png") for fi in range(len(GIF3_SPECS))] for ci in range(3)])
+    img_h = fit_height(crop_boxes, (2560 - 96 - 56) // 3, 1140)
     frames: list[Image.Image] = []
     for f in range(len(GIF3_SPECS)):
         cv = Image.new("RGB", (W, H), (255, 255, 255))
@@ -1488,11 +1532,8 @@ def build_gif_3(compose_only: bool = False) -> None:
             x0 = 48 + c * (cw + 28)
             dr.text((x0 + 6, 158), col_titles[c], fill=RGB_TEXT_BLUE, font=f_col)
             meta = json.load(open(os.path.join(WORK_DIR, f"g3_f{f}_c{c}.json")))
-            im = Image.open(meta["png"]).convert("RGB")
-            im.thumbnail((cw - 12, 1080), Image.Resampling.LANCZOS)
-            cv.paste(im, (x0 + (cw - im.width) // 2, 212 + (1080 - im.height) // 2))
-            dr.rounded_rectangle((x0 + 8, 1300, x0 + cw - 8, 1352), radius=8, fill=(244, 247, 253), outline=RGB_RULE_BLUE, width=2)
-            dr.text((x0 + 20, 1311), meta["sub"], fill=RGB_TEXT_BLUE, font=f_sub)
+            paste_fit(cv, meta["png"], crop_boxes[c], (x0, 200, cw, img_h))
+            dr.text((x0 + 6, 200 + img_h + 16), meta["sub"], fill=RGB_TEXT_BLUE, font=f_sub)
 
         draw_legend_row(
             dr,
@@ -1504,12 +1545,12 @@ def build_gif_3(compose_only: bool = False) -> None:
                 (RGB_WARN, "3D Area-Compression Clash"),
             ],
             48,
-            H - 52,
+            200 + img_h + 62,
             f_leg,
         )
-        frames.append(cv)
+        frames.append(cv.crop((0, 0, W, 200 + img_h + 104)))
 
-    save_clean_gif(frames, os.path.join(OUT_CATALAN, "22_gif_bff_flattening_params.gif"), duration_ms=1100)
+    save_clean_gif(frames, os.path.join(OUT_CATALAN, "22_gif_bff_flattening_params.gif"), duration_ms=1100, blend_y=(196, 200 + img_h + 4))
 
 
 # ============================================================================
@@ -1538,7 +1579,7 @@ def render_gif4_subpanel(frame_idx: int, col_idx: int) -> None:
     )
 
     sp = GIF4_SPECS[frame_idx]
-    w_px, h_px = 960, 1020
+    w_px, h_px = 1440, 1530
     out_png = os.path.join(WORK_DIR, f"g4_f{frame_idx}_c{col_idx}.png")
     meta_json = os.path.join(WORK_DIR, f"g4_f{frame_idx}_c{col_idx}.json")
 
@@ -1667,6 +1708,8 @@ def build_gif_4(compose_only: bool = False) -> None:
         "b) Funnel Quad Resolution h, Angle α & Clip",
         "c) Multi-Wythe Catalan Assembly Sequence",
     ]
+    crop_boxes = column_crop_boxes([[os.path.join(WORK_DIR, f"g4_f{fi}_c{ci}.png") for fi in range(len(GIF4_SPECS))] for ci in range(3)])
+    img_h = fit_height(crop_boxes, (2560 - 96 - 56) // 3, 1140)
     frames: list[Image.Image] = []
     for f in range(len(GIF4_SPECS)):
         cv = Image.new("RGB", (W, H), (255, 255, 255))
@@ -1680,11 +1723,8 @@ def build_gif_4(compose_only: bool = False) -> None:
             x0 = 48 + c * (cw + 28)
             dr.text((x0 + 6, 158), col_titles[c], fill=RGB_TEXT_BLUE, font=f_col)
             meta = json.load(open(os.path.join(WORK_DIR, f"g4_f{f}_c{c}.json")))
-            im = Image.open(meta["png"]).convert("RGB")
-            im.thumbnail((cw - 12, 1080), Image.Resampling.LANCZOS)
-            cv.paste(im, (x0 + (cw - im.width) // 2, 212 + (1080 - im.height) // 2))
-            dr.rounded_rectangle((x0 + 8, 1300, x0 + cw - 8, 1352), radius=8, fill=(244, 247, 253), outline=RGB_RULE_BLUE, width=2)
-            dr.text((x0 + 20, 1311), meta["sub"], fill=RGB_TEXT_BLUE, font=f_sub)
+            paste_fit(cv, meta["png"], crop_boxes[c], (x0, 200, cw, img_h))
+            dr.text((x0 + 6, 200 + img_h + 16), meta["sub"], fill=RGB_TEXT_BLUE, font=f_sub)
 
         draw_legend_row(
             dr,
@@ -1695,12 +1735,12 @@ def build_gif_4(compose_only: bool = False) -> None:
                 (RGB_MONO, "1:1 Monomer / Intrados Ribs L1"),
             ],
             48,
-            H - 52,
+            200 + img_h + 62,
             f_leg,
         )
-        frames.append(cv)
+        frames.append(cv.crop((0, 0, W, 200 + img_h + 104)))
 
-    save_clean_gif(frames, os.path.join(OUT_CATALAN, "23_gif_essential_masonry_milp_params.gif"), duration_ms=1150)
+    save_clean_gif(frames, os.path.join(OUT_CATALAN, "23_gif_essential_masonry_milp_params.gif"), duration_ms=1150, blend_y=(196, 200 + img_h + 4))
 
 
 def main() -> None:

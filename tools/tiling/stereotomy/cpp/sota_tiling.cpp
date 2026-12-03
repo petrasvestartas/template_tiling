@@ -96,7 +96,8 @@ std::optional<BrickSolid> build_planar_quad_block(
             ));
         }
 
-        const double hm = 0.5 * mortar;
+        const double sag_extra = 0.25 * vec_len(edge_dir) * vec_len(n[edge_b[e]] - n[edge_a[e]]);
+        const double hm = 0.5 * mortar + sag_extra;
         // Account for chord sagitta on curved staggered bed joints so adjacent planar faces never graze
         Point plane_pt(mid[0] - hm * out_n[0], mid[1] - hm * out_n[1], mid[2] - hm * out_n[2]);
         solid = clip_brick_halfspace(*solid, plane_pt, out_n);
@@ -1333,7 +1334,7 @@ std::tuple<std::vector<BrickSolid>, std::vector<SurfaceCurve>, CullReport> tile_
     bool z_centered,
     double border_inset
 ) {
-    const double nom_w = std::max(spacing, 0.05);
+    const double nom_w = std::max(spacing, brick_dims[1] + mortar + 0.002);
     const double nom_step = std::max(brick_dims[0] + mortar, 0.06);
     const double thick = std::max(brick_dims[2], 0.01);
 
@@ -1457,9 +1458,17 @@ std::tuple<std::vector<BrickSolid>, std::vector<SurfaceCurve>, CullReport> tile_
     }
     extend_ends(c_master);
 
+    // Course-phase search: shift the whole course family by phase*nom_w and keep the phase that produces the
+    // fewest tiny boundary closers (eliminates pairs of small triangles "kissing" at domain corners).
+    auto build_for_phase = [&](double phase_w, std::vector<SurfaceCurve>& out_curves) -> std::vector<BrickSolid> {
+    std::vector<OffsetSample> c_base = c_master;
+    if (std::abs(phase_w) > 1e-9) {
+        auto sh = step_offset_curve(c_master, phase_w * nom_w);
+        if (sh.size() >= 4) c_base = std::move(sh);
+    }
     std::vector<std::vector<OffsetSample>> neg_lines, pos_lines;
     {
-        auto cur = step_offset_curve(c_master, -0.5 * nom_w);
+        auto cur = step_offset_curve(c_base, -0.5 * nom_w);
         if (cur.size() >= 4) {
             neg_lines.push_back(cur);
             for (int r = 0; r < 64; ++r) {
@@ -1471,7 +1480,7 @@ std::tuple<std::vector<BrickSolid>, std::vector<SurfaceCurve>, CullReport> tile_
         }
     }
     {
-        auto cur = step_offset_curve(c_master, +0.5 * nom_w);
+        auto cur = step_offset_curve(c_base, +0.5 * nom_w);
         if (cur.size() >= 4) {
             pos_lines.push_back(cur);
             for (int r = 0; r < 64; ++r) {
@@ -1485,7 +1494,7 @@ std::tuple<std::vector<BrickSolid>, std::vector<SurfaceCurve>, CullReport> tile_
 
     std::reverse(neg_lines.begin(), neg_lines.end());
     std::vector<std::vector<Point>> lines;
-    std::vector<SurfaceCurve> out_curves;
+    out_curves.clear();
     int cid = 0;
     auto push_line = [&](const std::vector<OffsetSample>& os) {
         std::vector<Point> pts;
@@ -1504,7 +1513,7 @@ std::tuple<std::vector<BrickSolid>, std::vector<SurfaceCurve>, CullReport> tile_
     for (const auto& nl : neg_lines) push_line(nl);
     for (const auto& pl : pos_lines) push_line(pl);
     if (lines.size() < 2) {
-        return {{}, std::move(raw_curves), rep};
+        return std::vector<BrickSolid>{};
     }
 
     // Helper: closest point onto a polyline, flagging whether it hit an interior segment vs clamped endpoint
@@ -1618,6 +1627,7 @@ std::tuple<std::vector<BrickSolid>, std::vector<SurfaceCurve>, CullReport> tile_
         };
 
         double s_enter = samp.back().s, s_exit = 0.0;
+        double s_fin = samp.back().s, s_fout = 0.0;
         bool any_in = false;
         const int n_scan = std::max(120, static_cast<int>(std::ceil(samp.back().s / 0.004)));
         for (int is = 0; is <= n_scan; ++is) {
@@ -1627,7 +1637,7 @@ std::tuple<std::vector<BrickSolid>, std::vector<SurfaceCurve>, CullReport> tile_
             auto [any_a, all_a] = pt_inside_3d(qa);
             auto [any_b, all_b] = pt_inside_3d(qb);
             auto [any_m, all_m] = pt_inside_3d(qm);
-            (void)all_a; (void)all_b; (void)all_m;
+            if (all_a && all_b && all_m) { s_fin = std::min(s_fin, sq); s_fout = std::max(s_fout, sq); }
             if (any_a || any_b || any_m) {
                 s_enter = std::min(s_enter, sq);
                 s_exit = std::max(s_exit, sq);
@@ -1653,8 +1663,8 @@ std::tuple<std::vector<BrickSolid>, std::vector<SurfaceCurve>, CullReport> tile_
                 }
             }
         } else if ((s_exit - s_enter) > 0.52 * nom_step) {
-            const double guard_in = s_enter + 0.24 * nom_step;
-            const double guard_out = s_exit - 0.24 * nom_step;
+            const double guard_in = std::max(s_enter + 0.30 * nom_step, std::min(s_fin, s_exit) + 0.30 * nom_step);
+            const double guard_out = std::min(s_exit - 0.30 * nom_step, std::max(s_fout, s_enter) - 0.30 * nom_step);
             std::vector<double> int_cuts;
             if (guard_out >= guard_in) {
                 const int k_min = static_cast<int>(std::floor((guard_in - (s_mid + phase)) / nom_step)) - 1;
@@ -1714,13 +1724,58 @@ std::tuple<std::vector<BrickSolid>, std::vector<SurfaceCurve>, CullReport> tile_
             }
         }
     }
+    return bricks;
+    };
+
+    const double nom_vol = brick_dims[0] * brick_dims[1] * thick;
+    auto score_bricks = [&](const std::vector<BrickSolid>& bs) -> double {
+        double s = 0.0;
+        for (const auto& b : bs) {
+            const double fr = b.volume() / std::max(nom_vol, 1e-12);
+            if (fr < 0.12) s += 3.0;        // tiny triangular chip
+            else if (fr < 0.30) s += 1.0;   // small closer
+        }
+        return s;
+    };
+    std::vector<SurfaceCurve> out_curves;
+    std::vector<BrickSolid> bricks;
+    double best_score = 1e30;
+    for (double ph : {0.0, 0.25, 0.5, -0.25}) {
+        std::vector<SurfaceCurve> oc;
+        auto bs = build_for_phase(ph, oc);
+        if (bs.empty()) continue;
+        const double sc = score_bricks(bs) - 1e-4 * static_cast<double>(bs.size());
+        if (sc < best_score) {
+            best_score = sc;
+            bricks = std::move(bs);
+            out_curves = std::move(oc);
+        }
+    }
+    if (bricks.empty()) {
+        return {{}, std::move(raw_curves), rep};
+    }
 
     rep.initial_count = static_cast<int>(bricks.size());
     rep.remaining_collisions = count_collisions_rtree(bricks, true, 1e-4);
     if (rep.remaining_collisions > 0) {
-        auto [resolved, r2] = CullIntersection::resolve(bricks, "priority", mortar, true, 0.08, 4);
+        std::map<std::pair<int, int>, std::pair<bool, double>> orig_meta;
+        for (const auto& b : bricks) {
+            orig_meta[{b.course_idx, b.brick_idx}] = {b.clipped, b.volume()};
+        }
+        auto [resolved, r2] = CullIntersection::resolve(bricks, "priority", 0.001, true, 0.05, 4);
+        for (auto& b : resolved) {
+            auto it = orig_meta.find({b.course_idx, b.brick_idx});
+            if (it != orig_meta.end() && !it->second.first && b.volume() >= 0.96 * it->second.second) {
+                b.clipped = false;
+            }
+        }
         bricks = std::move(resolved);
         rep = r2;
+        if (count_collisions_rtree(bricks, true, 1e-4) > 0) {
+            auto [res3, r3] = CullIntersection::resolve(bricks, "priority", mortar, true, 0.05, 6);
+            bricks = std::move(res3);
+            rep = r3;
+        }
     } else {
         rep.final_count = rep.initial_count;
     }

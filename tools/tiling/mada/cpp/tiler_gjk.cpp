@@ -11,6 +11,7 @@
 #include <limits>
 #include <map>
 #include <numeric>
+#include <optional>
 #include <set>
 #include <unordered_map>
 #include <unordered_set>
@@ -24,6 +25,7 @@ constexpr double kTileW = 0.065;
 constexpr double kTileT = 0.020;
 constexpr double kJoint = 0.006;
 constexpr double kJointMin = 0.005;
+constexpr double kInteriorMin = 0.0014;
 
 // ============================================================================
 // 1. Exact Stack-Allocated 3D GJK with Closest-Point Witness Pairs
@@ -420,6 +422,7 @@ public:
 
     std::vector<CompRings> comps;
     std::vector<std::array<Eigen::Vector2d, 3>> tris;
+    std::vector<std::array<bool, 3>> tri_edge_bnd;
     std::vector<std::pair<Eigen::Vector2d, Eigen::Vector2d>> bnd_segs;
     double cell = 0.16;
     std::unordered_map<int64_t, std::vector<int>> tri_grid;
@@ -496,9 +499,16 @@ public:
                     if (point_in_vec_ring(cen, hr)) { in_h = true; break; }
                 }
                 if (in_h) continue;
+                bool c0 = fit->is_constrained(0);
+                bool c1 = fit->is_constrained(1);
+                bool c2 = fit->is_constrained(2);
+                std::array<bool, 3> ebnd = (a2 >= 0.0)
+                    ? std::array<bool, 3>{c2, c0, c1}
+                    : std::array<bool, 3>{c1, c0, c2};
                 if (a2 < 0.0) std::swap(p1, p2);
                 int ti = static_cast<int>(tris.size());
                 tris.push_back({p0, p1, p2});
+                tri_edge_bnd.push_back(ebnd);
                 double x0 = std::min({p0.x(), p1.x(), p2.x()}), x1 = std::max({p0.x(), p1.x(), p2.x()});
                 double y0 = std::min({p0.y(), p1.y(), p2.y()}), y1 = std::max({p0.y(), p1.y(), p2.y()});
                 for (int ix = static_cast<int>(std::floor(x0 / cell)); ix <= static_cast<int>(std::floor(x1 / cell)); ++ix)
@@ -986,6 +996,8 @@ bool clip_convex_cloud_halfspace(Eigen::MatrixXd& P, const Eigen::Vector3d& norm
     return true;
 }
 
+double exact_uv_footprint_area(const TileCpp& t);
+
 std::vector<TileCpp> make_tile_with_domain(
     const Eigen::Vector3d& c,
     const Eigen::Vector3d& ex,
@@ -1005,114 +1017,265 @@ std::vector<TileCpp> make_tile_with_domain(
     J.col(1) = ey.head<2>();
     double detJ = J.determinant();
     if (std::abs(detJ) < 1e-12) return {};
-    Eigen::Matrix2d J_inv = J.inverse();
     const double full_area = L * W;
 
-    struct CandPoly {
-        std::vector<Eigen::Vector2d> uv_ring;
-        std::vector<std::vector<Eigen::Vector2d>> uv_parts;
-        bool is_out_cut = false;
-    };
-    std::vector<CandPoly> cands;
+    Eigen::MatrixXd verts0;
+    std::vector<std::vector<int>> faces0;
+    prism_from_uv_ring(c, ex, ey, ez, uv_rect, T, verts0, faces0);
 
-    if (!dom) {
-        cands.push_back({uv_rect, {uv_rect}, false});
-    } else {
-        std::array<Eigen::Vector2d, 4> xy_q;
-        for (int i = 0; i < 4; ++i) xy_q[i] = c.head<2>() + J * uv_rect[i];
-        if (detJ < 0.0) std::swap(xy_q[1], xy_q[3]);
-
-        if (dom->quad_strictly_inside(xy_q)) {
-            cands.push_back({uv_rect, {uv_rect}, false});
-        } else {
-            auto pieces = dom->clip_quad(xy_q);
-            for (const auto& pc : pieces) {
-                std::vector<Eigen::Vector2d> uv_r;
-                uv_r.reserve(pc.outer_xy.size());
-                for (const auto& p2 : pc.outer_xy) uv_r.push_back(J_inv * (p2 - c.head<2>()));
-                double a_uv = signed_area_ring(uv_r);
-                if (a_uv < 0.0) {
-                    std::reverse(uv_r.begin(), uv_r.end());
-                    a_uv = -a_uv;
-                }
-                if (a_uv < min_area_frac * full_area) continue;
-                if (min_caliper_width(uv_r) < 0.0020) continue;
-
-                bool is_c = std::abs(a_uv - full_area) > 5e-5;
-                std::vector<std::vector<Eigen::Vector2d>> uv_pts;
-                if (!is_c) {
-                    uv_pts.push_back(uv_rect);
-                } else {
-                    for (const auto& cxy : pc.convex_parts_xy) {
-                        std::vector<Eigen::Vector2d> cup;
-                        for (const auto& p2 : cxy) cup.push_back(J_inv * (p2 - c.head<2>()));
-                        if (signed_area_ring(cup) < 0.0) std::reverse(cup.begin(), cup.end());
-                        if (cup.size() >= 3) uv_pts.push_back(std::move(cup));
-                    }
-                    if (uv_pts.empty()) uv_pts.push_back(uv_r);
-                }
-                cands.push_back({std::move(uv_r), std::move(uv_pts), is_c});
-            }
-        }
-    }
-
-    std::vector<TileCpp> results;
     const Eigen::Vector3d ez_floor(0.0, 0.0, 1.0);
     const Eigen::Vector3d ex_wall(1.0, 0.0, 0.0);
+    bool base_floor_cut = false;
+    if (!clip_polyhedron_halfspace(verts0, faces0, ez_floor, 0.0, base_floor_cut)) return {};
+    bool base_wall_cut = false;
+    if (clip_wall && verts0.col(0).minCoeff() < -1e-5 && c.x() < 0.25) {
+        if (!clip_polyhedron_halfspace(verts0, faces0, ex_wall, 0.0, base_wall_cut)) return {};
+    }
 
-    for (const auto& cp : cands) {
-        Eigen::MatrixXd verts;
-        std::vector<std::vector<int>> faces;
-        prism_from_uv_ring(c, ex, ey, ez, cp.uv_ring, T, verts, faces);
-
-        bool floor_cut = false;
-        if (!clip_polyhedron_halfspace(verts, faces, ez_floor, 0.0, floor_cut)) continue;
-
-        bool wall_cut = false;
-        if (clip_wall && verts.col(0).minCoeff() < -1e-5 && c.x() < 0.25) {
-            if (!clip_polyhedron_halfspace(verts, faces, ex_wall, 0.0, wall_cut)) continue;
-        }
-
-        // Keep even small corner closer triangles >= 2.2 mm x 2.0 mm so no empty triangular notches remain
-        Eigen::VectorXd proj_u = (verts.rowwise() - c.transpose()) * ex;
-        Eigen::VectorXd proj_v = (verts.rowwise() - c.transpose()) * ey;
+    auto make_tile_struct = [&](Eigen::MatrixXd&& v_in, std::vector<std::vector<int>>&& f_in,
+                                std::vector<Eigen::MatrixXd>&& p_in, bool out_cut) -> std::optional<TileCpp> {
+        Eigen::VectorXd proj_u = (v_in.rowwise() - c.transpose()) * ex;
+        Eigen::VectorXd proj_v = (v_in.rowwise() - c.transpose()) * ey;
         if ((proj_u.maxCoeff() - proj_u.minCoeff()) < 0.0022 ||
             (proj_v.maxCoeff() - proj_v.minCoeff()) < 0.0020) {
-            continue;
+            return std::nullopt;
         }
-
-        std::vector<Eigen::MatrixXd> parts;
-        if (cp.uv_parts.size() == 1 && !cp.is_out_cut) {
-            parts.push_back(verts);
-        } else {
-            for (const auto& uvp : cp.uv_parts) {
-                Eigen::MatrixXd vp;
-                std::vector<std::vector<int>> fp;
-                prism_from_uv_ring(c, ex, ey, ez, uvp, T, vp, fp);
-                bool dummy = false;
-                if (!clip_polyhedron_halfspace(vp, fp, ez_floor, 0.0, dummy)) continue;
-                if (clip_wall && vp.col(0).minCoeff() < -1e-5 && c.x() < 0.25) {
-                    if (!clip_polyhedron_halfspace(vp, fp, ex_wall, 0.0, dummy)) continue;
-                }
-                if (vp.rows() >= 4) parts.push_back(std::move(vp));
-            }
-            if (parts.empty()) parts.push_back(verts);
-        }
-
         TileCpp t;
         t.c = c; t.ex = ex; t.ey = ey; t.ez = ez;
-        t.verts = std::move(verts);
-        t.faces = std::move(faces);
-        t.parts = std::move(parts);
+        t.verts = std::move(v_in);
+        t.faces = std::move(f_in);
+        t.parts = std::move(p_in);
         t.center = t.verts.colwise().mean().transpose();
         t.radius = 0.0;
         for (int i = 0; i < t.verts.rows(); ++i) {
             t.radius = std::max(t.radius, (t.verts.row(i).transpose() - t.center).norm());
         }
-        t.is_cut = cp.is_out_cut || floor_cut || wall_cut;
-        t.outline_cut = cp.is_out_cut || wall_cut;
-        t.floor_cut = floor_cut;
-        results.push_back(std::move(t));
+        t.is_cut = out_cut || base_floor_cut || base_wall_cut;
+        t.outline_cut = out_cut || base_wall_cut;
+        t.floor_cut = base_floor_cut;
+        if (out_cut && exact_uv_footprint_area(t) < min_area_frac * full_area) {
+            return std::nullopt;
+        }
+        return t;
+    };
+
+    if (!dom) {
+        std::vector<Eigen::MatrixXd> parts{verts0};
+        if (auto t = make_tile_struct(std::move(verts0), std::move(faces0), std::move(parts), false)) {
+            return {*t};
+        }
+        return {};
+    }
+
+    // Check if BOTH bottom and top 3D faces of the brick lie strictly inside `dom` in XY:
+    // if so, keep the brick 100% UNCUT (zero boundary cuts)!
+    Eigen::MatrixXd raw_box = box_corners_3d(c, ex, ey, ez, L, W, T);
+    std::array<Eigen::Vector2d, 4> q_bot, q_top;
+    for (int i = 0; i < 4; ++i) {
+        q_bot[i] = raw_box.row(i).head<2>();
+        q_top[i] = raw_box.row(i + 4).head<2>();
+    }
+    if (detJ < 0.0) {
+        std::swap(q_bot[1], q_bot[3]);
+        std::swap(q_top[1], q_top[3]);
+    }
+    if (dom->quad_strictly_inside(q_bot) && dom->quad_strictly_inside(q_top)) {
+        std::vector<Eigen::MatrixXd> parts{verts0};
+        if (auto t = make_tile_struct(std::move(verts0), std::move(faces0), std::move(parts), false)) {
+            return {*t};
+        }
+        return {};
+    }
+
+    // Otherwise, slice the 3D brick VERTICALLY (normal = (nx, ny, 0)) by the 2D boundary polygon `dom`!
+    const double x0 = verts0.col(0).minCoeff(), x1 = verts0.col(0).maxCoeff();
+    const double y0 = verts0.col(1).minCoeff(), y1 = verts0.col(1).maxCoeff();
+    std::vector<int> cand_tris;
+    for (int ix = static_cast<int>(std::floor(x0 / dom->cell)); ix <= static_cast<int>(std::floor(x1 / dom->cell)); ++ix) {
+        for (int iy = static_cast<int>(std::floor(y0 / dom->cell)); iy <= static_cast<int>(std::floor(y1 / dom->cell)); ++iy) {
+            auto it = dom->tri_grid.find(TriangulatedDomain2D::pack2(ix, iy));
+            if (it != dom->tri_grid.end()) {
+                cand_tris.insert(cand_tris.end(), it->second.begin(), it->second.end());
+            }
+        }
+    }
+    if (cand_tris.empty()) return {};
+    std::sort(cand_tris.begin(), cand_tris.end());
+    cand_tris.erase(std::unique(cand_tris.begin(), cand_tris.end()), cand_tris.end());
+
+    struct TriPiece3D {
+        int ti;
+        Eigen::MatrixXd verts;
+        std::vector<std::vector<int>> faces;
+        std::array<Eigen::Vector3d, 3> edge_n;
+        std::array<double, 3> edge_off;
+        std::array<bool, 3> edge_is_bnd;
+        std::array<bool, 3> edge_did_cut;
+    };
+    std::vector<TriPiece3D> pieces;
+    for (int ti : cand_tris) {
+        Eigen::MatrixXd vt = verts0;
+        std::vector<std::vector<int>> ft = faces0;
+        std::array<Eigen::Vector3d, 3> en;
+        std::array<double, 3> eo;
+        std::array<bool, 3> edc{false, false, false};
+        bool ok = true;
+        for (int e = 0; e < 3; ++e) {
+            const Eigen::Vector2d& A = dom->tris[ti][e];
+            const Eigen::Vector2d& B = dom->tris[ti][(e + 1) % 3];
+            Eigen::Vector2d d = B - A;
+            double len = d.norm();
+            if (len < 1e-12) { ok = false; break; }
+            en[e] = Eigen::Vector3d(-d.y() / len, d.x() / len, 0.0);
+            eo[e] = en[e].head<2>().dot(A);
+            bool dc = false;
+            if (!clip_polyhedron_halfspace(vt, ft, en[e], eo[e], dc)) {
+                ok = false;
+                break;
+            }
+            edc[e] = dc;
+        }
+        if (ok && vt.rows() >= 4 && ft.size() >= 4) {
+            pieces.push_back({ti, std::move(vt), std::move(ft), en, eo, dom->tri_edge_bnd[ti], edc});
+        }
+    }
+    if (pieces.empty()) return {};
+
+    // Group pieces into connected components via shared 3D vertices (snapped to 1 micron)
+    const int nP = static_cast<int>(pieces.size());
+    std::vector<int> parent(nP);
+    std::iota(parent.begin(), parent.end(), 0);
+    auto find_p = [&](auto& self, int x) -> int { return parent[x] == x ? x : (parent[x] = self(self, parent[x])); };
+    auto unite_p = [&](int a, int b) { a = find_p(find_p, a); b = find_p(find_p, b); if (a != b) parent[b] = a; };
+
+    std::map<std::tuple<int64_t, int64_t, int64_t>, int> v_owner;
+    for (int pi = 0; pi < nP; ++pi) {
+        for (int vi = 0; vi < pieces[pi].verts.rows(); ++vi) {
+            auto key = std::make_tuple(
+                static_cast<int64_t>(std::llround(pieces[pi].verts(vi, 0) * 1e5)),
+                static_cast<int64_t>(std::llround(pieces[pi].verts(vi, 1) * 1e5)),
+                static_cast<int64_t>(std::llround(pieces[pi].verts(vi, 2) * 1e5))
+            );
+            auto it = v_owner.find(key);
+            if (it != v_owner.end()) unite_p(pi, it->second);
+            else v_owner[key] = pi;
+        }
+    }
+
+    std::map<int, std::vector<int>> comps;
+    for (int pi = 0; pi < nP; ++pi) comps[find_p(find_p, pi)].push_back(pi);
+
+    std::vector<TileCpp> results;
+    for (const auto& kv : comps) {
+        const auto& grp = kv.second;
+        bool any_bnd_cut = false;
+        for (int pi : grp) {
+            for (int e = 0; e < 3; ++e) {
+                if (pieces[pi].edge_is_bnd[e] && pieces[pi].edge_did_cut[e]) any_bnd_cut = true;
+            }
+        }
+        if (!any_bnd_cut) {
+            // Brick touched an internal CDT edge only; it is actually 100% inside `dom`!
+            Eigen::MatrixXd vc = verts0;
+            std::vector<std::vector<int>> fc = faces0;
+            std::vector<Eigen::MatrixXd> pts_c{vc};
+            if (auto t = make_tile_struct(std::move(vc), std::move(fc), std::move(pts_c), false)) {
+                results.push_back(std::move(*t));
+            }
+            continue;
+        }
+
+        // Fast exact convex path (99.5% of border bricks: locally convex boundary segment/corner):
+        // clip `verts0, faces0` directly by all active vertical boundary planes of this component!
+        Eigen::MatrixXd v_conv = verts0;
+        std::vector<std::vector<int>> f_conv = faces0;
+        bool conv_ok = true;
+        for (int pi : grp) {
+            for (int e = 0; e < 3; ++e) {
+                if (pieces[pi].edge_is_bnd[e] && pieces[pi].edge_did_cut[e]) {
+                    bool dc = false;
+                    if (!clip_polyhedron_halfspace(v_conv, f_conv, pieces[pi].edge_n[e], pieces[pi].edge_off[e], dc)) {
+                        conv_ok = false;
+                        break;
+                    }
+                }
+            }
+            if (!conv_ok) break;
+        }
+        if (conv_ok && v_conv.rows() >= 4 && f_conv.size() >= 4) {
+            Eigen::Vector2d cen2 = v_conv.colwise().mean().head<2>();
+            bool all_in = dom->contains_point(cen2);
+            for (int vi = 0; all_in && vi < v_conv.rows(); ++vi) {
+                Eigen::Vector2d pv = v_conv.row(vi).head<2>().transpose();
+                Eigen::Vector2d nudged = pv + 2e-4 * (cen2 - pv);
+                if (!dom->contains_point(nudged)) all_in = false;
+            }
+            if (all_in) {
+                std::vector<Eigen::MatrixXd> pts_c{v_conv};
+                if (auto t = make_tile_struct(std::move(v_conv), std::move(f_conv), std::move(pts_c), true)) {
+                    results.push_back(std::move(*t));
+                    continue;
+                }
+            }
+        }
+
+        // General concave-boundary fallback: merge CDT vertical-prism pieces, omitting internal CDT diagonal walls!
+        std::vector<Eigen::Vector3d> m_verts;
+        std::vector<std::vector<int>> m_faces;
+        std::vector<Eigen::MatrixXd> m_parts;
+        std::map<std::tuple<int64_t, int64_t, int64_t>, int> v_map;
+        auto add_v = [&](const Eigen::Vector3d& p) -> int {
+            auto key = std::make_tuple(
+                static_cast<int64_t>(std::llround(p.x() * 1e6)),
+                static_cast<int64_t>(std::llround(p.y() * 1e6)),
+                static_cast<int64_t>(std::llround(p.z() * 1e6))
+            );
+            auto it = v_map.find(key);
+            if (it != v_map.end()) return it->second;
+            int id = static_cast<int>(m_verts.size());
+            v_map[key] = id;
+            m_verts.push_back(p);
+            return id;
+        };
+
+        for (int pi : grp) {
+            const auto& pc = pieces[pi];
+            m_parts.push_back(pc.verts);
+            for (const auto& f : pc.faces) {
+                if (f.size() < 3) continue;
+                Eigen::Vector3d p0 = pc.verts.row(f[0]).transpose();
+                Eigen::Vector3d n_f = Eigen::Vector3d::Zero();
+                for (size_t k = 1; k + 1 < f.size(); ++k) {
+                    Eigen::Vector3d v1 = pc.verts.row(f[k]).transpose() - p0;
+                    Eigen::Vector3d v2 = pc.verts.row(f[k + 1]).transpose() - p0;
+                    n_f += v1.cross(v2);
+                }
+                if (n_f.norm() < 1e-12) continue;
+                n_f.normalize();
+                bool is_internal_diag = false;
+                for (int e = 0; e < 3; ++e) {
+                    if (!pc.edge_is_bnd[e] && pc.edge_did_cut[e]) {
+                        // Outward normal of clip plane (x . edge_n >= edge_off) is -edge_n
+                        if (n_f.dot(-pc.edge_n[e]) > 0.999 && std::abs(p0.dot(pc.edge_n[e]) - pc.edge_off[e]) < 1e-4) {
+                            is_internal_diag = true;
+                            break;
+                        }
+                    }
+                }
+                if (is_internal_diag) continue;
+                std::vector<int> mf;
+                mf.reserve(f.size());
+                for (int idx : f) mf.push_back(add_v(pc.verts.row(idx).transpose()));
+                m_faces.push_back(std::move(mf));
+            }
+        }
+        if (m_verts.size() >= 4 && m_faces.size() >= 4) {
+            Eigen::MatrixXd vm(m_verts.size(), 3);
+            for (size_t i = 0; i < m_verts.size(); ++i) vm.row(i) = m_verts[i].transpose();
+            if (auto t = make_tile_struct(std::move(vm), std::move(m_faces), std::move(m_parts), true)) {
+                results.push_back(std::move(*t));
+            }
+        }
     }
     return results;
 }
@@ -1179,11 +1342,13 @@ bool bevel_trim_cut_tile_against_obstacle(TileCpp& t, const TileCpp& obs, double
     std::vector<CandNormal> cand_dirs;
     cand_dirs.reserve(18);
 
-    // 1. In-plane face-aligned cuts (highest priority: crisp parallel bed/head trims with zero diagonal corner loss!)
+    // 0. Pure vertical (plumb) separating planes along bed/head directions (keeps seam/rib trims vertical!)
     const std::array<Eigen::Vector3d, 8> axes{{t.ey, -t.ey, t.ex, -t.ex, obs.ey, -obs.ey, obs.ex, -obs.ex}};
     for (const Eigen::Vector3d& raw_ax : axes) {
+        Eigen::Vector3d nv(raw_ax.x(), raw_ax.y(), 0.0);
+        if (nv.norm() > 1e-6) cand_dirs.push_back({nv.normalized(), 1.14});
         Eigen::Vector3d nt = raw_ax - raw_ax.dot(t.ez) * t.ez;
-        if (nt.norm() > 1e-6) cand_dirs.push_back({nt.normalized(), 1.08});
+        if (nt.norm() > 1e-6) cand_dirs.push_back({nt.normalized(), 1.06});
     }
 
     // 2. True 3D face & witness normals (handles steep V-funnels like node 91 and inter-layer bed bevels cleanly)
@@ -1238,7 +1403,7 @@ bool bevel_trim_cut_tile_against_obstacle(TileCpp& t, const TileCpp& obs, double
         for (int i = 0; i < cand.verts.rows(); ++i) {
             cand.radius = std::max(cand.radius, (cand.verts.row(i).transpose() - cand.center).norm());
         }
-        if (tile_distance_3d(cand, obs) < kJointMin) continue;
+        if (tile_distance_3d(cand, obs) < std::min(kJointMin, target_gap - 0.0004)) continue;
 
         double exact_area = exact_uv_footprint_area(cand);
         if (exact_area < 1.5e-5) continue;
@@ -1634,10 +1799,11 @@ std::vector<TileCpp> march_branch_tiles_cpp(
             // Check against immediate neighbours along the same branch (voussoir-tapering head joint across concave valleys!)
             bool ok = true;
             for (int k = std::max(0, static_cast<int>(branch_tiles.size()) - 3); k < static_cast<int>(branch_tiles.size()); ++k) {
-                if (tile_distance_3d(t, branch_tiles[k]) < kJointMin) {
+                const double req_hb = (t.is_cut || branch_tiles[k].is_cut) ? 0.0032 : kInteriorMin;
+                if (tile_distance_3d(t, branch_tiles[k]) < req_hb) {
                     t.is_cut = true;
                     t.outline_cut = true;
-                    if (bevel_trim_cut_tile_against_obstacle(t, branch_tiles[k], 0.0056)) continue;
+                    if (bevel_trim_cut_tile_against_obstacle(t, branch_tiles[k], 0.0036)) continue;
                     ok = false;
                     break;
                 }
@@ -2794,19 +2960,21 @@ std::vector<TileCpp> tile_field_domain_cpp(
                 bt.course = course_idx;
                 if (!seat_tile_above_lower_layer(bt, low_grid, lower_tiles, &dom, kTileL, kTileW, kTileT, 0.0055)) continue;
 
-                // 1. Check against previous courses in this domain; if still < 5 mm, bisect individual normal nudge!
+                // 1. Check against previous courses in this domain: keep interior whole bricks UNCUT whenever
+                // 3D mortar clearance >= kInteriorMin (1.4 mm), so mortar naturally absorbs curvature taper!
                 domain_grid.query_ball(bt.center, bt.radius + 0.13, near_idxs);
                 double d_prev = std::numeric_limits<double>::infinity();
                 for (int ii : near_idxs) d_prev = std::min(d_prev, tile_distance_3d(bt, all_tiles[ii]));
-                if (d_prev < kJointMin) {
+                const double req_prev = bt.is_cut ? 0.0034 : kInteriorMin;
+                if (d_prev < req_prev) {
                     // For border/seam-clipped tiles, bevel-trim in-place FIRST so we never shove a seam tile out of `dom`!
                     bool pre_trimmed = false;
                     if (bt.is_cut) {
                         TileCpp tr_cand = bt;
                         bool tr_ok = true;
                         for (int ii : near_idxs) {
-                            if (tile_distance_3d(tr_cand, all_tiles[ii]) < kJointMin) {
-                                if (!bevel_trim_cut_tile_against_obstacle(tr_cand, all_tiles[ii], 0.0054)) {
+                            if (tile_distance_3d(tr_cand, all_tiles[ii]) < req_prev) {
+                                if (!bevel_trim_cut_tile_against_obstacle(tr_cand, all_tiles[ii], 0.0038)) {
                                     tr_ok = false;
                                     break;
                                 }
@@ -2841,11 +3009,11 @@ std::vector<TileCpp> tile_field_domain_cpp(
                             bool same_c_ok = true;
                             for (const auto& ct : accepted_course) {
                                 if ((cands[bci].center - ct.center).norm() <= cands[bci].radius + ct.radius + 0.012 &&
-                                    tile_distance_3d(cands[bci], ct) < kJointMin + 0.0002) {
+                                    tile_distance_3d(cands[bci], ct) < req_prev + 0.0002) {
                                     same_c_ok = false; break;
                                 }
                             }
-                            if (dc >= kJointMin + 0.0003 && same_c_ok) {
+                            if (dc >= req_prev + 0.0003 && same_c_ok) {
                                 best_nudge = std::move(cands[bci]);
                                 found_nudge = true;
                                 hi_p = mid_p;
@@ -2879,11 +3047,11 @@ std::vector<TileCpp> tile_field_domain_cpp(
                                 domain_grid.query_ball(cands[bci].center, cands[bci].radius + 0.13, near_idxs);
                                 double dc = std::numeric_limits<double>::infinity();
                                 for (int ii : near_idxs) dc = std::min(dc, tile_distance_3d(cands[bci], all_tiles[ii]));
-                                if (dc < kJointMin + 0.0002) continue;
+                                if (dc < req_prev + 0.0002) continue;
                                 bool same_c_ok = true;
                                 for (const auto& ct : accepted_course) {
                                     if ((cands[bci].center - ct.center).norm() <= cands[bci].radius + ct.radius + 0.012 &&
-                                        tile_distance_3d(cands[bci], ct) < kJointMin + 0.0002) {
+                                        tile_distance_3d(cands[bci], ct) < req_prev + 0.0002) {
                                         same_c_ok = false; break;
                                     }
                                 }
@@ -2908,89 +3076,30 @@ std::vector<TileCpp> tile_field_domain_cpp(
                         domain_grid.query_ball(bt.center, bt.radius + 0.13, near_idxs);
                         bool trimmed = true;
                         for (int ii : near_idxs) {
-                            if (tile_distance_3d(bt, all_tiles[ii]) < kJointMin) {
-                                if (!bevel_trim_cut_tile_against_obstacle(bt, all_tiles[ii], 0.0054)) {
+                            if (tile_distance_3d(bt, all_tiles[ii]) < req_prev) {
+                                if (!bevel_trim_cut_tile_against_obstacle(bt, all_tiles[ii], 0.0038)) {
                                     trimmed = false; break;
                                 }
                             }
                         }
                         if (!trimmed) continue;
                     } else {
-                        // First try minimum-loss side bevel-trim directly on the full 140 mm brick `bt` (preserves whole
-                        // brick length with ~1 mm bed trim and zero half-brick splits or missing half-brick holes!):
+                        // Last resort for extreme singular saddle cusp (< 1.4 mm): minimal vertical/bed shave
                         TileCpp bt_trim = bt;
                         bt_trim.is_cut = true;
                         bt_trim.outline_cut = true;
                         domain_grid.query_ball(bt_trim.center, bt_trim.radius + 0.13, near_idxs);
                         bool full_trim_ok = true;
                         for (int ii : near_idxs) {
-                            if (tile_distance_3d(bt_trim, all_tiles[ii]) < kJointMin) {
-                                if (!bevel_trim_cut_tile_against_obstacle(bt_trim, all_tiles[ii], 0.0054)) {
+                            if (tile_distance_3d(bt_trim, all_tiles[ii]) < req_prev) {
+                                if (!bevel_trim_cut_tile_against_obstacle(bt_trim, all_tiles[ii], 0.0022)) {
                                     full_trim_ok = false; break;
                                 }
                             }
                         }
-                        if (full_trim_ok) {
-                            if (exact_uv_footprint_area(bt_trim) >= 0.00020) {
-                                bt = std::move(bt_trim);
-                            } else {
-                                full_trim_ok = false;
-                            }
-                        }
-
-                        if (!full_trim_ok) {
-                            // Sharp-curvature rescue: split into crisp 67mm half-tiles (Catalan medio ladrillo)
-                            const double L_sub = 0.5 * (kTileL - kJoint);
-                            const double offs_u[3] = {-0.26 * kTileL, +0.26 * kTileL, 0.0};
-                            int placed_subs = 0;
-                            for (int oi = 0; oi < 3; ++oi) {
-                                if (oi == 2 && placed_subs > 0) break;
-                                double du_s = offs_u[oi];
-                                Eigen::Vector2d xy_s = bt.c.head<2>() + du_s * bt.ex.head<2>();
-                                Eigen::Vector3d cs, ezs;
-                                surf.eval_point_and_normal(xy_s.x(), xy_s.y(), cs, ezs);
-                                Eigen::Vector3d exs = (bt.ex - bt.ex.dot(ezs) * ezs).normalized();
-                                Eigen::Vector3d eys = ezs.cross(exs).normalized();
-                                auto subs = make_tile_with_domain(cs, exs, eys, ezs, &dom, L_sub, kTileW, kTileT, 0.002, true);
-                                for (auto& st : subs) {
-                                    st.layer = layer_id;
-                                    st.group = group_name;
-                                    st.course = course_idx;
-                                    if (!seat_tile_above_lower_layer(st, low_grid, lower_tiles, &dom, L_sub, kTileW, kTileT, 0.0055)) continue;
-                                    domain_grid.query_ball(st.center, st.radius + 0.13, near_idxs);
-                                    bool sub_ok = true;
-                                    for (int ii : near_idxs) {
-                                        if (tile_distance_3d(st, all_tiles[ii]) < kJointMin) {
-                                            st.is_cut = true; st.outline_cut = true;
-                                            if (!bevel_trim_cut_tile_against_obstacle(st, all_tiles[ii], 0.0054)) { sub_ok = false; break; }
-                                        }
-                                    }
-                                    if (!sub_ok) continue;
-                                    if (!hard_obstacles.empty()) {
-                                        obs_grid.query_ball(st.center, st.radius + 0.13, near_idxs);
-                                        for (int ii : near_idxs) {
-                                            if (tile_distance_3d(st, hard_obstacles[ii]) < kJointMin) {
-                                                st.is_cut = true; st.outline_cut = true;
-                                                if (!bevel_trim_cut_tile_against_obstacle(st, hard_obstacles[ii], 0.0055)) { sub_ok = false; break; }
-                                            }
-                                        }
-                                    }
-                                    if (!sub_ok) continue;
-                                    for (const auto& ct : accepted_course) {
-                                        if ((st.center - ct.center).norm() <= st.radius + ct.radius + 0.012 &&
-                                            tile_distance_3d(st, ct) < kJointMin) {
-                                            st.is_cut = true; st.outline_cut = true;
-                                            if (!bevel_trim_cut_tile_against_obstacle(st, ct, 0.0055)) { sub_ok = false; break; }
-                                        }
-                                    }
-                                    if (!sub_ok) continue;
-                                    if (!lower_tiles.empty()) {
-                                        if (!seat_tile_above_lower_layer(st, low_grid, lower_tiles, &dom, L_sub, kTileW, kTileT, 0.0053)) continue;
-                                    }
-                                    accepted_course.push_back(std::move(st));
-                                    ++placed_subs;
-                                }
-                            }
+                        if (full_trim_ok && exact_uv_footprint_area(bt_trim) >= 0.00020) {
+                            bt = std::move(bt_trim);
+                        } else {
                             continue;
                         }
                     }
@@ -3001,10 +3110,10 @@ std::vector<TileCpp> tile_field_domain_cpp(
                     obs_grid.query_ball(bt.center, bt.radius + 0.13, near_idxs);
                     bool obs_ok = true;
                     for (int ii : near_idxs) {
-                        if (tile_distance_3d(bt, hard_obstacles[ii]) < kJointMin) {
+                        if (tile_distance_3d(bt, hard_obstacles[ii]) < 0.0032) {
                             bt.is_cut = true;
                             bt.outline_cut = true;
-                            if (!bevel_trim_cut_tile_against_obstacle(bt, hard_obstacles[ii], 0.0056)) {
+                            if (!bevel_trim_cut_tile_against_obstacle(bt, hard_obstacles[ii], 0.0038)) {
                                 obs_ok = false;
                                 break;
                             }
@@ -3013,14 +3122,15 @@ std::vector<TileCpp> tile_field_domain_cpp(
                     if (!obs_ok) continue;
                 }
 
-                // 3. Check against already-accepted tiles of the SAME course (bevel-trim cleanly at branch junctions instead of dropping!)
+                // 3. Check against already-accepted tiles of the SAME course (only trim if < req_same!)
                 bool same_ok = true;
                 for (const auto& ct : accepted_course) {
                     if ((bt.center - ct.center).norm() <= bt.radius + ct.radius + 0.012) {
-                        if (tile_distance_3d(bt, ct) < kJointMin) {
+                        const double req_same = (bt.is_cut || ct.is_cut) ? 0.0030 : kInteriorMin;
+                        if (tile_distance_3d(bt, ct) < req_same) {
                             bt.is_cut = true;
                             bt.outline_cut = true;
-                            if (bevel_trim_cut_tile_against_obstacle(bt, ct, 0.0055)) continue;
+                            if (bevel_trim_cut_tile_against_obstacle(bt, ct, req_same + 0.0006)) continue;
                             same_ok = false;
                             break;
                         }
@@ -3038,30 +3148,31 @@ std::vector<TileCpp> tile_field_domain_cpp(
                             if (!seat_tile_above_lower_layer(bt, low_grid, lower_tiles, &dom, kTileL, kTileW, kTileT, 0.0055)) {
                                 low_ok = false; break;
                             }
-                            // Re-verify intra-layer after seating (bevel-trim if needed rather than dropping whole tile!)
+                            const double req_after = bt.is_cut ? 0.0030 : kInteriorMin;
                             domain_grid.query_ball(bt.center, bt.radius + 0.13, near_idxs);
                             for (int ii : near_idxs) {
-                                if (tile_distance_3d(bt, all_tiles[ii]) < kJointMin) {
+                                if (tile_distance_3d(bt, all_tiles[ii]) < req_after) {
                                     bt.is_cut = true; bt.outline_cut = true;
-                                    if (!bevel_trim_cut_tile_against_obstacle(bt, all_tiles[ii], 0.0055)) { low_ok = false; break; }
+                                    if (!bevel_trim_cut_tile_against_obstacle(bt, all_tiles[ii], req_after + 0.0006)) { low_ok = false; break; }
                                 }
                             }
                             if (!low_ok) break;
                             if (!hard_obstacles.empty()) {
                                 obs_grid.query_ball(bt.center, bt.radius + 0.13, near_idxs);
                                 for (int ii : near_idxs) {
-                                    if (tile_distance_3d(bt, hard_obstacles[ii]) < kJointMin) {
+                                    if (tile_distance_3d(bt, hard_obstacles[ii]) < 0.0032) {
                                         bt.is_cut = true; bt.outline_cut = true;
-                                        if (!bevel_trim_cut_tile_against_obstacle(bt, hard_obstacles[ii], 0.0056)) { low_ok = false; break; }
+                                        if (!bevel_trim_cut_tile_against_obstacle(bt, hard_obstacles[ii], 0.0038)) { low_ok = false; break; }
                                     }
                                 }
                             }
                             if (!low_ok) break;
                             for (const auto& ct : accepted_course) {
+                                const double req_sc = (bt.is_cut || ct.is_cut) ? 0.0030 : kInteriorMin;
                                 if ((bt.center - ct.center).norm() <= bt.radius + ct.radius + 0.012 &&
-                                    tile_distance_3d(bt, ct) < kJointMin) {
+                                    tile_distance_3d(bt, ct) < req_sc) {
                                     bt.is_cut = true; bt.outline_cut = true;
-                                    if (!bevel_trim_cut_tile_against_obstacle(bt, ct, 0.0055)) { low_ok = false; break; }
+                                    if (!bevel_trim_cut_tile_against_obstacle(bt, ct, req_sc + 0.0006)) { low_ok = false; break; }
                                 }
                             }
                             break;

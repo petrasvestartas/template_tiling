@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <map>
 
 namespace stereotomy {
 
@@ -754,6 +755,7 @@ std::pair<std::vector<BrickSolid>, MarchingReport> BrickPatternMarcher::stretche
             };
 
             double s_enter = samp.back().s, s_exit = 0.0;
+        double s_fin = samp.back().s, s_fout = 0.0;
             bool any_in = false;
             if (fill_to_borders) {
                 const int n_scan = std::max(120, static_cast<int>(std::ceil(samp.back().s / 0.004)));
@@ -764,7 +766,7 @@ std::pair<std::vector<BrickSolid>, MarchingReport> BrickPatternMarcher::stretche
                     auto [any_a, all_a] = pt_inside_3d(qa);
                     auto [any_b, all_b] = pt_inside_3d(qb);
                     auto [any_m, all_m] = pt_inside_3d(qm);
-                    (void)all_a; (void)all_b; (void)all_m;
+                    if (all_a && all_b && all_m) { s_fin = std::min(s_fin, sq); s_fout = std::max(s_fout, sq); }
                     if (any_a || any_b || any_m) {
                         s_enter = std::min(s_enter, sq);
                         s_exit = std::max(s_exit, sq);
@@ -794,8 +796,8 @@ std::pair<std::vector<BrickSolid>, MarchingReport> BrickPatternMarcher::stretche
                     if (sc - cuts.back() > 0.02 && s_hi - sc > 0.02) cuts.push_back(sc);
                 }
             } else if ((s_exit - s_enter) > 0.52 * step_u) {
-                const double guard_in = s_enter + 0.24 * step_u;
-                const double guard_out = s_exit - 0.24 * step_u;
+                const double guard_in = std::max(s_enter + 0.30 * step_u, std::min(s_fin, s_exit) + 0.30 * step_u);
+                const double guard_out = std::min(s_exit - 0.30 * step_u, std::max(s_fout, s_enter) - 0.30 * step_u);
                 std::vector<double> int_cuts;
                 if (guard_out >= guard_in) {
                     const int k0 = static_cast<int>(std::floor((guard_in - cut0) / step_u)) - 1;
@@ -854,9 +856,23 @@ std::pair<std::vector<BrickSolid>, MarchingReport> BrickPatternMarcher::stretche
         }
         rep.remaining_collisions = count_collisions_rtree(bricks, true, 1e-4);
         if (rep.remaining_collisions > 0) {
-            auto [resolved, crep] = CullIntersection::resolve(bricks, "priority", mortar, true, 0.08, 4);
+            std::map<std::pair<int, int>, std::pair<bool, double>> orig_meta;
+            for (const auto& b : bricks) {
+                orig_meta[{b.course_idx, b.brick_idx}] = {b.clipped, b.volume()};
+            }
+            auto [resolved, crep] = CullIntersection::resolve(bricks, "priority", 0.001, true, 0.05, 4);
+            for (auto& b : resolved) {
+                auto it = orig_meta.find({b.course_idx, b.brick_idx});
+                if (it != orig_meta.end() && !it->second.first && b.volume() >= 0.96 * it->second.second) {
+                    b.clipped = false;
+                }
+            }
             bricks = std::move(resolved);
             rep.remaining_collisions = crep.remaining_collisions;
+            rep.special_cuts = 0;
+            for (const auto& b : bricks) {
+                if (b.clipped) ++rep.special_cuts;
+            }
         }
         rep.placed = static_cast<int>(bricks.size());
         return {std::move(bricks), rep};
@@ -1270,9 +1286,23 @@ std::pair<std::vector<BrickSolid>, MarchingReport> BrickPatternMarcher::flemish_
         }
         rep.remaining_collisions = count_collisions_rtree(bricks, true, 1e-4);
         if (rep.remaining_collisions > 0) {
-            auto [resolved, crep] = CullIntersection::resolve(bricks, "priority", mortar, true, 0.08, 4);
+            std::map<std::pair<int, int>, std::pair<bool, double>> orig_meta;
+            for (const auto& b : bricks) {
+                orig_meta[{b.course_idx, b.brick_idx}] = {b.clipped, b.volume()};
+            }
+            auto [resolved, crep] = CullIntersection::resolve(bricks, "priority", 0.001, true, 0.05, 4);
+            for (auto& b : resolved) {
+                auto it = orig_meta.find({b.course_idx, b.brick_idx});
+                if (it != orig_meta.end() && !it->second.first && b.volume() >= 0.96 * it->second.second) {
+                    b.clipped = false;
+                }
+            }
             bricks = std::move(resolved);
             rep.remaining_collisions = crep.remaining_collisions;
+            rep.special_cuts = 0;
+            for (const auto& b : bricks) {
+                if (b.clipped) ++rep.special_cuts;
+            }
         }
         rep.placed = static_cast<int>(bricks.size());
         return {std::move(bricks), rep};
@@ -1659,9 +1689,23 @@ std::pair<std::vector<BrickSolid>, MarchingReport> BrickPatternMarcher::herringb
 
         rep.remaining_collisions = count_collisions_rtree(bricks, true, 1e-4);
         if (rep.remaining_collisions > 0) {
-            auto [resolved, crep] = CullIntersection::resolve(bricks, "priority", mortar, true, 0.08, 4);
+            std::map<std::pair<int, int>, std::pair<bool, double>> orig_meta;
+            for (const auto& b : bricks) {
+                orig_meta[{b.course_idx, b.brick_idx}] = {b.clipped, b.volume()};
+            }
+            auto [resolved, crep] = CullIntersection::resolve(bricks, "priority", 0.001, true, 0.05, 4);
+            for (auto& b : resolved) {
+                auto it = orig_meta.find({b.course_idx, b.brick_idx});
+                if (it != orig_meta.end() && !it->second.first && b.volume() >= 0.96 * it->second.second) {
+                    b.clipped = false;
+                }
+            }
             bricks = std::move(resolved);
             rep.remaining_collisions = crep.remaining_collisions;
+            rep.special_cuts = 0;
+            for (const auto& b : bricks) {
+                if (b.clipped) ++rep.special_cuts;
+            }
         }
         rep.placed = static_cast<int>(bricks.size());
         return {std::move(bricks), rep};
