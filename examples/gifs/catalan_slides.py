@@ -541,7 +541,7 @@ def build_slide08() -> None:
         iy0, iy1 = rows[row]
         box = G.column_crop_boxes([[meta["png"]]], pad=6)[0]
         G.paste_fit(cv, meta["png"], box, (x0, iy0 + 30, x1 - x0, iy1 - iy0 - 60))
-    dr.text((x0 + 8, 82), "c) Flat 140 × 65 × 20 mm tiles, layer 1", fill=G.RGB_TEXT_BLUE, font=font(44, True), anchor="ls")
+    dr.text((x0 + 8, 82), "c) Flat 280 × 140 × 15 mm tiles, layer 1", fill=G.RGB_TEXT_BLUE, font=font(44, True), anchor="ls")
     dr.line([(x0, 96), (x1, 96)], fill=G.RGB_RULE_BLUE, width=3)
     dr.line([(x0 - 6, 1089), (x1, 1089)], fill=(223, 231, 242), width=3)
     dr.rectangle((0, 2089, W, H), fill=(255, 255, 255))

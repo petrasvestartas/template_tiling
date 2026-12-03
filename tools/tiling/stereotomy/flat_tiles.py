@@ -164,10 +164,13 @@ def along_courses(courses: Iterable[tuple[int, np.ndarray]], normal_at: Callable
     nearest ``anchor`` (plan) and moved half a tile on odd courses (plus ``shift`` tiles); a closed ring takes a
     whole number of tiles. A tile takes its direction from its chord along the course and its normal from
     ``normal_at``. Where a course bends in the surface the head joints open on the outer side so the inner one
-    keeps ``joint``, and the tile moves half its sag inwards, so no two tiles of a ring or of two rings meet."""
-    step = length + joint
+    keeps ``joint``, and the tile moves half its sag inwards, so no two tiles of a ring or of two rings meet. A course
+    bent so tight that half a tile's sag passes three quarters of the joint is laid in half tiles (kind "H", cut on site)."""
+    full = length
     tiles = []
     for course, pl in courses:
+        length = full
+        step = length + joint
         pl = np.asarray(pl, float)
         if len(pl) < 2:
             continue
@@ -202,6 +205,11 @@ def along_courses(courses: Iterable[tuple[int, np.ndarray]], normal_at: Callable
         def local_step(s_t):
             return step / (1.0 - 0.5 * width * frame(s_t)[3])
 
+        bend = max(frame(x)[3] for x in np.linspace(0.0, sl[-1], max(int(sl[-1] / (0.5 * full)), 2)))
+        kind = "A"
+        if 0.0625 * full * full * bend > 0.75 * joint:
+            length, step, kind = 0.5 * full, 0.5 * full + joint, "H"
+
         if closed:
             n_t = max(int(sum(1.0 / local_step(x) for x in np.arange(0.0, sl[-1], 0.02)) * 0.02), 3)
             s0 = sl[int(np.argmin(np.linalg.norm(pl[:, :2] - np.asarray(anchor)[:2], axis=1)))] + (0.5 * (course % 2) + shift) * step
@@ -221,7 +229,7 @@ def along_courses(courses: Iterable[tuple[int, np.ndarray]], normal_at: Callable
                 continue
             ex /= np.linalg.norm(ex)
             c = c + 0.0625 * length * length * kappa * inward
-            tiles.append(Tile(c, ex, np.cross(n, ex), n, length, width, thickness, "A", course, layer))
+            tiles.append(Tile(c, ex, np.cross(n, ex), n, length, width, thickness, kind, course, layer))
     return tiles
 
 

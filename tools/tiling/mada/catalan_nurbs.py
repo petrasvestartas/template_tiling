@@ -159,9 +159,10 @@ def _tile_patch_layers(
 
 
 # ============================================================================
-# Flat tiles: 140 x 65 x 20 mm, laid past the outline along the course field, cut exactly at it
+# Flat tiles: the gallery's rasilla, 280 x 140 x 15 mm with 7 mm joints and an 11 mm bed, laid past the outline along
+# the course field, cut exactly at it
 # ============================================================================
-FLAT_L, FLAT_W, FLAT_T, FLAT_J, FLAT_BED = 0.140, 0.065, 0.020, 0.006, 0.010
+FLAT_L, FLAT_W, FLAT_T, FLAT_J, FLAT_BED = 0.280, 0.140, 0.015, 0.007, 0.011
 
 
 def _flat_h(lid):
@@ -201,7 +202,7 @@ def _flat_trim(surf, outer_uv, holes_uv, h):
 
 
 def _flat_solids(tiles, trim, planes, lid, plan=None, near=0.35):
-    """Every tile cut at the trim outline and the planes, one solid per kept piece. The outline is carried into the
+    """Every tile cut at the trim outline (none: only the plan and the planes) and the planes, one solid per kept piece. The outline is carried into the
     tile's plane along its normal: exactly for the trim points within ``near`` of the tile, by the surface's tangent
     map at the tile beyond, so a tile on a steep leg is cut square through its thickness, never plumb."""
     from shapely.geometry import Point, Polygon
@@ -209,6 +210,12 @@ def _flat_solids(tiles, trim, planes, lid, plan=None, near=0.35):
 
     if not tiles:
         return []
+    if trim is None:
+        out = []
+        for tile in tiles:
+            solids, was_cut = cut_solids(tile, plan, planes)
+            out += [dict(verts=np.asarray(sd["vertices"]), faces=sd["faces"], is_cut=bool(was_cut) or tile.kind == "H", course=int(tile.course), layer=int(lid)) for sd in solids]
+        return out
     surf, h = trim["surf"], trim["h"]
     mids = np.array([t.centre + (t.lift + 0.5 * t.thickness) * t.ez for t in tiles])
 
@@ -243,7 +250,7 @@ def _flat_solids(tiles, trim, planes, lid, plan=None, near=0.35):
             local = Polygon(rings[0], rings[1:]).buffer(0)
         solids, was_cut = cut_solids(tile, plan, planes, local=local)
         for sd in solids:
-            out.append(dict(verts=np.asarray(sd["vertices"]), faces=sd["faces"], is_cut=bool(was_cut), course=int(tile.course), layer=int(lid)))
+            out.append(dict(verts=np.asarray(sd["vertices"]), faces=sd["faces"], is_cut=bool(was_cut) or tile.kind == "H", course=int(tile.course), layer=int(lid)))
     return out
 
 
@@ -268,13 +275,14 @@ def _flat_course_layer(surf, UV, F, phi, trim, planes, lid, shift=0.0, plan=None
         for br in _mada_cpp.extract_course_curves_cpp(V, F, phi, float((k + 0.5 + off) * pitch), np.asarray(fld.G), np.asarray(fld.N_f))
     ]
     tree = cKDTree(V)
-    anchor = np.asarray(surf.eval_offset_points(np.asarray([trim["poly_uv"].representative_point().coords[0]]), float(h)))[0]
+    anchor = V.mean(axis=0) if trim is None else np.asarray(surf.eval_offset_points(np.asarray([trim["poly_uv"].representative_point().coords[0]]), float(h)))[0]
     tiles = along_courses(courses, lambda c: N[tree.query(c)[1]], FLAT_L, FLAT_W, FLAT_J, FLAT_T, anchor, shift=shift + 0.5 * off, layer=lid)
     return _flat_solids(tiles, trim, planes, lid, plan)
 
 
-def _flat_spine_layer(surf, spine_uv, trim, planes, lid, shift=0.0, plan=None):
-    """Layer lid of flat tiles in one course along a spine (a rib, a band, a border ring), cut at the outline and planes."""
+def _flat_spine_layer(surf, spine_uv, trim, planes, lid, shift=0.0, plan=None, header=False):
+    """Layer lid of flat tiles in one course along a spine (a rib, a band, a border ring), cut at the outline and planes;
+    as headers (across the spine) when ``header``."""
     from stereotomy.flat_tiles import along_courses
 
     h = _flat_h(lid)
@@ -283,7 +291,9 @@ def _flat_spine_layer(surf, spine_uv, trim, planes, lid, shift=0.0, plan=None):
     N = np.asarray(surf.eval_offset_normals(spine_uv, float(h)))
     N = N * np.sign(np.sum(N[:, 2]) + 1e-12)
     tree = cKDTree(P)
-    tiles = along_courses([(0, P)], lambda c: N[tree.query(c)[1]], FLAT_L, FLAT_W, FLAT_J, FLAT_T, P[len(P) // 2], shift=shift, layer=lid)
+    # a header course lays each tile across the spine: a rib one tile length wide
+    along, across = (FLAT_W, FLAT_L) if header else (FLAT_L, FLAT_W)
+    tiles = along_courses([(0, P)], lambda c: N[tree.query(c)[1]], along, across, FLAT_J, FLAT_T, P[len(P) // 2], shift=shift, layer=lid)
     return _flat_solids(tiles, trim, planes, lid, plan)
 
 
@@ -468,17 +478,17 @@ def build_sail_vault_iwlab():
             [-inv_s2, -inv_s2, 0.0, (hx - hy) * inv_s2 + 0.003],  # NW 45-deg mitre
         ])),
     ]
+    # in flat tiles: each border band is a course of stretchers (a tile width wide) along its edge, in both layers
+    b_w = FLAT_W
+    b_in = b_w + FLAT_J
     for lid in (1, 2):
-        h_l = (lid - 0.5) * 0.015 + (lid - 1) * 0.011
-        low_l = layers_all[0] if lid == 2 else []
-        ph = 0.140 if lid == 2 else 0.0
         for s_name, sp_uv, pl_b in border_specs:
-            cts = _mada_cpp.tile_nurbs_spine_rib_cpp(
-                surf, float(h_l), sp_uv, uv_full, pl_b,
-                0.280, b_w, 0.015, 0.007, 0.005, float(ph), 0.0,
-                layers_all[lid - 1], low_l, 0.005, lid, f"lip_{s_name}_L{lid}",
-            )
-            layers_all[lid - 1].extend(cts)
+            inset = sp_uv.copy()
+            if s_name in ("south", "north"):
+                inset[:, 1] = np.sign(sp_uv[:, 1]) * (hy - 0.5 * b_w) / hy
+            else:
+                inset[:, 0] = np.sign(sp_uv[:, 0]) * (hx - 0.5 * b_w) / hx
+            layers_all[lid - 1] += _flat_spine_layer(surf, inset, None, _flat_planes(pl_b), lid, shift=0.5 * (lid - 1))
 
     # 2. 4 interior Catalan border-parallel quadrants tucked cleanly inside the mitred perimeter arch frame!
     hx_in, hy_in = hx - b_in, hy - b_in
@@ -524,26 +534,18 @@ def build_sail_vault_iwlab():
          lambda V: hx_in + V[:, 0]),
     ]
 
+    # each quadrant: courses at a geodesic distance from its border band, laid over the whole bay, cut at the mitres
     for q_name, q_uv, q_planes, q_phi in quad_defs:
-        def make_src(phi_fn):
-            def _src(s, V, UV, F):
-                phi = np.ascontiguousarray(phi_fn(V), dtype=np.float64)
-                return _mada_cpp.evaluate_scalar_field_gradients(
-                    np.ascontiguousarray(V, dtype=np.float64),
-                    np.ascontiguousarray(F, dtype=np.int32),
-                    phi,
-                )
-            return _src
-
-        out_q = _tile_patch_layers(
-            surf, q_uv, [], make_src(q_phi),
-            tile_L=0.280, tile_W=0.140, tile_T=0.015, joint_nom=0.007, bed=0.011,
-            n_layers=2, l2_cross=False, clip_planes=q_planes, h_uv=0.044, h_edge_uv=0.028,
-            prior_layer_obstacles=layers_all, name=f"sail_{q_name}",
-        )
-        fields_all.append(out_q["field"])
-        for lid in range(2):
-            layers_all[lid].extend(out_q["layers_cpp"][lid])
+        box = np.array([[-1.06, -1.06], [1.06, -1.06], [1.06, 1.06], [-1.06, 1.06]])
+        md_q = _mada_cpp.mesh_nurbs_uv_cgal(surf, box, [], 0.0, 0.040, 0.020)
+        Vq, UVq, Fq = np.asarray(md_q.V), np.asarray(md_q.UV), np.asarray(md_q.F, dtype=np.int32)
+        line = q_phi(Vq)
+        sources = [int(i) for i in np.flatnonzero(np.abs(line) < 0.012)]
+        phi_q = np.asarray(_mada_cpp.exact_geodesic_distance_gc(np.ascontiguousarray(Vq, dtype=np.float64), Fq, sources), dtype=np.float64)
+        phi_q = np.where(line < 0.0, -phi_q, phi_q)
+        for lid in (1, 2):
+            layers_all[lid - 1] += _flat_course_layer(surf, UVq, Fq, phi_q, None, _flat_planes(q_planes), lid)
+        fields_all.append(_mada_cpp.evaluate_scalar_field_gradients(np.ascontiguousarray(Vq, dtype=np.float64), Fq, np.ascontiguousarray(phi_q)))
 
     # Clean exact-bay display mesh & full-bay course visualization mesh
     meshes_all.append(_mada_cpp.mesh_nurbs_uv_cgal(
@@ -1043,47 +1045,50 @@ def build_gothic_ribbed_catalan():
     Z_m = np.sqrt(np.clip(R ** 2 - rho ** 2, 0.05, R ** 2)) - (R - rise)
     rib_surf = fit_bicubic_nurbs_3d(ug_r, ug_r, X_m, Y_m, Z_m, nu=22, nv=22)
 
-    rib_w = 0.140
-    uv_wall = 1.0 - (0.5 * rib_w) / half  # exact flush outer face on x = ±half, y = ±half!
+    # flat tiles: a rib is one course of stretchers (a tile width wide), a web its courses along the arch, both cut plumb
+    rib_half = 0.5 * FLAT_W
+    floor = ((0.0, 0.0, 0.0), (0.0, 0.0, -1.0))
+    walls = [((half, 0.0, 0.0), (1.0, 0.0, 0.0)), ((-half, 0.0, 0.0), (-1.0, 0.0, 0.0)),
+             ((0.0, half, 0.0), (0.0, 1.0, 0.0)), ((0.0, -half, 0.0), (0.0, -1.0, 0.0))]
     inv_s2 = 1.0 / np.sqrt(2.0)
-    rib_dom = [(np.array([[-1.04, -1.04], [1.04, -1.04], [1.04, 1.04], [-1.04, 1.04]]), [])]
-    base_rib_planes = np.array([
-        [0.0, 0.0, 1.0, 0.0],
-        [1.0, 0.0, 0.0, -half], [-1.0, 0.0, 0.0, -half],
-        [0.0, 1.0, 0.0, -half], [0.0, -1.0, 0.0, -half],
-    ])
-    t_s = np.linspace(-1.02, 1.02, 88)
-    # 1. Diagonal groin ribs first (primary ogives), then 4 perimeter wall ribs mitred cleanly against them & corners!
-    rib_specs = [
-        ("diag_0", np.column_stack([t_s, t_s]), base_rib_planes),
-        ("diag_1", np.column_stack([t_s, -t_s]), base_rib_planes),
-        ("wall_s", np.column_stack([t_s, np.full_like(t_s, -uv_wall)]), np.vstack([
-            base_rib_planes,
-            [[ inv_s2, -inv_s2, 0.0, 0.003], [-inv_s2, -inv_s2, 0.0, 0.003]],
-        ])),
-        ("wall_n", np.column_stack([t_s[::-1], np.full_like(t_s, +uv_wall)]), np.vstack([
-            base_rib_planes,
-            [[ inv_s2,  inv_s2, 0.0, 0.003], [-inv_s2,  inv_s2, 0.0, 0.003]],
-        ])),
-        ("wall_w", np.column_stack([np.full_like(t_s, -uv_wall), t_s[::-1]]), np.vstack([
-            base_rib_planes,
-            [[-inv_s2,  inv_s2, 0.0, 0.003], [-inv_s2, -inv_s2, 0.0, 0.003]],
-        ])),
-        ("wall_e", np.column_stack([np.full_like(t_s, +uv_wall), t_s]), np.vstack([
-            base_rib_planes,
-            [[ inv_s2,  inv_s2, 0.0, 0.003], [ inv_s2, -inv_s2, 0.0, 0.003]],
-        ])),
-    ]
-    ribs_l1 = []
-    for r_name, sp, r_pl in rib_specs:
-        cts = _mada_cpp.tile_nurbs_spine_rib_cpp(
-            rib_surf, 0.008, sp, rib_dom, r_pl,
-            0.240, rib_w, 0.018, 0.007, 0.005, 0.0, 0.0,
-            ribs_l1, [], 0.005, 1, f"gothic_rib_{r_name}",
-        )
-        ribs_l1.extend(cts)
 
-    # 2. 4 circular barrel NURBS webs: L1 tucked cleanly inside the flush wall & groin ribs; L2 flush at ±half!
+    def off_diagonal(sign_x, sign_y, gap):
+        # keep the side of the diagonal band (x = +-y, half-width gap) facing (sign_x, sign_y)
+        n = np.array([sign_x, sign_y, 0.0]) * inv_s2
+        return (gap * n, -n)
+
+    def rib(spine_xy, planes, lid=1):
+        # stretchers on the true groined surface (the fitted rib surface rounds the groin): the larger barrel height, and
+        # on a groin the mean of the two barrels' normals
+        from stereotomy.flat_tiles import along_courses
+
+        x, y = spine_xy[:, 0], spine_xy[:, 1]
+        m = np.minimum(np.abs(x), np.abs(y))
+        P = np.column_stack([x, y, np.sqrt(R * R - m * m) - (R - rise)])
+        n_x = np.column_stack([x, 0.0 * x, P[:, 2] + R - rise]) / R
+        n_y = np.column_stack([0.0 * y, y, P[:, 2] + R - rise]) / R
+        on_groin = np.abs(np.abs(x) - np.abs(y)) < 1e-9
+        N = np.where((np.abs(x) < np.abs(y))[:, None], n_x, n_y)
+        N[on_groin] = n_x[on_groin] + n_y[on_groin]
+        N /= np.linalg.norm(N, axis=1, keepdims=True)
+        tree = cKDTree(P)
+        tiles = along_courses([(0, P)], lambda c: N[tree.query(c)[1]], FLAT_L, FLAT_W, FLAT_J, FLAT_T, P[len(P) // 2], layer=lid)
+        return _flat_solids(tiles, None, planes, lid)
+
+    t_s = np.linspace(-1.12, 1.12, 120) * half
+    gap = rib_half + FLAT_J
+    ribs_l1 = []
+    ribs_l1 += rib(np.column_stack([t_s, t_s]), [floor] + walls)
+    for s_side in (-1.0, 1.0):
+        part = t_s[t_s * s_side > -0.2]
+        ribs_l1 += rib(np.column_stack([part, -part]), [floor] + walls + [off_diagonal(s_side, -s_side, gap)])
+    wall_c = half - rib_half
+    for wx, wy in ((0.0, -1.0), (0.0, 1.0), (-1.0, 0.0), (1.0, 0.0)):
+        spine = np.array([wx, wy]) * wall_c + t_s[:, None] * np.array([abs(wy), abs(wx)])
+        ends = [off_diagonal(e * abs(wy) + wx, e * abs(wx) + wy, gap) for e in (-1.0, 1.0)]
+        ribs_l1 += rib(spine, [floor] + walls + ends)
+
+    # the 4 webs: barrels across the bay, courses along the arch one tile width and a joint apart, cut at the ribs
     ug = np.linspace(-1.06, 1.06, 37)
     vg = np.linspace(-0.22, 1.08, 33)
     U, Vg = np.meshgrid(ug, vg, indexing="ij")
@@ -1094,70 +1099,36 @@ def build_gothic_ribbed_catalan():
 
     surfs, meshes, fields = [], [], []
     web_l1, web_l2 = list(ribs_l1), []
-    g_off_l1 = 0.5 * rib_w + 0.006  # clean 6mm joint against diagonal groin rib on L1
-    g_off_l2 = 0.0029               # tight 5.8mm groin mitre on continuous L2 extrados shell
-    wall_in_l1 = half - rib_w - 0.006
-
     for rot_k in range(4):
         ang = rot_k * 0.5 * np.pi
         ca, sa = float(np.cos(ang)), float(np.sin(ang))
         Xg = ca * X_loc - sa * Y_loc
         Yg = sa * X_loc + ca * Y_loc
         surf = fit_bicubic_nurbs_3d(ug, vg, Xg, Yg, Z_loc, nu=18, nv=14)
+        box_uv = np.array([[-1.04, -0.2], [1.04, -0.2], [1.04, 1.06], [-1.04, 1.06]])
+        md_x = _mada_cpp.mesh_nurbs_uv_cgal(surf, box_uv, [], 0.0, 0.048, 0.032)
+        Vx, UVx, Fx = np.asarray(md_x.V), np.asarray(md_x.UV), np.asarray(md_x.F, dtype=np.int32)
+        phi_x = half - (-sa * Vx[:, 0] + ca * Vx[:, 1])
+        wall_dir = np.array([-sa, ca])  # this web's wall is at y_local = +half
+        e1 = (np.array([ca, sa]) + wall_dir)
+        e2 = (-np.array([ca, sa]) + wall_dir)
+        web_side = [off_diagonal(e1[0], e1[1], gap), off_diagonal(e2[0], e2[1], gap)]
+        wall_in = ((half - 2.0 * rib_half - FLAT_J) * np.array([wall_dir[0], wall_dir[1], 0.0]), np.array([wall_dir[0], wall_dir[1], 0.0]))
+        web_l1 += _flat_course_layer(surf, UVx, Fx, phi_x, None, [floor] + walls + web_side + [wall_in], 1)
+        mitre = [off_diagonal(e1[0], e1[1], 0.5 * FLAT_J), off_diagonal(e2[0], e2[1], 0.5 * FLAT_J)]
+        web_l2 += _flat_course_layer(surf, UVx, Fx, phi_x, None, [floor] + walls + mitre, 2)
 
-        us = np.linspace(-1.04, 1.04, 65)
-        x_u = R * np.sin(theta * us)
-        v_diag = np.clip(np.abs(x_u) / half - 0.16, -0.18, 1.02)
-        outer_uv = np.vstack([np.column_stack([us, v_diag]), np.column_stack([us[::-1], np.full_like(us, 1.05)])])
-
-        n_g1 = np.array([-ca - sa, -sa + ca, 0.0]) / np.sqrt(2.0)
-        n_g2 = np.array([ ca - sa,  sa + ca, 0.0]) / np.sqrt(2.0)
-        n_wall = np.array([sa, -ca, 0.0])
-        planes_l1 = np.array([
-            [0.0, 0.0, 1.0, 0.0],
-            [n_g1[0], n_g1[1], 0.0, g_off_l1],
-            [n_g2[0], n_g2[1], 0.0, g_off_l1],
-            [n_wall[0], n_wall[1], 0.0, -wall_in_l1],
-        ])
-        planes_l2 = np.array([
-            [0.0, 0.0, 1.0, 0.0],
-            [n_g1[0], n_g1[1], 0.0, g_off_l2],
-            [n_g2[0], n_g2[1], 0.0, g_off_l2],
-            [n_wall[0], n_wall[1], 0.0, -half],
-        ])
-        md0 = _mada_cpp.mesh_nurbs_uv_cgal(surf, outer_uv, [], 0.0, 0.048, 0.032)
-        V0, UV0, F0 = np.asarray(md0.V), np.asarray(md0.UV), np.asarray(md0.F, dtype=np.int32)
-        y_l = -sa * V0[:, 0] + ca * V0[:, 1]
-        phi = np.ascontiguousarray(half - y_l, dtype=np.float64)
-        field = _mada_cpp.evaluate_scalar_field_gradients(
-            np.ascontiguousarray(V0, dtype=np.float64), np.ascontiguousarray(F0, dtype=np.int32), phi,
-        )
-        uv_dom = [(outer_uv, [])]
-
-        c_w1 = _mada_cpp.tile_nurbs_courses_cpp(
-            surf, 0.008, surf.eval_offset_points(UV0, 0.008), UV0, F0, field, uv_dom, planes_l1,
-            0.280, 0.140, 0.015, 0.007, 0.005, 0.0, False,
-            [t for t in web_l1 if t.group.startswith("gothic_web")], ribs_l1, 0.005, 1, f"gothic_web_w{rot_k}_L1",
-        )
-        web_l1.extend(c_w1)
-
-        c_w2 = _mada_cpp.tile_nurbs_courses_cpp(
-            surf, 0.034, surf.eval_offset_points(UV0, 0.034), UV0, F0, field, uv_dom, planes_l2,
-            0.280, 0.140, 0.015, 0.007, 0.005, 0.5, False,
-            web_l2, web_l1, 0.005, 2, f"gothic_web_w{rot_k}_L2",
-        )
-        web_l2.extend(c_w2)
         surfs.append(surf)
         us_d = np.linspace(-1.0, 1.0, 41)
         vd_d = np.clip(np.abs(R * np.sin(theta * us_d)) / half, 0.0, 1.0)
         disp_uv = np.vstack([np.column_stack([us_d, vd_d]), np.column_stack([us_d[::-1], np.ones_like(us_d)])])
         meshes.append(_mada_cpp.mesh_nurbs_uv_cgal(surf, disp_uv, [], 0.0, 0.06, 0.04))
-        fields.append(field)
+        fields.append(_mada_cpp.evaluate_scalar_field_gradients(np.ascontiguousarray(Vx, dtype=np.float64), Fx, np.ascontiguousarray(phi_x, dtype=np.float64)))
 
     return _pack_vault_result(
         "10_gothic_ribbed_catalan",
         "Gothic Ribbed Catalan Vault (1382 Jofre Chapel Valencia)",
-        "Bay 4.40 x 4.40 m, rise 1.30 m | Flush wall & diagonal groin ribs + tight 6 mm Rasilla webs",
+        "Bay 4.40 x 4.40 m, rise 1.30 m | Wall and diagonal ribs of two courses + webs along the arch, flat tiles",
         surfs, meshes, fields, [web_l1, web_l2],
     )
 
