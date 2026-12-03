@@ -500,15 +500,17 @@ def build_gif20() -> None:
 # Slides 05, 06, 08: column c of the a-b-c gallery slides, the gallery vaults in flat tiles (columns a and b stay)
 # ============================================================================
 def gallery_vault(builder: str):
+    """A gallery vault's layer 1 (and a stair's steps); ``builder@az,el`` views it from that azimuth and elevation."""
     sys.path.insert(0, os.path.join(HERE, "..", "..", "tools", "tiling", "mada"))
     import catalan_nurbs as cn
 
+    builder, _, at = builder.partition("@")
     vault = getattr(cn, builder)()
     # layer 1, and on a stair its steps
     shown = vault["layers"][1] + vault["layers"].get(3, [])
     solids = [{"vertices": np.asarray(t["verts"]).tolist(), "faces": t["faces"], "cut": t["is_cut"], "course": t["course"]} for t in shown]
     allv = np.vstack([np.asarray(sd["vertices"]) for sd in solids])
-    view = {"build_funicular_pavilion": (-40.0, 40.0)}.get(builder, (-40.0, 35.0))
+    view = tuple(float(a) for a in at.split(",")) if at else {"build_funicular_pavilion": (-40.0, 40.0)}.get(builder, (-40.0, 35.0))
     return groups_of(solids), len(solids), (allv.min(axis=0), allv.max(axis=0)), *view
 
 
@@ -556,7 +558,8 @@ def render_slide08_dome_field() -> str:
     return png
 
 
-def abc_column(jpg: str, panels: list[tuple[int, str]]) -> Image.Image:
+def abc_column(jpg: str, panels: list[tuple[int, str]], rows: list[tuple[int, int]] = ABC_ROWS,
+               title: str = "c) Flat 280 × 140 × 15 mm tiles, layer 1") -> Image.Image:
     """The slide with its column c redrawn: each row's vault in flat tiles, the column title and the legend."""
     render_all([name for _, name in panels])
     src = os.environ.get(f"SLIDE{jpg[:2]}_SRC", os.path.join(G.OUT_CATALAN, jpg))
@@ -566,10 +569,10 @@ def abc_column(jpg: str, panels: list[tuple[int, str]]) -> Image.Image:
     dr.rectangle((x0 - 6, 0, W, 2070), fill=(255, 255, 255))
     for row, name in panels:
         meta = json.load(open(os.path.join(WORK, f"{name.replace(':', '_')}.json")))
-        iy0, iy1 = ABC_ROWS[row]
+        iy0, iy1 = rows[row]
         box = G.column_crop_boxes([[meta["png"]]], pad=6)[0]
         G.paste_fit(cv, meta["png"], box, (x0, iy0 + 30, x1 - x0, iy1 - iy0 - 60))
-    dr.text((x0 + 8, 82), "c) Flat 280 × 140 × 15 mm tiles, layer 1", fill=G.RGB_TEXT_BLUE, font=font(44, True), anchor="ls")
+    dr.text((x0 + 8, 82), title, fill=G.RGB_TEXT_BLUE, font=font(44, True), anchor="ls")
     dr.rectangle((0, 2089, W, H), fill=(255, 255, 255))
     f_leg = font(30, False)
     cx = 64
@@ -618,6 +621,15 @@ def build_slide03() -> None:
         dr.text((cx + 42, 2100), txt, fill=G.RGB_TEXT_BLUE, font=f_leg)
         cx += int(dr.textlength(txt, font=f_leg)) + 100
     cv.save(os.path.join(G.OUT_CATALAN, "03_gallery_tiling.jpg"), quality=92)
+
+
+SLIDE07 = [(0, "gallery_vault:build_helicoidal_stair@-90,-40"), (1, "gallery_vault:build_parabolic_stair@-90,-40"),
+           (2, "gallery_vault:build_uturn_stair@150,-40")]
+
+
+def build_slide07() -> None:
+    cv = abc_column("07_stairs_abc.jpg", SLIDE07, [(104, 740), (760, 1400), (1420, 2070)], "c) Flat tile soffit from below, with the steps")
+    cv.save(os.path.join(G.OUT_CATALAN, "07_stairs_abc.jpg"), quality=92)
 
 
 def build_slide06() -> None:
@@ -703,6 +715,8 @@ def main() -> None:
         build_slide05()
     if args.slide == "03":
         build_slide03()
+    if args.slide == "07":
+        build_slide07()
     if args.slide == "06":
         build_slide06()
     if args.slide == "10":
