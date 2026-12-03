@@ -324,8 +324,14 @@ def extrude_paired_bricks(
         for f in pairing.monomer_faces:
             items.append(([int(v) for v in mesh.face_vertices(f)], True, "M"))
 
-        from shapely.geometry import box as sh_box
+        from shapely.geometry import Point as ShPoint, box as sh_box
+        from shapely.ops import unary_union
 
+        mesh_faces_union = unary_union(
+            [Polygon([vcoords[int(v)][:2] for v in mesh.face_vertices(fk)]) for fk in mesh.faces()]
+        ).buffer(1e-4)
+
+        poly_records: list[dict[str, Any]] = []
         for mv, is_mono, bt in items:
             xy_raw = np.array([vcoords[u][:2] for u in mv], dtype=np.float64)
             raw_poly = Polygon(xy_raw)
@@ -334,9 +340,10 @@ def extrude_paired_bricks(
             if raw_poly.is_empty or raw_poly.area < 1e-8:
                 continue
             _, nc = _eval_surf_and_normal(xy_raw.mean(axis=0, keepdims=True))
-            # Scale 2D XY joint inset by 1/nz on interior shared edges ONLY; keep boundary-facing edges unshrunk
-            # so `domain_poly.intersection` clips 100% razor-flush around curved oculi & arches (zero notches!).
-            inset_xy = (0.55 * float(mortar)) / max(float(nc[0, 2]), 0.38) if mortar > 0.0 else 0.0
+            # Scale 2D XY joint inset by 1/nz on interior shared edges ONLY; keep boundary-facing edges at 0.0
+            # (or extend outward ONLY when an exterior grid cell was omitted by min_overlap) so adjacent staircase
+            # boundary bricks never overlap and `domain_poly.intersection` clips 100% razor-flush!
+            inset_xy = (0.58 * float(mortar)) / max(float(nc[0, 2]), 0.35) if mortar > 0.0 else 0.0
             sa_mv = 0.5 * float(
                 np.sum(xy_raw[:, 0] * np.roll(xy_raw[:, 1], -1) - np.roll(xy_raw[:, 0], -1) * xy_raw[:, 1])
             )
@@ -359,7 +366,13 @@ def extrude_paired_bricks(
                 t_hat = de / le
                 n_in = np.array([-t_hat[1], t_hat[0]], dtype=np.float64)
                 is_bnd_e = (min(ua, ub), max(ua, ub)) in bnd_edge_set
-                off_e = -0.015 if is_bnd_e else inset_xy
+                if is_bnd_e:
+                    probe = 0.5 * (pa + pb) - 0.004 * n_in
+                    pt_p = ShPoint(float(probe[0]), float(probe[1]))
+                    needs_ext = domain_poly.contains(pt_p) and not mesh_faces_union.contains(pt_p)
+                    off_e = -0.5 * ext_reach if needs_ext else 0.0
+                else:
+                    off_e = inset_xy
                 p0_hp = pa + off_e * n_in
                 hp = Polygon(
                     [
@@ -380,40 +393,109 @@ def extrude_paired_bricks(
             was_clipped = inter.area < 0.985 * poly_in.area
             geoms = list(inter.geoms) if inter.geom_type == "MultiPolygon" else [inter]
             for g in geoms:
-                hull = g.convex_hull
-                if hull.geom_type != "Polygon" or hull.area < 2.5e-5:
-                    continue
-                c2 = np.asarray(hull.exterior.coords[:-1], dtype=np.float64)
-                sa = 0.5 * float(np.sum(c2[:, 0] * np.roll(c2[:, 1], -1) - np.roll(c2[:, 0], -1) * c2[:, 1]))
-                if sa < 0.0:
-                    c2 = c2[::-1]
-                k = len(c2)
-                if k < 3:
-                    continue
-                p_mid, nrm = _eval_surf_and_normal(c2)
-                p_bot = p_mid - 0.5 * float(thickness) * nrm
-                p_top = p_mid + 0.5 * float(thickness) * nrm
-                faces = [list(range(k - 1, -1, -1)), list(range(k, 2 * k))] + [
-                    [i, (i + 1) % k, k + (i + 1) % k, k + i] for i in range(k)
-                ]
-                bm = Mesh.from_vertices_and_faces(np.vstack([p_bot, p_top]).tolist(), faces)
-                c3, nc3 = _eval_surf_and_normal(np.array([[float(hull.centroid.x), float(hull.centroid.y)]]))
-                bm.attributes.update(
-                    {
-                        "brick_type": bt,
-                        "is_monomer": bool(is_mono),
-                        "layer": 0,
-                        "course_idx": 0,
-                        "brick_idx": len(bricks),
-                        "clipped": bool(was_clipped or is_mono),
-                        "mortar": float(mortar),
-                        "dims": [0.22, 0.11, float(thickness)],
-                        "surface_normal": Vector(*nc3[0].tolist()),
-                        "volume": float(hull.area * thickness / max(float(nc3[0, 2]), 0.35)),
-                        "centroid": Point(*c3[0].tolist()),
-                    }
-                )
+                if g.area >= 1.2e-5:
+                    poly_records.append({"poly": g, "bt": bt, "is_mono": bool(is_mono), "clipped": bool(was_clipped or is_mono)})
+
+        def _build_tapered_brick(rec: dict[str, Any], b_idx: int) -> Optional[Mesh]:
+            g = rec["poly"]
+            g_clean = g.simplify(8e-4, preserve_topology=True)
+            if g_clean.geom_type != "Polygon" or g_clean.area < 1.2e-5:
+                g_clean = g.convex_hull
+            if g_clean.geom_type != "Polygon" or g_clean.area < 1.2e-5:
+                return None
+            c2 = np.asarray(g_clean.exterior.coords[:-1], dtype=np.float64)
+            if len(c2) >= 3:
+                keep = np.linalg.norm(np.roll(c2, -1, axis=0) - c2, axis=1) > 1e-5
+                c2 = c2[keep]
+            sa = 0.5 * float(np.sum(c2[:, 0] * np.roll(c2[:, 1], -1) - np.roll(c2[:, 0], -1) * c2[:, 1]))
+            if sa < 0.0:
+                c2 = c2[::-1]
+            k = len(c2)
+            if k < 3:
+                return None
+            p_mid, nrm = _eval_surf_and_normal(c2)
+            p_bot = p_mid - 0.5 * float(thickness) * nrm
+            p_top = p_mid + 0.5 * float(thickness) * nrm
+            faces = [list(range(k - 1, -1, -1)), list(range(k, 2 * k))] + [
+                [i, (i + 1) % k, k + (i + 1) % k, k + i] for i in range(k)
+            ]
+            bm = Mesh.from_vertices_and_faces(np.vstack([p_bot, p_top]).tolist(), faces)
+            rp = g_clean.representative_point()
+            c3, nc3 = _eval_surf_and_normal(np.array([[float(rp.x), float(rp.y)]]))
+            bm.attributes.update(
+                {
+                    "brick_type": rec["bt"],
+                    "is_monomer": rec["is_mono"],
+                    "layer": 0,
+                    "course_idx": 0,
+                    "brick_idx": b_idx,
+                    "clipped": rec["clipped"],
+                    "mortar": float(mortar),
+                    "dims": [0.22, 0.11, float(thickness)],
+                    "surface_normal": Vector(*nc3[0].tolist()),
+                    "volume": float(g_clean.area * thickness / max(float(nc3[0, 2]), 0.35)),
+                    "centroid": Point(*c3[0].tolist()),
+                }
+            )
+            return bm
+
+        active_recs: list[dict[str, Any]] = []
+        for rec in poly_records:
+            bm = _build_tapered_brick(rec, len(bricks))
+            if bm is not None:
                 bricks.append(bm)
+                active_recs.append(rec)
+
+        # Resolve any slight concave-throat normal-convergence grazes in 2D XY (preserving concave oculus arcs
+        # without ever converting bricks to 3D convex hulls or dropping narrow funnel-leg units!)
+        if cull_collisions and count_brick_collisions(bricks) > 0:
+            from shapely.ops import nearest_points
+            from stereotomy import count_collisions
+
+            for _it in range(6):
+                if count_brick_collisions(bricks) == 0:
+                    break
+                cens = np.array([np.array([m.vertex_coordinates(vk) for vk in m.vertices()]).mean(axis=0) for m in bricks])
+                changed: set[int] = set()
+                for i in range(len(bricks)):
+                    for j in range(i + 1, len(bricks)):
+                        if np.linalg.norm(cens[i, :2] - cens[j, :2]) < 0.38:
+                            if count_collisions([bricks[i], bricks[j]], same_layer=False, tol=1e-4) > 0:
+                                pi, pj = active_recs[i]["poly"], active_recs[j]["poly"]
+                                qi, qj = nearest_points(pi, pj)
+                                dv = np.array([qj.x - qi.x, qj.y - qi.y], dtype=np.float64)
+                                dn = float(np.linalg.norm(dv))
+                                if dn < 1e-6:
+                                    ci_p, cj_p = pi.centroid, pj.centroid
+                                    dv = np.array([cj_p.x - ci_p.x, cj_p.y - ci_p.y], dtype=np.float64)
+                                    dn = max(float(np.linalg.norm(dv)), 1e-9)
+                                ax = dv / dn
+                                perp = np.array([-ax[1], ax[0]], dtype=np.float64)
+                                shave = 0.0028
+                                p_i = np.array([float(qi.x), float(qi.y)], dtype=np.float64) - shave * ax
+                                p_j = np.array([float(qj.x), float(qj.y)], dtype=np.float64) + shave * ax
+                                hp_i = Polygon([p_i - 2.0 * perp, p_i + 2.0 * perp, p_i + 2.0 * perp - 2.0 * ax, p_i - 2.0 * perp - 2.0 * ax])
+                                hp_j = Polygon([p_j - 2.0 * perp, p_j + 2.0 * perp, p_j + 2.0 * perp + 2.0 * ax, p_j - 2.0 * perp + 2.0 * ax])
+                                ni_p = pi.intersection(hp_i)
+                                nj_p = pj.intersection(hp_j)
+                                if ni_p.area > 0.25 * pi.area and nj_p.area > 0.25 * pj.area:
+                                    if ni_p.geom_type == "MultiPolygon":
+                                        ni_p = max(ni_p.geoms, key=lambda g: g.area)
+                                    if nj_p.geom_type == "MultiPolygon":
+                                        nj_p = max(nj_p.geoms, key=lambda g: g.area)
+                                    active_recs[i]["poly"] = ni_p
+                                    active_recs[j]["poly"] = nj_p
+                                    changed.add(i)
+                                    changed.add(j)
+                if not changed:
+                    break
+                for idx_c in changed:
+                    nbm = _build_tapered_brick(active_recs[idx_c], idx_c)
+                    if nbm is not None:
+                        bricks[idx_c] = nbm
+        pairing.bricks = bricks
+        pairing.collisions = count_brick_collisions(bricks)
+        return bricks
     elif domain_poly is not None:
         trimmed: list[Mesh] = []
         for bm in bricks:

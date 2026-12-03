@@ -40,7 +40,7 @@ for stage in mat.gh_pipeline["stages"]:
 
 # 1. Funnel shell (3.00 x 3.00 x 1.22 m): surface-grid quad mesh + smooth-normal tapered MILP pairing
 funnel_quad = quad_mesh_from_triangles(
-    mat.funnel_shell, method="surface_grid", cell_size=0.115, angle_deg=22.0, min_overlap=0.005, smooth_iters=0
+    mat.funnel_shell, method="surface_grid", cell_size=0.115, angle_deg=22.0, min_overlap=1e-5, smooth_iters=0
 )
 
 res_funnel_run = solve_mesh_pairing(funnel_quad, mode="running_bond")

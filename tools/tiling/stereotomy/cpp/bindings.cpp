@@ -379,7 +379,7 @@ nb::dict run_polibrick_on_patches(
 
     for (const auto& patch : patches) {
         if (use_curv_strips) {
-            const auto& b0 = lib.begin()->second;
+            const auto& b0 = (lib.count("A") > 0) ? lib.at("A") : lib.begin()->second;
             const double sp = dict_get_double(curve_params, "spacing", b0.v + b0.mortar);
             for (const auto& ls : layers) {
                 auto [sb, scrvs, srep] = tile_curvature_strips(
@@ -418,7 +418,7 @@ nb::dict run_polibrick_on_patches(
     CullReport report;
     report.initial_count = static_cast<int>(all_bricks.size());
     report.final_count = report.initial_count;
-    if (cull_mode != "none" && !cull_mode.empty()) {
+    if (!use_curv_strips && cull_mode != "none" && !cull_mode.empty()) {
         auto [resolved, rep] = CullIntersection::resolve(
             all_bricks,
             cull_mode,

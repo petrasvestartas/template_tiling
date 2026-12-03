@@ -608,7 +608,7 @@ std::pair<std::vector<BrickSolid>, MarchingReport> BrickPatternMarcher::stretche
                 std::vector<CrvSample> ext_l, ext_r;
                 Xform cf = raw.back().f;
                 auto cuv = raw.back().uv;
-                for (int k = 0; k < 160; ++k) {
+                for (int k = 0; k < 260; ++k) {
                     auto st = step_to_neighbor(patch, cf, cuv, +ds, 0.0, 0.0, 0.0);
                     if (!st.has_value()) break;
                     cf = st->first; cuv = st->second;
@@ -616,7 +616,7 @@ std::pair<std::vector<BrickSolid>, MarchingReport> BrickPatternMarcher::stretche
                 }
                 cf = raw.front().f;
                 cuv = raw.front().uv;
-                for (int k = 0; k < 160; ++k) {
+                for (int k = 0; k < 260; ++k) {
                     auto st = step_to_neighbor(patch, cf, cuv, -ds, 0.0, 0.0, 0.0);
                     if (!st.has_value()) break;
                     cf = st->first; cuv = st->second;
@@ -667,18 +667,24 @@ std::pair<std::vector<BrickSolid>, MarchingReport> BrickPatternMarcher::stretche
         }
         std::sort(strips.begin(), strips.end(), [](const StripDef& a, const StripDef& b) { return a.r < b.r; });
 
-        auto proj_poly = [](const std::vector<CrvSample>& poly, const Point& q) -> Point {
+        auto proj_poly = [](const std::vector<CrvSample>& poly, const Point& q) -> std::pair<Point, bool> {
             double best_d2 = 1e30;
             Point best_p = poly.front().p;
+            bool clamped_end = true;
             for (size_t i = 0; i + 1 < poly.size(); ++i) {
                 const Vector ab = poly[i + 1].p - poly[i].p;
                 const double ab2 = vec_dot(ab, ab);
-                const double t = (ab2 > 1e-14) ? std::clamp(vec_dot(q - poly[i].p, ab) / ab2, 0.0, 1.0) : 0.0;
+                const double raw_t = (ab2 > 1e-14) ? (vec_dot(q - poly[i].p, ab) / ab2) : 0.0;
+                const double t = std::clamp(raw_t, 0.0, 1.0);
                 const Point cand(poly[i].p[0] + t * ab[0], poly[i].p[1] + t * ab[1], poly[i].p[2] + t * ab[2]);
                 const double d2 = vec_dot(q - cand, q - cand);
-                if (d2 < best_d2) { best_d2 = d2; best_p = cand; }
+                if (d2 < best_d2) {
+                    best_d2 = d2;
+                    best_p = cand;
+                    clamped_end = (i == 0 && raw_t < -1e-3) || (i + 2 == poly.size() && raw_t > 1.0 + 1e-3);
+                }
             }
-            return best_p;
+            return {best_p, clamped_end};
         };
 
         auto inside_planes = [&](const Point& p) -> bool {
@@ -694,9 +700,12 @@ std::pair<std::vector<BrickSolid>, MarchingReport> BrickPatternMarcher::stretche
             struct PairPt { Point pa; Point pb; Point pm; double s; };
             std::vector<PairPt> samp;
             for (const auto& sa : stp.lo) {
-                const Point pb = proj_poly(stp.hi, sa.p);
+                auto [pb, clamped_end] = proj_poly(stp.hi, sa.p);
+                if (clamped_end) continue;
                 const double w = vec_len(pb - sa.p);
-                if (w < 0.35 * dy_course || w > 1.85 * dy_course) continue;
+                if (w < 0.45 * dy_course || w > 1.65 * dy_course) continue;
+                const Vector tan_sa = frame_col(sa.f, 0);
+                if (std::abs(vec_dot(pb - sa.p, tan_sa)) > 0.32 * dy_course) continue;
                 const Point pm(0.5 * (sa.p[0] + pb[0]), 0.5 * (sa.p[1] + pb[1]), 0.5 * (sa.p[2] + pb[2]));
                 if (!samp.empty()) {
                     const double d_s = vec_len(pm - samp.back().pm);
@@ -716,36 +725,6 @@ std::pair<std::vector<BrickSolid>, MarchingReport> BrickPatternMarcher::stretche
                 if (d2 < best_d2) { best_d2 = d2; s_anchor = sp.s; }
             }
 
-            double s_min_in = samp.back().s, s_max_in = 0.0;
-            bool any_in = false;
-            for (const auto& sp : samp) {
-                if (inside_planes(sp.pm) || inside_planes(sp.pa) || inside_planes(sp.pb)) {
-                    s_min_in = std::min(s_min_in, sp.s);
-                    s_max_in = std::max(s_max_in, sp.s);
-                    any_in = true;
-                }
-            }
-            if (fill_to_borders && !any_in) continue;
-
-            const double phase = ((stp.r & 1) != 0) ? 0.5 * step_u : 0.0;
-            const double s_lo = fill_to_borders
-                ? 0.0
-                : std::max(0.0, s_anchor - (bricks_neg + 0.5) * step_u + phase);
-            const double s_hi = fill_to_borders
-                ? samp.back().s
-                : std::min(samp.back().s, s_anchor + (bricks_pos + 0.5) * step_u + phase);
-            if (s_hi - s_lo < 0.35 * step_u) continue;
-
-            std::vector<double> cuts;
-            const double cut0 = s_anchor - 0.5 * step_u + phase;
-            const int k0 = static_cast<int>(std::floor((s_lo - cut0) / step_u)) - 1;
-            const int k1 = static_cast<int>(std::ceil((s_hi - cut0) / step_u)) + 1;
-            for (int k = k0; k <= k1; ++k) {
-                const double sc = std::clamp(cut0 + static_cast<double>(k) * step_u, s_lo, s_hi);
-                if (cuts.empty() || sc - cuts.back() > 0.02) cuts.push_back(sc);
-            }
-            if (cuts.size() < 2) cuts = {s_lo, s_hi};
-
             auto interp_ab = [&](double sq) -> std::pair<Point, Point> {
                 sq = std::clamp(sq, 0.0, samp.back().s);
                 size_t idx = 0;
@@ -760,6 +739,92 @@ std::pair<std::vector<BrickSolid>, MarchingReport> BrickPatternMarcher::stretche
                           samp[idx].pb[2] + t * (samp[idx + 1].pb[2] - samp[idx].pb[2]))
                 };
             };
+
+            const double z_lo_s = z_offset + (z_centered ? -0.5 * dims[2] : 0.0);
+            const double z_hi_s = z_offset + (z_centered ? +0.5 * dims[2] : dims[2]);
+            auto pt_inside_3d = [&](const Point& p_surf) -> std::pair<bool, bool> {
+                if (!fill_to_borders) return {true, true};
+                auto [uu, vv, ps] = patch.closest_uv(p_surf);
+                const Vector nn = patch.normal(uu, vv);
+                const Point p_lo(ps[0] + z_lo_s * nn[0], ps[1] + z_lo_s * nn[1], ps[2] + z_lo_s * nn[2]);
+                const Point p_hi(ps[0] + z_hi_s * nn[0], ps[1] + z_hi_s * nn[1], ps[2] + z_hi_s * nn[2]);
+                const bool in_lo = inside_planes(p_lo);
+                const bool in_hi = inside_planes(p_hi);
+                return {in_lo || in_hi, in_lo && in_hi};
+            };
+
+            double s_enter = samp.back().s, s_exit = 0.0;
+            bool any_in = false;
+            if (fill_to_borders) {
+                const int n_scan = std::max(120, static_cast<int>(std::ceil(samp.back().s / 0.004)));
+                for (int is = 0; is <= n_scan; ++is) {
+                    const double sq = samp.back().s * static_cast<double>(is) / static_cast<double>(n_scan);
+                    auto [qa, qb] = interp_ab(sq);
+                    const Point qm(0.5 * (qa[0] + qb[0]), 0.5 * (qa[1] + qb[1]), 0.5 * (qa[2] + qb[2]));
+                    auto [any_a, all_a] = pt_inside_3d(qa);
+                    auto [any_b, all_b] = pt_inside_3d(qb);
+                    auto [any_m, all_m] = pt_inside_3d(qm);
+                    (void)all_a; (void)all_b; (void)all_m;
+                    if (any_a || any_b || any_m) {
+                        s_enter = std::min(s_enter, sq);
+                        s_exit = std::max(s_exit, sq);
+                        any_in = true;
+                    }
+                }
+                if (!any_in) continue;
+            }
+
+            const double phase = ((stp.r & 1) != 0) ? 0.5 * step_u : 0.0;
+            const double s_lo = fill_to_borders
+                ? std::max(0.0, s_enter - 0.14 * step_u)
+                : std::max(0.0, s_anchor - (bricks_neg + 0.5) * step_u + phase);
+            const double s_hi = fill_to_borders
+                ? std::min(samp.back().s, s_exit + 0.14 * step_u)
+                : std::min(samp.back().s, s_anchor + (bricks_pos + 0.5) * step_u + phase);
+            if (!fill_to_borders && (s_hi - s_lo < 0.35 * step_u)) continue;
+
+            std::vector<double> cuts;
+            cuts.push_back(s_lo);
+            const double cut0 = s_anchor - 0.5 * step_u + phase;
+            if (!fill_to_borders) {
+                const int k0 = static_cast<int>(std::floor((s_lo - cut0) / step_u)) - 1;
+                const int k1 = static_cast<int>(std::ceil((s_hi - cut0) / step_u)) + 1;
+                for (int k = k0; k <= k1; ++k) {
+                    const double sc = std::clamp(cut0 + static_cast<double>(k) * step_u, s_lo, s_hi);
+                    if (sc - cuts.back() > 0.02 && s_hi - sc > 0.02) cuts.push_back(sc);
+                }
+            } else if ((s_exit - s_enter) > 0.52 * step_u) {
+                const double guard_in = s_enter + 0.24 * step_u;
+                const double guard_out = s_exit - 0.24 * step_u;
+                std::vector<double> int_cuts;
+                if (guard_out >= guard_in) {
+                    const int k0 = static_cast<int>(std::floor((guard_in - cut0) / step_u)) - 1;
+                    const int k1 = static_cast<int>(std::ceil((guard_out - cut0) / step_u)) + 1;
+                    for (int k = k0; k <= k1; ++k) {
+                        const double sc = cut0 + static_cast<double>(k) * step_u;
+                        if (sc >= guard_in && sc <= guard_out) int_cuts.push_back(sc);
+                    }
+                }
+                if (int_cuts.empty() && (s_exit - s_enter) > 1.12 * step_u) {
+                    int_cuts.push_back(0.5 * (s_enter + s_exit));
+                } else if (!int_cuts.empty()) {
+                    if (int_cuts.front() - s_enter > 1.08 * step_u) {
+                        int_cuts.insert(int_cuts.begin(), 0.5 * (s_enter + int_cuts.front()));
+                    }
+                    if (s_exit - int_cuts.back() > 1.08 * step_u) {
+                        int_cuts.push_back(0.5 * (int_cuts.back() + s_exit));
+                    }
+                }
+                for (double sc : int_cuts) {
+                    if (sc - cuts.back() > 0.04) cuts.push_back(sc);
+                }
+            }
+            if (s_hi - cuts.back() > 0.02) {
+                cuts.push_back(s_hi);
+            } else {
+                cuts.back() = s_hi;
+            }
+            if (cuts.size() < 2) cuts = {s_lo, s_hi};
 
             const std::string bt = (stp.r % 2 == 0) ? "A" : "B";
             for (size_t k = 0; k + 1 < cuts.size(); ++k) {
@@ -780,7 +845,7 @@ std::pair<std::vector<BrickSolid>, MarchingReport> BrickPatternMarcher::stretche
                         {q[0], q[1], q[2], q[3]}, {nrm[0], nrm[1], nrm[2], nrm[3]},
                         dims[2], mortar, z_centered, bt, layer, stp.r, static_cast<int>(k), patch.boundary_planes
                     )) {
-                    if (blk->volume() >= 0.015 * dims[0] * dims[1] * dims[2]) {
+                    if (blk->volume() >= 0.002 * dims[0] * dims[1] * dims[2]) {
                         if (blk->clipped) ++rep.special_cuts;
                         bricks.push_back(std::move(*blk));
                     }

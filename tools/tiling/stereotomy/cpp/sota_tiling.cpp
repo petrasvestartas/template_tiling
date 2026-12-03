@@ -118,7 +118,7 @@ std::optional<BrickSolid> build_planar_quad_block(
         if (!solid.has_value()) return std::nullopt;
     }
 
-    if (solid->volume() < 0.015 * solid->nominal_volume()) {
+    if (solid->volume() < 0.0015 * solid->nominal_volume()) {
         return std::nullopt;
     }
     return solid;
@@ -1507,22 +1507,30 @@ std::tuple<std::vector<BrickSolid>, std::vector<SurfaceCurve>, CullReport> tile_
         return {{}, std::move(raw_curves), rep};
     }
 
-    // Helper: closest point onto a polyline
-    auto project_to_polyline = [](const std::vector<Point>& poly, const Point& q) -> std::pair<Point, double> {
+    // Helper: closest point onto a polyline, flagging whether it hit an interior segment vs clamped endpoint
+    struct PolyProj {
+        Point p;
+        double dist;
+        bool clamped_end;
+    };
+    auto project_to_polyline = [](const std::vector<Point>& poly, const Point& q) -> PolyProj {
         double best_d2 = 1e30;
         Point best_p = poly.front();
+        bool best_clamped = true;
         for (size_t i = 0; i + 1 < poly.size(); ++i) {
             const Vector ab = poly[i + 1] - poly[i];
             const double ab2 = vec_dot(ab, ab);
-            const double t = (ab2 > 1e-14) ? std::clamp(vec_dot(q - poly[i], ab) / ab2, 0.0, 1.0) : 0.0;
+            const double raw_t = (ab2 > 1e-14) ? (vec_dot(q - poly[i], ab) / ab2) : 0.0;
+            const double t = std::clamp(raw_t, 0.0, 1.0);
             const Point cand(poly[i][0] + t * ab[0], poly[i][1] + t * ab[1], poly[i][2] + t * ab[2]);
             const double d2 = vec_dot(q - cand, q - cand);
             if (d2 < best_d2) {
                 best_d2 = d2;
                 best_p = cand;
+                best_clamped = (i == 0 && raw_t < -1e-3) || (i + 2 == poly.size() && raw_t > 1.0 + 1e-3);
             }
         }
-        return {best_p, std::sqrt(best_d2)};
+        return {best_p, std::sqrt(best_d2), best_clamped};
     };
 
     // Prepare shifted boundary planes for border_inset
@@ -1556,9 +1564,16 @@ std::tuple<std::vector<BrickSolid>, std::vector<SurfaceCurve>, CullReport> tile_
             double s = 0.0;
         };
         std::vector<StripSample> samp;
-        for (const auto& pa : ca) {
-            auto [pb, w] = project_to_polyline(cb, pa);
-            if (w < 0.25 * nom_w || w > 2.4 * nom_w) continue;
+        for (size_t ia = 0; ia < ca.size(); ++ia) {
+            const auto& pa = ca[ia];
+            const Vector tan_raw = (ia + 1 < ca.size())
+                ? ((ia > 0) ? (ca[ia + 1] - ca[ia - 1]) : (ca[ia + 1] - ca[ia]))
+                : (ca[ia] - ca[ia - 1]);
+            const Vector tan_a = (vec_len(tan_raw) > 1e-10) ? vec_unit(tan_raw) : Vector(1.0, 0.0, 0.0);
+            auto [pb, w, clamped_end] = project_to_polyline(cb, pa);
+            if (clamped_end) continue;
+            if (w < 0.35 * nom_w || w > 1.75 * nom_w) continue;
+            if (std::abs(vec_dot(pb - pa, tan_a)) > 0.32 * nom_w) continue;
             const Point pm_raw(0.5 * (pa[0] + pb[0]), 0.5 * (pa[1] + pb[1]), 0.5 * (pa[2] + pb[2]));
             auto [um, vm, pm] = patch.closest_uv(pm_raw);
             (void)um; (void)vm;
@@ -1571,18 +1586,6 @@ std::tuple<std::vector<BrickSolid>, std::vector<SurfaceCurve>, CullReport> tile_
             }
         }
         if (samp.size() < 2 || samp.back().s < 0.35 * nom_step) continue;
-
-        // Find active [s_in_min, s_in_max] inside eff_planes so border bricks fuse slivers cleanly!
-        double s_min_in = samp.back().s, s_max_in = 0.0;
-        bool any_in = false;
-        for (const auto& sp : samp) {
-            if (inside_planes(sp.pm) || inside_planes(sp.pa) || inside_planes(sp.pb)) {
-                s_min_in = std::min(s_min_in, sp.s);
-                s_max_in = std::max(s_max_in, sp.s);
-                any_in = true;
-            }
-        }
-        if (!any_in && !eff_planes.empty()) continue;
 
         auto interp_strip = [&](double s_q) -> std::pair<Point, Point> {
             s_q = std::clamp(s_q, 0.0, samp.back().s);
@@ -1599,20 +1602,88 @@ std::tuple<std::vector<BrickSolid>, std::vector<SurfaceCurve>, CullReport> tile_
             return {qa, qb};
         };
 
-        // Step cuts across the ENTIRE extended strip [0, samp.back().s] so oblique borders clip 100% razor-flush!
-        const double s_lo = 0.0;
-        const double s_hi = samp.back().s;
-        const double s_mid = 0.5 * (s_min_in + s_max_in);
+        // Scan strip at 4 mm resolution across BOTH intrados & extrados offsets to find exact
+        // boundary entry/exit and fuse any near-border head joints into clean closer bricks (zero corner notches!).
+        const double z_lo_s = z_offset + (z_centered ? -0.5 * thick : 0.0);
+        const double z_hi_s = z_offset + (z_centered ? +0.5 * thick : thick);
+        auto pt_inside_3d = [&](const Point& p_surf) -> std::pair<bool, bool> {
+            if (eff_planes.empty()) return {true, true};
+            auto [uu, vv, ps] = patch.closest_uv(p_surf);
+            const Vector nn = patch.normal(uu, vv);
+            const Point p_lo(ps[0] + z_lo_s * nn[0], ps[1] + z_lo_s * nn[1], ps[2] + z_lo_s * nn[2]);
+            const Point p_hi(ps[0] + z_hi_s * nn[0], ps[1] + z_hi_s * nn[1], ps[2] + z_hi_s * nn[2]);
+            const bool in_lo = inside_planes(p_lo);
+            const bool in_hi = inside_planes(p_hi);
+            return {in_lo || in_hi, in_lo && in_hi};
+        };
+
+        double s_enter = samp.back().s, s_exit = 0.0;
+        bool any_in = false;
+        const int n_scan = std::max(120, static_cast<int>(std::ceil(samp.back().s / 0.004)));
+        for (int is = 0; is <= n_scan; ++is) {
+            const double sq = samp.back().s * static_cast<double>(is) / static_cast<double>(n_scan);
+            auto [qa, qb] = interp_strip(sq);
+            const Point qm(0.5 * (qa[0] + qb[0]), 0.5 * (qa[1] + qb[1]), 0.5 * (qa[2] + qb[2]));
+            auto [any_a, all_a] = pt_inside_3d(qa);
+            auto [any_b, all_b] = pt_inside_3d(qb);
+            auto [any_m, all_m] = pt_inside_3d(qm);
+            (void)all_a; (void)all_b; (void)all_m;
+            if (any_a || any_b || any_m) {
+                s_enter = std::min(s_enter, sq);
+                s_exit = std::max(s_exit, sq);
+                any_in = true;
+            }
+        }
+        if (!any_in && !eff_planes.empty()) continue;
+
+        const double s_lo = eff_planes.empty() ? 0.0 : std::max(0.0, s_enter - 0.14 * nom_step);
+        const double s_hi = eff_planes.empty() ? samp.back().s : std::min(samp.back().s, s_exit + 0.14 * nom_step);
+        const double s_mid = 0.5 * (s_enter + s_exit);
         const double phase = (j % 2 == 1) ? 0.5 * nom_step : 0.0;
 
         std::vector<double> cuts;
-        const int k_min = static_cast<int>(std::floor((s_lo - (s_mid + phase)) / nom_step)) - 1;
-        const int k_max = static_cast<int>(std::ceil((s_hi - (s_mid + phase)) / nom_step)) + 1;
-        for (int k = k_min; k <= k_max; ++k) {
-            const double sc = std::clamp(s_mid + phase + static_cast<double>(k) * nom_step, s_lo, s_hi);
-            if (cuts.empty() || sc - cuts.back() > 0.02) {
-                cuts.push_back(sc);
+        cuts.push_back(s_lo);
+        if (eff_planes.empty()) {
+            const int k_min = static_cast<int>(std::floor((s_lo - (s_mid + phase)) / nom_step)) - 1;
+            const int k_max = static_cast<int>(std::ceil((s_hi - (s_mid + phase)) / nom_step)) + 1;
+            for (int k = k_min; k <= k_max; ++k) {
+                const double sc = std::clamp(s_mid + phase + static_cast<double>(k) * nom_step, s_lo, s_hi);
+                if (sc - cuts.back() > 0.02 && s_hi - sc > 0.02) {
+                    cuts.push_back(sc);
+                }
             }
+        } else if ((s_exit - s_enter) > 0.52 * nom_step) {
+            const double guard_in = s_enter + 0.24 * nom_step;
+            const double guard_out = s_exit - 0.24 * nom_step;
+            std::vector<double> int_cuts;
+            if (guard_out >= guard_in) {
+                const int k_min = static_cast<int>(std::floor((guard_in - (s_mid + phase)) / nom_step)) - 1;
+                const int k_max = static_cast<int>(std::ceil((guard_out - (s_mid + phase)) / nom_step)) + 1;
+                for (int k = k_min; k <= k_max; ++k) {
+                    const double sc = s_mid + phase + static_cast<double>(k) * nom_step;
+                    if (sc >= guard_in && sc <= guard_out) {
+                        int_cuts.push_back(sc);
+                    }
+                }
+            }
+            if (int_cuts.empty() && (s_exit - s_enter) > 1.12 * nom_step) {
+                int_cuts.push_back(0.5 * (s_enter + s_exit));
+            } else if (!int_cuts.empty()) {
+                if (int_cuts.front() - s_enter > 1.08 * nom_step) {
+                    int_cuts.insert(int_cuts.begin(), 0.5 * (s_enter + int_cuts.front()));
+                }
+                if (s_exit - int_cuts.back() > 1.08 * nom_step) {
+                    int_cuts.push_back(0.5 * (int_cuts.back() + s_exit));
+                }
+            }
+            for (double sc : int_cuts) {
+                if (sc - cuts.back() > 0.04) cuts.push_back(sc);
+            }
+        }
+        if (s_hi - cuts.back() > 0.02) {
+            cuts.push_back(s_hi);
+        } else {
+            cuts.back() = s_hi;
         }
         if (cuts.size() < 2) cuts = {s_lo, s_hi};
 
@@ -1637,7 +1708,7 @@ std::tuple<std::vector<BrickSolid>, std::vector<SurfaceCurve>, CullReport> tile_
                     thick, mortar, 0.0, 0.0, z_centered, bt, static_cast<int>(j), static_cast<int>(k), eff_planes
                 )) {
                 blk->layer = layer;
-                if (blk->volume() >= 0.015 * brick_dims[0] * brick_dims[1] * thick) {
+                if (blk->volume() >= 0.002 * brick_dims[0] * brick_dims[1] * thick) {
                     bricks.push_back(std::move(*blk));
                 }
             }

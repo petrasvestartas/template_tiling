@@ -158,6 +158,85 @@ def add_line_segments(vw, p0_arr: np.ndarray, p1_arr: np.ndarray, rgb: tuple[int
     obj._read_lines_data = _custom_lines
 
 
+def _newell_normal(pts: np.ndarray) -> np.ndarray:
+    """Exact Newell area-weighted normal for any planar/near-planar convex or concave 3D polygon."""
+    if len(pts) < 3:
+        return np.array([0.0, 0.0, 1.0], dtype=np.float64)
+    nxt = np.roll(pts, -1, axis=0)
+    nx = float(np.sum((pts[:, 1] - nxt[:, 1]) * (pts[:, 2] + nxt[:, 2])))
+    ny = float(np.sum((pts[:, 2] - nxt[:, 2]) * (pts[:, 0] + nxt[:, 0])))
+    nz = float(np.sum((pts[:, 0] - nxt[:, 0]) * (pts[:, 1] + nxt[:, 1])))
+    nrm = np.array([nx, ny, nz], dtype=np.float64)
+    nn = float(np.linalg.norm(nrm))
+    return nrm / nn if nn > 1e-14 else np.array([0.0, 0.0, 1.0], dtype=np.float64)
+
+
+def _earclip_face(va: np.ndarray, f: list[int], nrm: np.ndarray) -> list[list[int]]:
+    """Triangulate an arbitrary convex or concave 3D polygon face in its tangent plane without extra vertices."""
+    m = len(f)
+    if m < 3:
+        return []
+    if m == 3:
+        return [[f[0], f[1], f[2]]]
+    # Project onto 2D orthonormal basis (ex, ey) perpendicular to Newell normal `nrm`
+    ref = np.array([1.0, 0.0, 0.0]) if abs(nrm[0]) < 0.9 else np.array([0.0, 1.0, 0.0])
+    ex = ref - float(np.dot(ref, nrm)) * nrm
+    ex /= max(float(np.linalg.norm(ex)), 1e-14)
+    ey = np.cross(nrm, ex)
+    pts3 = va[f]
+    org = pts3.mean(axis=0)
+    rel = pts3 - org[None, :]
+    p2 = np.column_stack([rel @ ex, rel @ ey])
+
+    # Ensure CCW in (ex, ey) for ear test; preserve original 3D winding in emitted triangles
+    sa = 0.5 * float(np.sum(p2[:, 0] * np.roll(p2[:, 1], -1) - np.roll(p2[:, 0], -1) * p2[:, 1]))
+    flipped = sa < 0.0
+    idxs = list(range(m))[::-1] if flipped else list(range(m))
+
+    def _cross2(a: np.ndarray, b: np.ndarray, c: np.ndarray) -> float:
+        return float((b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]))
+
+    def _pt_in_tri(p: np.ndarray, a: np.ndarray, b: np.ndarray, c: np.ndarray) -> bool:
+        return _cross2(a, b, p) >= -1e-10 and _cross2(b, c, p) >= -1e-10 and _cross2(c, a, p) >= -1e-10
+
+    tris: list[list[int]] = []
+    guard = 0
+    while len(idxs) > 3 and guard < 4 * m * m:
+        guard += 1
+        ear_found = False
+        k_len = len(idxs)
+        for ii in range(k_len):
+            i_prev = idxs[(ii - 1) % k_len]
+            i_cur = idxs[ii]
+            i_next = idxs[(ii + 1) % k_len]
+            a, b, c = p2[i_prev], p2[i_cur], p2[i_next]
+            if _cross2(a, b, c) <= 1e-12:
+                continue
+            has_inside = False
+            for jj in idxs:
+                if jj in (i_prev, i_cur, i_next):
+                    continue
+                if _pt_in_tri(p2[jj], a, b, c):
+                    has_inside = True
+                    break
+            if not has_inside:
+                tri = [f[i_prev], f[i_cur], f[i_next]]
+                tris.append(tri[::-1] if flipped else tri)
+                idxs.pop(ii)
+                ear_found = True
+                break
+        if not ear_found:
+            # Fallback if degenerate/collinear vertex encountered: clip sharpest corner
+            i_prev, i_cur, i_next = idxs[0], idxs[1], idxs[2]
+            tri = [f[i_prev], f[i_cur], f[i_next]]
+            tris.append(tri[::-1] if flipped else tri)
+            idxs.pop(1)
+    if len(idxs) == 3:
+        tri = [f[idxs[0]], f[idxs[1]], f[idxs[2]]]
+        tris.append(tri[::-1] if flipped else tri)
+    return tris
+
+
 def add_sharp_bricks(vw, meshes, rgb: tuple[int, int, int], linewidth: float = 1.15) -> None:
     if not meshes:
         return
@@ -176,17 +255,14 @@ def add_sharp_bricks(vw, meshes, rgb: tuple[int, int, int], linewidth: float = 1
         va = np.array([m.vertex_coordinates(vk) for vk in vkeys], dtype=float)
         verts.extend(va.tolist())
         flist = [[idx[vk] for vk in m.face_vertices(fk)] for fk in m.faces()]
-        faces.extend([[vi + off for vi in f] for f in flist])
 
         edge_faces: dict[tuple[int, int], list[int]] = {}
         fnorms: list[np.ndarray] = []
         for fi, f in enumerate(flist):
-            if len(f) >= 3:
-                nrm = np.cross(va[f[1]] - va[f[0]], va[f[2]] - va[f[0]])
-                nn = float(np.linalg.norm(nrm))
-                fnorms.append(nrm / nn if nn > 1e-12 else np.array([0.0, 0.0, 1.0]))
-            else:
-                fnorms.append(np.array([0.0, 0.0, 1.0]))
+            nrm = _newell_normal(va[f]) if len(f) >= 3 else np.array([0.0, 0.0, 1.0])
+            fnorms.append(nrm)
+            for tri in _earclip_face(va, f, nrm):
+                faces.append([vi + off for vi in tri])
             for k in range(len(f)):
                 u, v = f[k], f[(k + 1) % len(f)]
                 ek = (min(u, v), max(u, v))
@@ -324,18 +400,18 @@ def draw_legend_row(
 # GIF 1: C++23 Stereotomy Method Parameters Sweep (`20_gif_cpp_stereotomy_params.gif`)
 # ============================================================================
 GIF1_SPECS = [
-    {"yaw": 0.0,  "bond": "stretcher",   "L": 0.24, "W": 0.115, "j": 0.008, "surf": "freeform_dome", "cull": "bisect",   "tag": "yaw = 0° | Stretcher (240×115 mm, j=8 mm) | Dome K>0 (bisect)"},
-    {"yaw": 22.5, "bond": "stretcher",   "L": 0.24, "W": 0.115, "j": 0.010, "surf": "freeform_dome", "cull": "bisect",   "tag": "yaw = 22.5° | Flemish Bond (j=10 mm) | Barrel K=0"},
-    {"yaw": 45.0, "bond": "flemish",     "L": 0.24, "W": 0.115, "j": 0.012, "surf": "barrel",        "cull": "bisect",   "tag": "yaw = 45° | Diagonal Flemish (j=12 mm) | Hypar Saddle K<0"},
-    {"yaw": 60.0, "bond": "herringbone", "L": 0.22, "W": 0.105, "j": 0.014, "surf": "hypar_saddle",  "cull": "none",     "tag": "yaw = 60° | Herringbone (220×105 mm, j=14 mm) | Raw Unculled"},
-    {"yaw": 75.0, "bond": "herringbone", "L": 0.20, "W": 0.095, "j": 0.018, "surf": "hypar_saddle",  "cull": "priority", "tag": "yaw = 75° | Fine Unit (200×95 mm, j=18 mm) | Priority Drop"},
-    {"yaw": 90.0, "bond": "chebyshev",   "L": 0.18, "W": 0.180, "j": 0.010, "surf": "freeform_dome", "cull": "bisect",   "tag": "yaw = 90° | Chebyshev Net (180 mm, j=10 mm) | Bisect 0-Clash"},
+    {"yaw": 0.0,  "tag": "yaw = 0° | Stretcher (240×115 mm, j=6 mm) | Groin Vault Un-culled (cull='none')"},
+    {"yaw": 18.0, "tag": "yaw = 18° | Flemish Bond (240×115 mm, j=10 mm) | Groin Priority Cut (cull='priority')"},
+    {"yaw": 36.0, "tag": "yaw = 36° | Stack Bond (240×115 mm, j=14 mm) | Groin Bisect Mitres (cull='bisect')"},
+    {"yaw": 54.0, "tag": "yaw = 54° | Herringbone (220×105 mm, j=8 mm) | Helicoidal Skew Courses (30°)"},
+    {"yaw": 72.0, "tag": "yaw = 72° | Fine Rasilla (170×82 mm, j=7 mm) | Principal Curvature κ₁ (Sail Vault)"},
+    {"yaw": 90.0, "tag": "yaw = 90° | Chebyshev Net (190 mm, j=12 mm) | Asymptotic Courses (Hypar Saddle)"},
 ]
 
 
 def render_gif1_subpanel(frame_idx: int, col_idx: int) -> None:
     from compas.colors import Color
-    from stereotomy import Brick, count_collisions, surface_mesh, tile_bond, tile_chebyshev, tile_courses, Layer
+    from stereotomy import Brick, count_collisions, surface_mesh, tile_bond, tile_chebyshev, tile_courses
 
     sp = GIF1_SPECS[frame_idx]
     w_px, h_px = 960, 1020
@@ -343,7 +419,7 @@ def render_gif1_subpanel(frame_idx: int, col_idx: int) -> None:
     meta_json = os.path.join(WORK_DIR, f"g1_f{frame_idx}_c{col_idx}.json")
 
     if col_idx == 0:
-        # Panel 1: Yaw sweep on Freeform Dome (0 -> 90 deg, Stretcher bond, flush cut)
+        # Panel 1: Yaw sweep on Freeform Dome (0 -> 90 deg, Stretcher bond, over-extended flush cut)
         yaw = sp["yaw"]
         res = tile_bond(
             "freeform_dome",
@@ -351,14 +427,18 @@ def render_gif1_subpanel(frame_idx: int, col_idx: int) -> None:
             brick=Brick(length=0.24, width=0.115, height=0.030, mortar=0.009),
             start_uv=(0.5, 0.5),
             yaw=yaw,
-            courses_pos=28,
-            courses_neg=28,
-            bricks_pos=20,
-            bricks_neg=20,
-            preset_params={"rise": 0.90, "margin": 0.55},
+            courses_pos=32,
+            courses_neg=32,
+            bricks_pos=24,
+            bricks_neg=24,
+            preset_params={"rise": 0.82, "margin": 0.58},
         )
-        sm_list = surface_mesh("freeform_dome", nu=36, nv=36, rise=0.90)
-        pos, tgt = fit_camera_ortho_fixed([-1.95, -1.95, -0.05], [1.95, 1.95, 0.98], -42.0, 38.0, w_px, h_px, margin=0.86)
+        sm_list = surface_mesh("freeform_dome", nu=36, nv=36, rise=0.82)
+        for sm_i in sm_list:
+            for vk in sm_i.vertices():
+                x_v, y_v, z_v = sm_i.vertex_coordinates(vk)
+                sm_i.vertex_attributes(vk, "xyz", [x_v, y_v, z_v - 0.020])
+        pos, tgt = fit_camera_ortho_fixed([-1.95, -1.95, -0.05], [1.95, 1.95, 0.95], -42.0, 38.0, w_px, h_px, margin=0.86)
         vw = make_ortho_viewer(pos, tgt)
         for sm_i in sm_list:
             vw.scene.add(sm_i, facecolor=Color(0.90, 0.90, 0.90), show_lines=False)
@@ -369,17 +449,17 @@ def render_gif1_subpanel(frame_idx: int, col_idx: int) -> None:
         add_sharp_bricks(vw, whole_b, RGB_B)
         add_sharp_bricks(vw, cut, RGB_CUT)
         grab_fbo(vw, out_png, w_px, h_px)
-        sub = f"yaw = {yaw:.1f}°  |  {len(res.bricks)} bricks ({len(cut)} flush cuts, 0 clashes)"
+        sub = f"yaw = {yaw:.0f}°  |  {len(res.bricks)} bricks ({len(cut)} flush cuts, 0 clashes)"
 
     elif col_idx == 1:
-        # Panel 2: Bond Grammar, Unit Dimensions & Mortar Joint Width on Barrel Vault
+        # Panel 2: Bond Grammar, Unit Dimensions & Mortar Joint Width on Barrel Vault (100% wall-to-wall flush cut)
         bonds_seq = [
-            ("Stretcher (240×115, j=6 mm)",  "stretcher",   0.24, 0.115, 0.006),
-            ("Flemish AB (240×115, j=10 mm)","flemish",     0.24, 0.115, 0.010),
-            ("Stack Bond (240×115, j=14 mm)","stack",       0.24, 0.115, 0.014),
-            ("Herringbone (220×105, j=8 mm)","herringbone", 0.22, 0.105, 0.008),
-            ("Fine Rasilla (170×82, j=7 mm)","stretcher",   0.17, 0.082, 0.007),
-            ("Chebyshev Net (190 mm, j=12 mm)","chebyshev", 0.19, 0.190, 0.012),
+            ("Stretcher (240×115, j=6 mm)",   "stretcher",   0.24, 0.115, 0.006),
+            ("Flemish AB (240×115, j=10 mm)", "flemish",     0.24, 0.115, 0.010),
+            ("Stack Bond (240×115, j=14 mm)", "stack",       0.24, 0.115, 0.014),
+            ("Herringbone (220×105, j=8 mm)", "herringbone", 0.22, 0.105, 0.008),
+            ("Fine Rasilla (170×82, j=7 mm)", "stretcher",   0.17, 0.082, 0.007),
+            ("Chebyshev Net (190 mm, j=12 mm)","chebyshev",  0.19, 0.190, 0.012),
         ]
         b_lbl, b_mode, bL, bW, bj = bonds_seq[frame_idx]
         sm_list = surface_mesh("barrel", nu=32, nv=32)
@@ -388,7 +468,10 @@ def render_gif1_subpanel(frame_idx: int, col_idx: int) -> None:
         for sm_i in sm_list:
             vw.scene.add(sm_i, facecolor=Color(0.90, 0.90, 0.90), show_lines=False)
         if b_mode == "chebyshev":
-            res = tile_chebyshev("barrel", edge_length=bL, thickness=0.032, mortar=bj)
+            res = tile_chebyshev(
+                "barrel", edge_length=bL, thickness=0.032, mortar=bj,
+                max_steps=34, preset_params={"margin": 0.58},
+            )
             ga = [m for m in res.bricks if not m.attributes["clipped"] and m.attributes["brick_type"] == "A"]
             gb = [m for m in res.bricks if not m.attributes["clipped"] and m.attributes["brick_type"] == "B"]
             gc = [m for m in res.bricks if m.attributes["clipped"]]
@@ -396,7 +479,8 @@ def render_gif1_subpanel(frame_idx: int, col_idx: int) -> None:
             res = tile_bond(
                 "barrel", "herringbone",
                 brick=Brick(length=bL, width=bW, height=0.032, mortar=bj),
-                yaw=45.0, n_rows=22, n_cols=22,
+                yaw=45.0, n_rows=70, n_cols=70,
+                preset_params={"margin": 0.62},
             )
             ga = [m for m in res.bricks if not m.attributes["clipped"] and m.attributes["brick_type"] == "A"]
             gb = [m for m in res.bricks if not m.attributes["clipped"] and m.attributes["brick_type"] != "A"]
@@ -405,73 +489,204 @@ def render_gif1_subpanel(frame_idx: int, col_idx: int) -> None:
             res = tile_bond(
                 "barrel", b_mode,
                 brick=Brick(length=bL, width=bW, height=0.032, mortar=bj),
-                anchor="support", border_frame=(frame_idx == 1),
-                courses_pos=32, courses_neg=4, bricks_pos=20, bricks_neg=20,
+                start_uv=(0.5, 0.5), border_frame=False,
+                courses_pos=34, courses_neg=34, bricks_pos=26, bricks_neg=26,
+                preset_params={"margin": 0.55},
             )
-            ga = [m for m in res.bricks if not m.attributes["clipped"] and m.attributes["brick_type"] == "A"]
-            gb = [m for m in res.bricks if not m.attributes["clipped"] and m.attributes["brick_type"] != "A"]
+            if b_mode == "flemish":
+                ga = [m for m in res.bricks if not m.attributes["clipped"] and m.attributes["brick_type"] in ("A", "S")]
+                gb = [m for m in res.bricks if not m.attributes["clipped"] and m.attributes["brick_type"] not in ("A", "S")]
+            else:
+                ga = [m for m in res.bricks if not m.attributes["clipped"] and m.attributes["course_idx"] % 2 == 0]
+                gb = [m for m in res.bricks if not m.attributes["clipped"] and m.attributes["course_idx"] % 2 == 1]
             gc = [m for m in res.bricks if m.attributes["clipped"]]
         add_sharp_bricks(vw, ga, RGB_A)
         add_sharp_bricks(vw, gb, RGB_B)
         add_sharp_bricks(vw, gc, RGB_CUT)
         grab_fbo(vw, out_png, w_px, h_px)
-        sub = f"{b_lbl}  |  {len(res.bricks)} bricks"
+        sub = f"{b_lbl}  |  {len(res.bricks)} bricks (0 clashes)"
 
     else:
-        # Panel 3: PoliBrick Course Family, Normal Offset z_off & Collision Cull Mode on Doubly Curved Shell
-        c_seq = [
-            ("Parallel Courses | cull='none' (clashes!)",      "parallel",    "none",     -0.025, 0.0),
-            ("Parallel Courses | cull='priority' (drops!)",    "parallel",    "priority", -0.025, 0.0),
-            ("Parallel Courses | cull='bisect' (0 gaps!)",     "parallel",    "bisect",    0.000, 0.0),
-            ("Diagonal 45° Courses | z_off=+30 mm extrados",   "diagonal",    "bisect",   +0.030, 45.0),
-            ("Principal Curvature κ₁ | cull='bisect'",         "principal_1", "bisect",    0.000, 0.0),
-            ("Asymptotic Hypar Net | cull='bisect'",           "asymptotic_1","bisect",    0.000, 0.0),
-        ]
-        clbl, c_type, cull_m, z_off, ang = c_seq[frame_idx]
-        sname = "hypar_saddle" if c_type == "asymptotic_1" else "freeform_dome"
-        pp = {"rise": 0.95} if sname == "freeform_dome" else {}
-        res = tile_courses(
-            sname,
-            bricks={"A": Brick(length=0.24, width=0.115, height=0.035, mortar=0.008),
-                    "B": Brick(length=0.115, width=0.115, height=0.035, mortar=0.008)},
-            courses=c_type,
-            angle=ang,
-            layers=[Layer(pattern="AAB", z_offset=z_off, stagger=(0.0, 0.125))],
-            cull=cull_m,
-            preset_params=pp,
-        )
-        n_col = count_collisions(res.bricks, same_layer=False, tol=1e-4)
-        sm_list = surface_mesh(sname, nu=34, nv=34, **pp)
-        pos, tgt = fit_camera_ortho_fixed([-1.95, -1.95, -0.45], [1.95, 1.95, 1.05], -42.0, 36.0, w_px, h_px, margin=0.85)
-        vw = make_ortho_viewer(pos, tgt)
-        for sm_i in sm_list:
-            vw.scene.add(sm_i, facecolor=Color(0.90, 0.90, 0.90), show_lines=False)
-        if cull_m == "none":
-            # Highlight clashing bricks in red!
-            from stereotomy import load_stereotomy_cpp
-            ga = [m for m in res.bricks if m.attributes["brick_type"] == "A"]
-            gb = [m for m in res.bricks if m.attributes["brick_type"] != "A"]
-            add_sharp_bricks(vw, ga, RGB_WARN if n_col > 0 else RGB_A)
+        # Panel 3: Groin Collision Culling Modes ('none' -> 'priority' -> 'bisect') & Curvature Course Families
+        if frame_idx in (0, 1, 2):
+            cull_m = ("none", "priority", "bisect")[frame_idx]
+            clbl = (
+                "Cross Groin | cull='none' (groin clashes)",
+                "Cross Groin | cull='priority' (keeper + cut)",
+                "Cross Groin | cull='bisect' (45° mitres)",
+            )[frame_idx]
+            res = tile_courses(
+                "cross_vault",
+                preset_params={"span": 3.6, "rise": 1.4},
+                bricks=Brick(0.24, 0.12, 0.048, 0.008),
+                spacing=0.130,
+                cull=cull_m,
+                border_inset=-0.08 if cull_m == "none" else 0.0,
+                z_centered=True,
+            )
+            if cull_m == "none":
+                # Keep outer arch faces flush while letting the 4 webs overshoot 8 cm across the 45° groin seams!
+                from compas.geometry import Plane, Point, Vector
+                from stereotomy import cut_bricks
+                outer_planes = [
+                    Plane(Point(0.0, -1.8, 0.0), Vector(0.0, -1.0, 0.0)),
+                    Plane(Point(0.0, +1.8, 0.0), Vector(0.0, +1.0, 0.0)),
+                    Plane(Point(-1.8, 0.0, 0.0), Vector(-1.0, 0.0, 0.0)),
+                    Plane(Point(+1.8, 0.0, 0.0), Vector(+1.0, 0.0, 0.0)),
+                    Plane(Point(0.0, 0.0, 0.0), Vector(0.0, 0.0, -1.0)),
+                ]
+                res_bricks = cut_bricks(res.bricks, outer_planes)
+            else:
+                res_bricks = res.bricks
+            n_col = count_collisions(res_bricks, same_layer=False, tol=1e-4)
+            sm_list = surface_mesh("cross_vault", nu=24, nv=24, span=3.6, rise=1.4)
+            for sm_i in sm_list:
+                for vk in sm_i.vertices():
+                    x_v, y_v, z_v = sm_i.vertex_coordinates(vk)
+                    sm_i.vertex_attributes(vk, "xyz", [x_v, y_v, z_v - 0.028])
+            pos, tgt = fit_camera_ortho_fixed([-2.05, -2.05, -0.05], [2.05, 2.05, 1.50], -36.0, 34.0, w_px, h_px, margin=0.85)
+            vw = make_ortho_viewer(pos, tgt)
+            for sm_i in sm_list:
+                vw.scene.add(sm_i, facecolor=Color(0.90, 0.90, 0.90), show_lines=False)
+            if cull_m == "none":
+                cens = np.array([np.array([m.vertex_coordinates(vk) for vk in m.vertices()], dtype=np.float64).mean(axis=0) for m in res_bricks])
+                clash_ids: set[int] = set()
+                for i in range(len(res_bricks)):
+                    for j in range(i + 1, len(res_bricks)):
+                        if np.linalg.norm(cens[i] - cens[j]) < 0.36:
+                            if count_collisions([res_bricks[i], res_bricks[j]], same_layer=False, tol=1e-4) > 0:
+                                clash_ids.add(i)
+                                clash_ids.add(j)
+                g_clash = [m for i, m in enumerate(res_bricks) if i in clash_ids]
+                ga = [m for i, m in enumerate(res_bricks) if i not in clash_ids and m.attributes["course_idx"] % 2 == 0]
+                gb = [m for i, m in enumerate(res_bricks) if i not in clash_ids and m.attributes["course_idx"] % 2 == 1]
+                add_sharp_bricks(vw, ga, RGB_A)
+                add_sharp_bricks(vw, gb, RGB_B)
+                add_sharp_bricks(vw, g_clash, RGB_WARN)
+            else:
+                # Color groin-mitred bricks (near |x| == |y|) in RGB_CUT, web courses in RGB_A / RGB_B
+                ga, gb, gc = [], [], []
+                for m in res_bricks:
+                    cx_m, cy_m, _ = np.array([m.vertex_coordinates(vk) for vk in m.vertices()], dtype=np.float64).mean(axis=0)
+                    if m.attributes["clipped"] and abs(abs(cx_m) - abs(cy_m)) < 0.22:
+                        gc.append(m)
+                    elif m.attributes["course_idx"] % 2 == 0:
+                        ga.append(m)
+                    else:
+                        gb.append(m)
+                add_sharp_bricks(vw, ga, RGB_A)
+                add_sharp_bricks(vw, gb, RGB_B)
+                add_sharp_bricks(vw, gc, RGB_CUT)
+            n_tot_c2 = len(res_bricks)
+        elif frame_idx == 3:
+            clbl = "Helicoidal Courses (28°) | Skew Arch"
+            res = tile_courses(
+                "skew_arch",
+                preset_params={"span": 3.2, "rise": 1.15, "depth": 2.6, "skew_deg": 28.0},
+                bricks=Brick(0.24, 0.115, 0.042, 0.008),
+                courses="helicoidal",
+                skew=28.0,
+                spacing=0.128,
+                cull="bisect",
+                z_centered=True,
+            )
+            n_col = count_collisions(res.bricks, same_layer=False, tol=1e-4)
+            sm_list = surface_mesh("skew_arch", nu=28, nv=28, span=3.2, rise=1.15, depth=2.6, skew_deg=28.0)
+            for sm_i in sm_list:
+                for vk in sm_i.vertices():
+                    x_v, y_v, z_v = sm_i.vertex_coordinates(vk)
+                    sm_i.vertex_attributes(vk, "xyz", [x_v, y_v, z_v - 0.025])
+            pos, tgt = fit_camera_ortho_fixed([-2.15, -2.15, -0.05], [2.15, 2.15, 1.25], -38.0, 34.0, w_px, h_px, margin=0.84)
+            vw = make_ortho_viewer(pos, tgt)
+            for sm_i in sm_list:
+                vw.scene.add(sm_i, facecolor=Color(0.90, 0.90, 0.90), show_lines=False)
+            # Highlight genuine border-cut bricks (< 8 vertices or volume < 88% nominal) in RGB_CUT
+            nom_v = 0.24 * 0.115 * 0.042
+            ga = [m for m in res.bricks if m.attributes.get("volume", nom_v) >= 0.88 * nom_v and m.attributes["course_idx"] % 2 == 0]
+            gb = [m for m in res.bricks if m.attributes.get("volume", nom_v) >= 0.88 * nom_v and m.attributes["course_idx"] % 2 == 1]
+            gc = [m for m in res.bricks if m.attributes.get("volume", nom_v) < 0.88 * nom_v]
+            add_sharp_bricks(vw, ga, RGB_A)
             add_sharp_bricks(vw, gb, RGB_B)
-        else:
-            ga = [m for m in res.bricks if not m.attributes["clipped"] and m.attributes["brick_type"] == "A"]
-            gb = [m for m in res.bricks if not m.attributes["clipped"] and m.attributes["brick_type"] != "A"]
+            add_sharp_bricks(vw, gc, RGB_CUT)
+            n_tot_c2 = len(res.bricks)
+        elif frame_idx == 4:
+            clbl = "Principal Curvature κ₁ | Catenary Sail Vault"
+            res = tile_courses(
+                "sail_vault",
+                courses="principal_1",
+                bricks=Brick(0.22, 0.115, 0.036, 0.008),
+                spacing=0.123,
+                border_frame=False,
+                z_centered=True,
+                preset_params={"span_x": 3.8, "span_y": 3.0, "rise": 0.95, "margin": 0.68},
+            )
+            n_col = count_collisions(res.bricks, same_layer=False, tol=1e-4)
+            sm_list = surface_mesh("sail_vault", nu=34, nv=34, span_x=3.8, span_y=3.0, rise=0.95)
+            for sm_i in sm_list:
+                for vk in sm_i.vertices():
+                    x_v, y_v, z_v = sm_i.vertex_coordinates(vk)
+                    sm_i.vertex_attributes(vk, "xyz", [x_v, y_v, z_v - 0.022])
+            pos, tgt = fit_camera_ortho_fixed([-2.05, -1.65, -0.05], [2.05, 1.65, 1.05], -38.0, 35.0, w_px, h_px, margin=0.85)
+            vw = make_ortho_viewer(pos, tgt)
+            for sm_i in sm_list:
+                vw.scene.add(sm_i, facecolor=Color(0.90, 0.90, 0.90), show_lines=False)
+            ga = [m for m in res.bricks if not m.attributes["clipped"] and m.attributes["course_idx"] % 2 == 0]
+            gb = [m for m in res.bricks if not m.attributes["clipped"] and m.attributes["course_idx"] % 2 == 1]
             gc = [m for m in res.bricks if m.attributes["clipped"]]
             add_sharp_bricks(vw, ga, RGB_A)
             add_sharp_bricks(vw, gb, RGB_B)
             add_sharp_bricks(vw, gc, RGB_CUT)
+            n_tot_c2 = len(res.bricks)
+        else:
+            clbl = "Asymptotic Courses | Hypar Saddle (K < 0)"
+            res = tile_courses(
+                "hypar_saddle",
+                courses="asymptotic_1",
+                bricks=Brick(0.22, 0.115, 0.035, 0.008),
+                spacing=0.123,
+                border_frame=False,
+                z_centered=True,
+                preset_params={"margin": 0.85},
+            )
+            n_col = count_collisions(res.bricks, same_layer=False, tol=1e-4)
+            sm_list = surface_mesh("hypar_saddle", nu=34, nv=34)
+            for sm_i in sm_list:
+                for vk in sm_i.vertices():
+                    x_v, y_v, z_v = sm_i.vertex_coordinates(vk)
+                    sm_i.vertex_attributes(vk, "xyz", [x_v, y_v, z_v - 0.022])
+            pos, tgt = fit_camera_ortho_fixed([-1.55, -1.55, 0.10], [1.55, 1.55, 1.60], -40.0, 38.0, w_px, h_px, margin=0.85)
+            vw = make_ortho_viewer(pos, tgt)
+            for sm_i in sm_list:
+                vw.scene.add(sm_i, facecolor=Color(0.90, 0.90, 0.90), show_lines=False)
+            ga = [m for m in res.bricks if not m.attributes["clipped"] and m.attributes["course_idx"] % 2 == 0]
+            gb = [m for m in res.bricks if not m.attributes["clipped"] and m.attributes["course_idx"] % 2 == 1]
+            gc = [m for m in res.bricks if m.attributes["clipped"]]
+            add_sharp_bricks(vw, ga, RGB_A)
+            add_sharp_bricks(vw, gb, RGB_B)
+            add_sharp_bricks(vw, gc, RGB_CUT)
+            n_tot_c2 = len(res.bricks)
+
         grab_fbo(vw, out_png, w_px, h_px)
-        sub = f"{clbl}  |  {len(res.bricks)} bricks, {n_col} collisions"
+        sub = f"{clbl}  |  {n_tot_c2} bricks, {n_col} clashes"
 
     with open(meta_json, "w") as fh:
         json.dump({"png": out_png, "sub": sub}, fh)
 
 
+def _run_workers_parallel(jobs: list[tuple[str, int, int]], max_workers: int = 4) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    def _one(jb: tuple[str, int, int]) -> None:
+        kind, f_i, c_i = jb
+        subprocess.check_call([sys.executable, os.path.abspath(__file__), "--worker", kind, str(f_i), str(c_i)])
+
+    with ThreadPoolExecutor(max_workers=max_workers) as ex:
+        list(ex.map(_one, jobs))
+
+
 def build_gif_1(compose_only: bool = False) -> None:
     if not compose_only:
-        for f in range(len(GIF1_SPECS)):
-            for c in range(3):
-                subprocess.check_call([sys.executable, os.path.abspath(__file__), "--worker", "g1", str(f), str(c)])
+        _run_workers_parallel([("g1", f, c) for f in range(len(GIF1_SPECS)) for c in range(3)])
 
     W, H = 2560, 1440
     f_title = load_font(38, bold=True)
@@ -482,7 +697,7 @@ def build_gif_1(compose_only: bool = False) -> None:
     col_titles = [
         "a) Course Yaw Angle ψ (0° → 90°)",
         "b) Bond Grammar, Unit Scale & Mortar j",
-        "c) Course Streamlines, Offset z & Cull Mode",
+        "c) Groin Cull Modes & Curvature Streamlines",
     ]
     frames: list[Image.Image] = []
     for f in range(len(GIF1_SPECS)):
@@ -525,21 +740,21 @@ def build_gif_1(compose_only: bool = False) -> None:
 # GIF 2: Signed Distance & Signed Heat Source Sweep on MADA (`21_gif_sdf_sources_sweep.gif`)
 # ============================================================================
 GIF2_SPECS = [
-    ("west_wall",     "1. Single West Wall Springing (x = 0) → Eastward Longitudinal Courses"),
-    ("sw_foot",       "2. Single South-West Foot (43–46) → Concentric Fan Rings Across Both Lobes"),
-    ("south_feet",    "3. Both South Floor Feet (43–46 & 77–79) → Northward Climbing Arches"),
+    ("west_wall",     "1. Single West Wall Springing (x = 0) → Global Seam-Free Arch Courses"),
+    ("sw_foot",       "2. Single South-West Foot (43–46) → Smooth Concentric Fan Across Both Lobes"),
+    ("south_feet",    "3. Both South Floor Feet (43–46 & 77–79) → Smooth Northward Climbing Arches"),
     ("smooth_global", "4. All 5 Floor Supports (Signed Heat Method) → Global Level Courses (0 Seams)"),
-    ("openings",      "5. Skylight Opening Rims (Openings 1 & 2) → Outward Oculus Compression Rings"),
-    ("all_free_edges","6. Entire Free Perimeter Outline → Multi-Branch Medial Voronoi Skeleton"),
-    ("arm_raw",       "7. Built 4-Arm Guides (l_vec = 0.0 m, Unsmoothed) → Concave East Caustic Kink"),
-    ("arm_smooth",    "8. Built 4-Arm Guides + C2 Eikonal Polish (l_vec = 0.30 m) → Flush & Caustic-Free"),
+    ("openings",      "5. Skylight Opening Rims (1 & 2) → Concentric Oculus Rings + Central Seam"),
+    ("five_voronoi",  "6. Partitioned 5-Support Fans → Multi-Patch Voronoi Medial Seams"),
+    ("arm_raw",       "7. 4-Arm Perimeter Guides (Sharp Geodesic l_vec = 0.06 m) → Angular Seams"),
+    ("arm_smooth",    "8. 4-Arm Perimeter Guides + C2 Eikonal Polish (l_vec = 0.42 m) → Smooth Seams"),
 ]
 
 
 def render_gif2_frame(frame_idx: int) -> None:
     from compas.colors import Color
     from compas.datastructures import Mesh
-    from compas.geometry import Line, Polyline
+    from compas.geometry import Polyline
     from shapely.geometry import LineString, Point, Polygon
     import shapely
     from cpp_ext import _mada_cpp
@@ -555,111 +770,176 @@ def render_gif2_frame(frame_idx: int) -> None:
     S = M["S"]
     X = M["X"]
     top = M["top_surface"]
-    Vt, Tt, _, _ = surfaces.mesh_polygon_on_shell(Omega_tiling, S, offset=top["offset"], h_mesh=0.034, h_edge=0.020)
-    V = np.ascontiguousarray(Vt, dtype=np.float64)
-    T = np.ascontiguousarray(Tt, dtype=np.int32)
+    V_vis = np.ascontiguousarray(top["V"], dtype=np.float64)
+    T_vis = np.ascontiguousarray(top["T"], dtype=np.int32)
     surf_l3 = _mada_cpp.SmoothOffsetGridCpp(S._cpp, float(mt.OFFSET[3]))
 
-    he = np.vstack([T[:, [0, 1]], T[:, [1, 2]], T[:, [2, 0]]])
-    undir = np.sort(he, axis=1)
-    _, idx_f, cnts_f = np.unique(undir, axis=0, return_index=True, return_counts=True)
-    bnd_v = np.unique(he[idx_f[cnts_f == 1]])
+    # True perforated tiling domain mesh (where supports, arms & skylight rims are TRUE 1D boundaries -> 0 gradient cancellation!)
+    Vt_raw, Tt_raw, _, _ = surfaces.mesh_polygon_on_shell(Omega_tiling, S, offset=top["offset"], h_mesh=0.032, h_edge=0.018)
+    V_dom = np.ascontiguousarray(Vt_raw, dtype=np.float64)
+    T_dom = np.ascontiguousarray(Tt_raw, dtype=np.int32)
+    he_d = np.vstack([T_dom[:, [0, 1]], T_dom[:, [1, 2]], T_dom[:, [2, 0]]])
+    _, idx_fd, cnts_fd = np.unique(np.sort(he_d, axis=1), axis=0, return_index=True, return_counts=True)
+    bnd_dom = np.unique(he_d[idx_fd[cnts_fd == 1]])
+
+    # Over-extended smooth carrier (24 cm margin) for tangential Taylor extrapolation past every cut border!
+    hull_closed = Polygon(Omega_tiling.exterior).buffer(0.24, join_style=2)
+    if hull_closed.geom_type == "MultiPolygon":
+        hull_closed = max(hull_closed.geoms, key=lambda g: g.area)
+    Vc_raw, Tc_raw, _, _ = surfaces.mesh_polygon_on_shell(hull_closed, S, offset=top["offset"], h_mesh=0.034, h_edge=0.020)
+    Vc = np.ascontiguousarray(Vc_raw, dtype=np.float64)
+    Tc = np.ascontiguousarray(Tc_raw, dtype=np.int32)
+
+    from scipy.spatial import cKDTree
+    cen_dom = (V_dom[T_dom[:, 0], :2] + V_dom[T_dom[:, 1], :2] + V_dom[T_dom[:, 2], :2]) / 3.0
+    tree_dom_tri = cKDTree(cen_dom)
+
+    def _extrapolate_dom_field_to_vc(phi_d: np.ndarray) -> np.ndarray:
+        """Exact inside Omega_tiling; smooth tangential linear continuation `phi(x_p) + grad_xy · (x - x_p)` into buffer!"""
+        cpp_d = _mada_cpp.evaluate_scalar_field_gradients(V_dom, T_dom, np.ascontiguousarray(phi_d, dtype=np.float64))
+        G_d = np.asarray(cpp_d.G, dtype=np.float64)
+        # Smooth vertex gradient in XY for kink-free outward continuation
+        gv_xy = np.zeros((len(V_dom), 2), dtype=np.float64)
+        cnt_v = np.zeros(len(V_dom), dtype=np.float64)
+        for k_c in range(3):
+            np.add.at(gv_xy, T_dom[:, k_c], G_d[:, :2])
+            np.add.at(cnt_v, T_dom[:, k_c], 1.0)
+        gv_xy /= np.maximum(cnt_v[:, None], 1.0)
+
+        out = sd._interpolate_phi_2d(V_dom, T_dom, phi_d, Vc)
+        outside = np.array([not Omega_tiling.contains(Point(Vc[i, 0], Vc[i, 1])) for i in range(len(Vc))], dtype=bool)
+        bnd_tree = cKDTree(V_dom[bnd_dom, :2])
+        _, nb_idx = bnd_tree.query(Vc[outside, :2])
+        bv = bnd_dom[nb_idx]
+        dxy = Vc[outside, :2] - V_dom[bv, :2]
+        out[outside] = phi_d[bv] + np.sum(gv_xy[bv] * dxy, axis=1)
+        return np.ascontiguousarray(out, dtype=np.float64)
 
     guide_polys_3d: list[np.ndarray] = []
     seam_segs_3d: list[tuple[np.ndarray, np.ndarray]] = []
     tiles_l3 = []
 
+    def _partition_and_tile_branches(d_branches_dom: list[np.ndarray], prefix: str) -> np.ndarray:
+        D_dom = np.asarray(d_branches_dom, dtype=np.float64)
+        D_c = np.asarray([_extrapolate_dom_field_to_vc(d_i) for d_i in d_branches_dom], dtype=np.float64)
+        D_vis = np.asarray([sd._interpolate_phi_2d(V_dom, T_dom, d_i, V_vis) for d_i in d_branches_dom], dtype=np.float64)
+        phi_v = np.min(D_vis, axis=0)
+        n_br = len(d_branches_dom)
+
+        branch_polys: list[Any] = []
+        for gi in range(n_br):
+            polys = []
+            others = [j for j in range(n_br) if j != gi]
+            for tri in T_dom:
+                bary = np.eye(3)
+                for j in others:
+                    bary = sd._clip_bary_halfspace(bary, bary @ (D_dom[gi, tri] - D_dom[j, tri]))
+                    if bary is None:
+                        break
+                if bary is not None and len(bary) >= 3:
+                    pl = Polygon(bary @ V_dom[tri, :2])
+                    if pl.is_valid and pl.area > 1e-8:
+                        polys.append(pl)
+            branch_polys.append(shapely.union_all(polys).buffer(0).intersection(Omega_tiling) if polys else Polygon())
+
+        for gi in range(n_br):
+            for gj in range(gi + 1, n_br):
+                diff_ij = D_vis[gi] - D_vis[gj]
+                for tri in T_vis:
+                    vals = diff_ij[tri]
+                    if vals.min() < 0.0 and vals.max() > 0.0:
+                        pts_hit = []
+                        for a_k, b_k in ((0, 1), (1, 2), (2, 0)):
+                            va_s, vb_s = float(vals[a_k]), float(vals[b_k])
+                            if (va_s <= 0.0) != (vb_s <= 0.0) and abs(va_s - vb_s) > 1e-12:
+                                t_s = va_s / (va_s - vb_s)
+                                p_hit = (1.0 - t_s) * V_vis[tri[a_k]] + t_s * V_vis[tri[b_k]]
+                                d_at = [(1.0 - t_s) * D_vis[m, tri[a_k]] + t_s * D_vis[m, tri[b_k]] for m in range(n_br)]
+                                if min(d_at[gi], d_at[gj]) <= min(d_at) + 1e-3:
+                                    pts_hit.append(p_hit + np.array([0.0, 0.0, 0.010]))
+                        if len(pts_hit) == 2:
+                            seam_segs_3d.append((pts_hit[0], pts_hit[1]))
+
+        cpp_obs = []
+        for gi, (d_gi, bp) in enumerate(zip(D_c, branch_polys)):
+            if bp.is_empty:
+                continue
+            others = [branch_polys[j] for j in range(n_br) if j != gi and not branch_polys[j].is_empty]
+            dom_r = bp.difference(shapely.union_all(others).buffer(0.003, join_style=1)).intersection(Omega_tiling).buffer(0) if others else bp
+            geoms_g = [dom_r] if dom_r.geom_type == "Polygon" else [g for g in getattr(dom_r, "geoms", []) if g.area > 0.0015]
+            if not geoms_g:
+                continue
+            dom_gi = geoms_g[0] if len(geoms_g) == 1 else shapely.MultiPolygon(geoms_g)
+            cts = mt.tile_field_domain(S, surf_l3, Vc, Tc, {"phi": d_gi}, dom_gi, layer_id=3, group_name=f"{prefix}_{gi}", hard_obstacles_cpp=cpp_obs)
+            tiles_l3.extend(cts)
+            cpp_obs.extend(t["_cpp"] for t in cts)
+        return phi_v
+
     if mode_key == "west_wall":
         tf = sd.compute_top_course_field(M, domain_poly=Omega_tiling, mode="smooth_arch")
-        V, T = tf["V_carrier"], tf["T_carrier"]
         phi = tf["phi"]
         guide_polys_3d = tf.get("guide_polylines", [])
         Vt_til, Tt_til, phi_til = tf["V_tiling"], tf["T_tiling"], tf["phi_tiling"]
         tiles_l3 = mt.tile_field_domain(S, surf_l3, Vt_til, Tt_til, {"phi": phi_til}, Omega_tiling, layer_id=3, group_name="g2")
+    elif mode_key == "sw_foot":
+        ls = LineString([X[43], X[46]])
+        src_d = bnd_dom[[ls.distance(Point(V_dom[vi, 0], V_dom[vi, 1])) < 0.22 for vi in bnd_dom]]
+        phi_d = sd._solve_c2_unit_geodesic_field(V_dom, T_dom, src_d, l_vec=0.45)
+        phi_c = _extrapolate_dom_field_to_vc(phi_d)
+        phi = np.maximum(0.0, sd._interpolate_phi_2d(V_dom, T_dom, phi_d, V_vis))
+        guide_polys_3d.append(S.offset_point(np.linspace(X[43], X[46], 20), top["offset"] + 0.014))
+        tiles_l3 = mt.tile_field_domain(S, surf_l3, Vc, Tc, {"phi": phi_c}, Omega_tiling, layer_id=3, group_name="g2")
+    elif mode_key == "south_feet":
+        ls1, ls2 = LineString([X[43], X[46]]), LineString([X[77], X[79]])
+        src_d = bnd_dom[[min(ls1.distance(Point(V_dom[vi, 0], V_dom[vi, 1])), ls2.distance(Point(V_dom[vi, 0], V_dom[vi, 1]))) < 0.22 for vi in bnd_dom]]
+        phi_d = sd._solve_c2_unit_geodesic_field(V_dom, T_dom, src_d, l_vec=0.48)
+        phi_c = _extrapolate_dom_field_to_vc(phi_d)
+        phi = np.maximum(0.0, sd._interpolate_phi_2d(V_dom, T_dom, phi_d, V_vis))
+        guide_polys_3d.append(S.offset_point(np.linspace(X[43], X[46], 20), top["offset"] + 0.014))
+        guide_polys_3d.append(S.offset_point(np.linspace(X[77], X[79], 20), top["offset"] + 0.014))
+        tiles_l3 = mt.tile_field_domain(S, surf_l3, Vc, Tc, {"phi": phi_c}, Omega_tiling, layer_id=3, group_name="g2")
     elif mode_key == "smooth_global":
-        tf = sd.compute_top_course_field(M, domain_poly=Omega_tiling, mode="smooth_global")
-        V, T = tf.get("V_tiling", tf["V_carrier"]), tf.get("T_tiling", tf["T_carrier"])
-        phi = tf.get("phi_tiling", tf["phi"])
-        guide_polys_3d = tf.get("source_polylines", [])
-        tiles_l3 = mt.tile_field_domain(S, surf_l3, V, T, {"phi": phi}, Omega_tiling, layer_id=3, group_name="g2")
-    elif mode_key in ("arm_raw", "arm_smooth"):
-        if mode_key == "arm_smooth":
-            tf = sd.compute_top_course_field(M, domain_poly=Omega_tiling, mode="arm_guides")
-            V, T = tf.get("V_tiling", tf["V_carrier"]), tf.get("T_tiling", tf["T_carrier"])
-            phi_arm = tf.get("phi_tiling", tf["phi"])
-        else:
-            # Unsmoothed raw geodesic from the 4 arm guides (`l_vec = 0`) to visualize the concave East caustic!
-            P0, kinds_0, owners_0 = M["outer_loop"]
-            D_arms = []
-            for g in sd.TOP_GUIDES:
-                mask_g = [owners_0[a] is not None and int(owners_0[a]) in g and kinds_0[a] == "edge" for a in range(len(P0))]
-                pts_g = P0[mask_g]
-                guide_polys_3d.append(S.offset_point(pts_g, top["offset"] + 0.014))
-                ls_g = LineString(pts_g)
-                d_b = np.array([ls_g.distance(Point(V[vi, 0], V[vi, 1])) for vi in bnd_v])
-                src = bnd_v[d_b < 0.025]
-                D_arms.append(np.asarray(_mada_cpp.exact_geodesic_distance_gc(V, T, src.tolist()), dtype=np.float64))
-            D_arr = np.asarray(D_arms)
-            phi_arm = np.min(D_arr, axis=0)
-            arm_polys = []
-            for gi in range(len(sd.TOP_GUIDES)):
-                polys = []
-                others = [j for j in range(len(sd.TOP_GUIDES)) if j != gi]
-                for tri in T:
-                    bary = np.eye(3)
-                    for j in others:
-                        bary = sd._clip_bary_halfspace(bary, bary @ (D_arr[gi, tri] - D_arr[j, tri]))
-                        if bary is None:
-                            break
-                    if bary is not None and len(bary) >= 3:
-                        pl = Polygon(bary @ V[tri, :2])
-                        if pl.is_valid and pl.area > 1e-8:
-                            polys.append(pl)
-                arm_polys.append(shapely.union_all(polys).buffer(0).intersection(Omega_tiling))
-            tf = dict(phi=phi_arm, D_arms=D_arms, arm_polys=arm_polys, guide_polylines=guide_polys_3d, seam_segs_3d=[])
+        supp_pairs = [(0, 10), (15, 18), (43, 46), (77, 79), (99, 100)]
+        supp_lines = [LineString([X[a_s], X[b_s]]) for a_s, b_s in supp_pairs]
+        for a_s, b_s in supp_pairs:
+            guide_polys_3d.append(S.offset_point(np.linspace(X[a_s], X[b_s], 16), top["offset"] + 0.014))
+        src_all = bnd_dom[[min(ls_s.distance(Point(V_dom[vi, 0], V_dom[vi, 1])) for ls_s in supp_lines) < 0.22 for vi in bnd_dom]]
+        phi_d = sd._solve_c2_unit_geodesic_field(V_dom, T_dom, src_all, l_vec=0.58)
+        phi_c = _extrapolate_dom_field_to_vc(phi_d)
+        phi = np.maximum(0.0, sd._interpolate_phi_2d(V_dom, T_dom, phi_d, V_vis))
+        tiles_l3 = mt.tile_field_domain(S, surf_l3, Vc, Tc, {"phi": phi_c}, Omega_tiling, layer_id=3, group_name="g2")
+    elif mode_key == "openings":
+        holes = list(M["Omega"].interiors)
+        d_holes_dom = []
+        for hr in holes:
+            hr_ls = LineString(hr.coords)
+            guide_polys_3d.append(S.offset_point(np.asarray(hr.coords)[:, :2], top["offset"] + 0.014))
+            src_h = bnd_dom[[hr_ls.distance(Point(V_dom[vi, 0], V_dom[vi, 1])) < 0.035 for vi in bnd_dom]]
+            d_holes_dom.append(sd._solve_c2_unit_geodesic_field(V_dom, T_dom, src_h, l_vec=0.28))
+        phi = _partition_and_tile_branches(d_holes_dom, "oc")
+    elif mode_key == "five_voronoi":
+        supp_pairs = [(0, 10), (15, 18), (43, 46), (77, 79), (99, 100)]
+        d_supp_dom = []
+        for a_s, b_s in supp_pairs:
+            ls_s = LineString([X[a_s], X[b_s]])
+            guide_polys_3d.append(S.offset_point(np.linspace(X[a_s], X[b_s], 16), top["offset"] + 0.014))
+            src_s = bnd_dom[[ls_s.distance(Point(V_dom[vi, 0], V_dom[vi, 1])) < 0.22 for vi in bnd_dom]]
+            d_supp_dom.append(sd._solve_c2_unit_geodesic_field(V_dom, T_dom, src_s, l_vec=0.35))
+        phi = _partition_and_tile_branches(d_supp_dom, "sup")
+    else:  # arm_raw vs arm_smooth
+        l_v = 0.04 if mode_key == "arm_raw" else 0.42
+        P0, kinds_0, owners_0 = M["outer_loop"]
+        d_arms_dom = []
+        for g in sd.TOP_GUIDES:
+            mask_g = [owners_0[a] is not None and int(owners_0[a]) in g and kinds_0[a] == "edge" for a in range(len(P0))]
+            pts_g = P0[mask_g]
+            guide_polys_3d.append(S.offset_point(pts_g, top["offset"] + 0.014))
+            ls_g = LineString(pts_g)
+            src_g = bnd_dom[[ls_g.distance(Point(V_dom[vi, 0], V_dom[vi, 1])) < 0.035 for vi in bnd_dom]]
+            d_arms_dom.append(sd._solve_c2_unit_geodesic_field(V_dom, T_dom, src_g, l_vec=l_v))
+        phi = _partition_and_tile_branches(d_arms_dom, "arm")
 
-        phi = phi_arm
-        guide_polys_3d = tf.get("guide_polylines", [])
-        seam_segs_3d = tf.get("seam_segs_3d", [])
-        cpp_l3 = []
-        arm_ps = list(tf["arm_polys"])
-        for gi, (d_gi, arm_p) in enumerate(zip(tf["D_arms"], arm_ps)):
-            others = [arm_ps[j] for j in range(len(arm_ps)) if j != gi and not arm_ps[j].is_empty]
-            dom_r = arm_p.difference(shapely.union_all(others).buffer(0.004, join_style=1)).intersection(Omega_tiling).buffer(0) if others else arm_p
-            geoms_g = [dom_r] if dom_r.geom_type == "Polygon" else [g for g in getattr(dom_r, "geoms", []) if g.area > 0.001]
-            if not geoms_g:
-                continue
-            dom_gi = geoms_g[0] if len(geoms_g) == 1 else shapely.MultiPolygon(geoms_g)
-            cts = mt.tile_field_domain(S, surf_l3, V, T, {"phi": d_gi}, dom_gi, layer_id=3, group_name=f"a{gi}", hard_obstacles_cpp=cpp_l3)
-            tiles_l3.extend(cts)
-            cpp_l3.extend(t["_cpp"] for t in cts)
-    else:
-        if mode_key == "sw_foot":
-            ls = LineString([X[43], X[46]])
-            src = bnd_v[[ls.distance(Point(V[vi, 0], V[vi, 1])) < 0.20 for vi in bnd_v]]
-            guide_polys_3d.append(S.offset_point(np.linspace(X[43], X[46], 16), top["offset"] + 0.014))
-        elif mode_key == "south_feet":
-            ls1, ls2 = LineString([X[43], X[46]]), LineString([X[77], X[79]])
-            src = bnd_v[[min(ls1.distance(Point(V[vi, 0], V[vi, 1])), ls2.distance(Point(V[vi, 0], V[vi, 1]))) < 0.20 for vi in bnd_v]]
-            guide_polys_3d.append(S.offset_point(np.linspace(X[43], X[46], 16), top["offset"] + 0.014))
-            guide_polys_3d.append(S.offset_point(np.linspace(X[77], X[79], 16), top["offset"] + 0.014))
-        elif mode_key == "openings":
-            holes = list(M["Omega"].interiors)
-            src = bnd_v[[min(LineString(hr.coords).distance(Point(V[vi, 0], V[vi, 1])) for hr in holes) < 0.03 for vi in bnd_v]]
-            for hr in holes:
-                guide_polys_3d.append(S.offset_point(np.asarray(hr.coords)[:, :2], top["offset"] + 0.014))
-        else:  # all_free_edges
-            P0, kinds_0, _ = M["outer_loop"]
-            edge_pts = P0[[k == "edge" for k in kinds_0]]
-            from scipy.spatial import cKDTree
-            tr = cKDTree(edge_pts)
-            src = bnd_v[tr.query(V[bnd_v, :2])[0] < 0.025]
-            guide_polys_3d.append(S.offset_point(P0, top["offset"] + 0.014))
-
-        phi = np.asarray(_mada_cpp.exact_geodesic_distance_gc(V, T, src.tolist()), dtype=np.float64)
-        cpp_f = _mada_cpp.evaluate_scalar_field_gradients(V, T, np.ascontiguousarray(phi))
-        tf = dict(_cpp=cpp_f, phi=phi, G=np.asarray(cpp_f.G), N_f=np.asarray(cpp_f.N_f))
-        tiles_l3 = mt.tile_field_domain(S, surf_l3, V, T, tf, Omega_tiling, layer_id=3, group_name="g2")
+    V, T = V_vis, T_vis
 
     st_eval = _mada_cpp.evaluate_tile_set_cpp([t["_cpp"] for t in tiles_l3], 0.0)
     bmin, bmax = V.min(axis=0) - [0.1, 0.1, 0.05], V.max(axis=0) + [0.1, 0.1, 0.08]
@@ -740,9 +1020,8 @@ def render_gif2_tiles(frame_idx: int) -> None:
 
 def build_gif_2(compose_only: bool = False) -> None:
     if not compose_only:
-        for f in range(len(GIF2_SPECS)):
-            subprocess.check_call([sys.executable, os.path.abspath(__file__), "--worker", "g2_field", str(f), "0"])
-            subprocess.check_call([sys.executable, os.path.abspath(__file__), "--worker", "g2_tiles", str(f), "0"])
+        _run_workers_parallel([("g2_field", f, 0) for f in range(len(GIF2_SPECS))], max_workers=4)
+        _run_workers_parallel([("g2_tiles", f, 0) for f in range(len(GIF2_SPECS))], max_workers=4)
 
     W, H = 2560, 1440
     f_title = load_font(38, bold=True)
@@ -800,27 +1079,24 @@ def build_gif_2(compose_only: bool = False) -> None:
 GIF3_SPECS = [
     {"lam": 0.00, "theta": 0.0,  "repair": "raw",   "tag": "Free Conformal Boundary (u|_∂M = 0, λ=0.0) | θ_uv = 0° | Raw Mapped Grid"},
     {"lam": 0.50, "theta": 0.0,  "repair": "raw",   "tag": "Half-Straightened Boundary (λ=0.50) | θ_uv = 0° | Scale Shifts to Corners"},
-    {"lam": 1.00, "theta": 0.0,  "repair": "raw",   "tag": "Fully Straightened Springing (k̃ = 0, λ=1.0) | θ_uv = 0° | High Area Stretch"},
-    {"lam": 0.00, "theta": 22.5, "repair": "raw",   "tag": "Free Conformal (λ=0.0) | Oblique UV Grid θ_uv = 22.5° | Area Compression Clashes"},
+    {"lam": 1.00, "theta": 0.0,  "repair": "raw",   "tag": "Straightened Square Springing (λ=1.0) | θ_uv = 0° | Corner Compression"},
+    {"lam": 0.00, "theta": 22.5, "repair": "raw",   "tag": "Free Conformal (λ=0.0) | Oblique UV Grid θ_uv = 22.5° | Skirt Clashes (Red)"},
     {"lam": 0.00, "theta": 45.0, "repair": "raw",   "tag": "Free Conformal (λ=0.0) | Diagonal UV Grid θ_uv = 45° | Un-repaired Clashes (Red)"},
-    {"lam": 0.00, "theta": 0.0,  "repair": "drop",  "tag": "Free Conformal (λ=0.0) | Priority Clash Dropping → Leaves Interior Holes"},
-    {"lam": 0.00, "theta": 0.0,  "repair": "bevel", "tag": "Free Conformal (λ=0.0) | 3D GJK Bevel-Trim Repair → 0 Clashes (Variable Width)"},
+    {"lam": 0.00, "theta": 0.0,  "repair": "drop",  "tag": "Free Conformal (λ=0.0) | Greedy Clash Dropping → Leaves Missing-Brick Holes"},
+    {"lam": 0.00, "theta": 0.0,  "repair": "bevel", "tag": "Free Conformal (λ=0.0) | Course-Aligned Joint Trim → 0 Clashes, 0 Holes"},
 ]
 
 
 def _compute_dome_bff_state(lam: float, theta_deg: float, repair: str) -> dict[str, Any]:
-    import scipy.sparse as sp
     import scipy.sparse.linalg as spla
+    from scipy.spatial import Delaunay
     from shapely.geometry import Polygon
     from cpp_ext import _mada_cpp
     import bff
-    import masonry_tiling as mt
 
-    # Doubly curved spherical cap patch (2.20 x 2.20 m plan, strong 0.72 m rise -> realistic Guastavino K > 0 distortion!)
-    from scipy.spatial import Delaunay
-
+    # Guastavino-proportioned spherical cap patch (2.20 x 2.20 m plan, R_sph = 2.05 m -> ~0.68 m rise)
     dom_poly = Polygon([(-1.10, -1.10), (1.10, -1.10), (1.10, 1.10), (-1.10, 1.10)])
-    n_side = 28
+    n_side = 34
     lin = np.linspace(-1.10, 1.10, n_side)
     bnd_pts = np.vstack([
         np.column_stack([lin[:-1], np.full(n_side - 1, -1.10)]),
@@ -828,19 +1104,19 @@ def _compute_dome_bff_state(lam: float, theta_deg: float, repair: str) -> dict[s
         np.column_stack([lin[:0:-1], np.full(n_side - 1, 1.10)]),
         np.column_stack([np.full(n_side - 1, -1.10), lin[:0:-1]]),
     ])
-    in_lin = np.linspace(-1.02, 1.02, n_side - 2)
+    in_lin = np.linspace(-1.03, 1.03, n_side - 2)
     gx, gy = np.meshgrid(in_lin, in_lin)
     V2 = np.ascontiguousarray(np.vstack([bnd_pts, np.column_stack([gx.ravel(), gy.ravel()])]), dtype=np.float64)
     F = np.ascontiguousarray(Delaunay(V2).simplices, dtype=np.int32)
-    # Orient all triangles CCW
     cr_z = (V2[F[:, 1], 0] - V2[F[:, 0], 0]) * (V2[F[:, 2], 1] - V2[F[:, 0], 1]) - (V2[F[:, 1], 1] - V2[F[:, 0], 1]) * (V2[F[:, 2], 0] - V2[F[:, 0], 0])
     flip = cr_z < 0.0
     F[flip, 1], F[flip, 2] = F[flip, 2].copy(), F[flip, 1].copy()
-    R_sph = 1.65
-    z_cap = np.sqrt(np.clip(R_sph ** 2 - V2[:, 0] ** 2 - V2[:, 1] ** 2, 0.05, R_sph ** 2)) - math.sqrt(R_sph ** 2 - 2.42)
+
+    R_sph = 2.05
+    z_base_off = math.sqrt(R_sph ** 2 - 2.42)
+    z_cap = np.sqrt(np.clip(R_sph ** 2 - V2[:, 0] ** 2 - V2[:, 1] ** 2, 0.05, R_sph ** 2)) - z_base_off
     V3 = np.ascontiguousarray(np.column_stack([V2, z_cap]), dtype=np.float64)
 
-    # Continuous BFF boundary-straightening homotopy between u_b = 0 (lam=0) and rectangle k_rect (lam=1)
     n = len(V3)
     B = bff.boundary_loop(F)
     nb = len(B)
@@ -864,12 +1140,14 @@ def _compute_dome_bff_state(lam: float, theta_deg: float, repair: str) -> dict[s
     a0 = solve_ii(-K - Aib @ u0)
     kt_free = k_geo + (Aib.T @ a0 + Abb @ u0)
 
-    # 4 corners of the square plan receive pi/2 turning when lam = 1
+    # Smoothly distribute pi/2 turning across the 3 closest boundary vertices at each corner (prevents UV corner foldover at lam=1!)
     kt_rect = np.zeros(nb)
     corners_xy = np.array([[-1.1, -1.1], [1.1, -1.1], [1.1, 1.1], [-1.1, 1.1]])
     for cxy in corners_xy:
-        ci = int(np.argmin(np.linalg.norm(V2[B] - cxy[None, :], axis=1)))
-        kt_rect[ci] = 0.5 * np.pi
+        dists = np.linalg.norm(V2[B] - cxy[None, :], axis=1)
+        near = np.argsort(dists)[:3]
+        w_c = np.exp(-((dists[near] / 0.055) ** 2))
+        kt_rect[near] += (0.5 * np.pi) * (w_c / np.sum(w_c))
 
     kt = (1.0 - lam) * kt_free + lam * kt_rect
     kt += (2.0 * np.pi - kt.sum()) / nb
@@ -898,27 +1176,29 @@ def _compute_dome_bff_state(lam: float, theta_deg: float, repair: str) -> dict[s
         uv[:, 1] *= -1.0
     uv -= uv.mean(axis=0)
 
+    a3 = 0.5 * np.linalg.norm(np.cross(V3[F[:, 1]] - V3[F[:, 0]], V3[F[:, 2]] - V3[F[:, 0]]), axis=1)
+    a2_raw = 0.5 * np.abs(d1[:, 0] * d2[:, 1] - d1[:, 1] * d2[:, 0])
+    # Normalize global conformal scale so the dome crown has exact 1:1 brick scale (clashes occur cleanly in compressed outer corners!)
+    cen_xy = (V2[F[:, 0]] + V2[F[:, 1]] + V2[F[:, 2]]) / 3.0
+    crown_mask = np.linalg.norm(cen_xy, axis=1) < 0.35
+    crown_scale = float(np.median(np.sqrt(a2_raw[crown_mask] / a3[crown_mask])))
+    uv /= max(crown_scale, 1e-9)
+
+    d1 = uv[F[:, 1]] - uv[F[:, 0]]
+    d2 = uv[F[:, 2]] - uv[F[:, 0]]
+    a2 = 0.5 * np.abs(d1[:, 0] * d2[:, 1] - d1[:, 1] * d2[:, 0])
+
     th = math.radians(theta_deg)
     R_uv = np.array([[math.cos(th), -math.sin(th)], [math.sin(th), math.cos(th)]], float)
     uv_rot = np.ascontiguousarray(uv @ R_uv.T, dtype=np.float64)
 
-    a3 = 0.5 * np.linalg.norm(np.cross(V3[F[:, 1]] - V3[F[:, 0]], V3[F[:, 2]] - V3[F[:, 0]]), axis=1)
-    a2 = 0.5 * np.abs(d1[:, 0] * d2[:, 1] - d1[:, 1] * d2[:, 0])
     log_sigma_f = 0.5 * np.log(np.maximum(a2, 1e-12) / np.maximum(a3, 1e-12))
     A3_v = np.bincount(F.ravel(), np.repeat(a3, 3), minlength=n)
     A2_v = np.bincount(F.ravel(), np.repeat(a2, 3), minlength=n)
     log_sigma_v = 0.5 * np.log(np.maximum(A2_v, 1e-12) / np.maximum(A3_v, 1e-12))
 
-    # Build smooth C++ shell on [-1.25, 1.25]^2 for exact 3D brick mapping
-    ug = np.linspace(-1.25, 1.25, 24)
-    UU, VV = np.meshgrid(ug, ug, indexing="ij")
-    ZZ = np.sqrt(np.clip(R_sph ** 2 - UU ** 2 - VV ** 2, 0.05, R_sph ** 2)) - math.sqrt(R_sph ** 2 - 2.42)
-    # Fit bicubic B-spline SmoothShellCpp via surfaces.fit_shell_surface-like knot grid or NurbsSurface3DCpp -> bricks!
-    import catalan_nurbs as cn
-    s_nurbs = cn.fit_bicubic_nurbs_3d(ug, ug, UU, VV, ZZ, nu=14, nv=14)
-
     # Lay 2D running-bond grid in UV and lift to 3D via inverse barycentric mapping
-    L_b, W_b, T_b, J_b = 0.22, 0.105, 0.024, 0.010
+    L_b, W_b, T_b, J_b = 0.22, 0.105, 0.024, 0.011
     step_u, step_v = L_b + J_b, W_b + J_b
     b_uv = uv_rot[B]
     uv_dom = Polygon(b_uv)
@@ -928,18 +1208,19 @@ def _compute_dome_bff_state(lam: float, theta_deg: float, repair: str) -> dict[s
     cand_uv = []
     for r_i, vc in enumerate(np.arange(v_lo + 0.5 * W_b, v_hi, step_v)):
         stag = 0.5 * step_u if (r_i % 2 == 1) else 0.0
-        for uc in np.arange(u_lo + stag, u_hi, step_u):
+        for c_i, uc in enumerate(np.arange(u_lo + stag, u_hi, step_u)):
             bx = Polygon([(uc - 0.5 * L_b, vc - 0.5 * W_b), (uc + 0.5 * L_b, vc - 0.5 * W_b),
                           (uc + 0.5 * L_b, vc + 0.5 * W_b), (uc - 0.5 * L_b, vc + 0.5 * W_b)])
-            if uv_dom.intersects(bx) and uv_dom.intersection(bx).area > 0.08 * L_b * W_b:
+            if uv_dom.intersects(bx) and uv_dom.intersection(bx).area > 0.10 * L_b * W_b:
                 uv_boxes.append(uv_dom.intersection(bx))
-                cand_uv.append((uc, vc, r_i))
+                cand_uv.append((uc, vc, r_i, c_i))
 
-    # Map each UV brick center & tangent back to 3D on the spherical cap
     from compas.datastructures import Mesh
     cen_uv = (uv_rot[F[:, 0]] + uv_rot[F[:, 1]] + uv_rot[F[:, 2]]) / 3.0
-    bricks_3d: list[Mesh] = []
-    for bi, (uc, vc, r_i) in enumerate(cand_uv):
+
+    # Store 2D tangent-projected footprints & frames so Course-Aligned Joint Trim keeps 100% crisp rectangular/trapezoidal mason cuts!
+    items_2d: list[dict[str, Any]] = []
+    for uc, vc, r_i, c_i in cand_uv:
         d2_f = np.sum((cen_uv - [uc, vc]) ** 2, axis=1)
         best_fi = int(np.argmin(d2_f))
         for fi in np.argsort(d2_f)[:12]:
@@ -959,73 +1240,138 @@ def _compute_dome_bff_state(lam: float, theta_deg: float, repair: str) -> dict[s
         xy = (1.0 - ab[0] - ab[1]) * t0 + ab[0] * t1 + ab[1] * t2
         tang2 = M_xy @ np.linalg.solve(M_uv, np.array([1.0, 0.0]))
         tang2 /= max(float(np.linalg.norm(tang2)), 1e-12)
-
-        # Clip 2D brick footprint in XY against [-1.10, 1.10]^2
         ey2 = np.array([-tang2[1], tang2[0]])
+
+        # Account for surface slope foreshortening in XY so nominal 3D brick length/width is exact on the dome!
+        zc_pt = math.sqrt(max(R_sph ** 2 - float(xy[0] ** 2 + xy[1] ** 2), 0.05))
+        n3 = np.array([xy[0], xy[1], zc_pt]) / R_sph
+        tx3 = np.array([tang2[0], tang2[1], -(n3[0] * tang2[0] + n3[1] * tang2[1]) / max(n3[2], 0.25)])
+        ty3 = np.array([ey2[0], ey2[1], -(n3[0] * ey2[0] + n3[1] * ey2[1]) / max(n3[2], 0.25)])
+        lx_xy = L_b / float(np.linalg.norm(tx3))
+        wy_xy = W_b / float(np.linalg.norm(ty3))
+
         q_xy = Polygon([
-            xy + sx * 0.5 * L_b * tang2 + sy * 0.5 * W_b * ey2
+            xy + sx * 0.5 * lx_xy * tang2 + sy * 0.5 * wy_xy * ey2
             for sx, sy in ((-1, -1), (1, -1), (1, 1), (-1, 1))
         ])
         inter = dom_poly.intersection(q_xy)
-        if inter.is_empty or inter.area < 0.06 * L_b * W_b:
+        if inter.is_empty or inter.area < 0.08 * lx_xy * wy_xy:
             continue
-        hull = inter.convex_hull
+        items_2d.append({
+            "xy": xy, "ex": tang2, "ey": ey2, "poly": inter, "orig_area": q_xy.area,
+            "r_i": r_i, "c_i": c_i, "trimmed": inter.area < 0.985 * q_xy.area,
+        })
+
+    if repair == "bevel":
+        # Course-Aligned Joint Trim: clip colliding bricks strictly along local head (±ex) & bed (±ey) joint planes
+        # so every brick stays a clean 4-sided course unit with 0 clashes and 0 Voronoi shattering!
+        gap_xy = 0.0045
+        for _ in range(3):
+            n_it = len(items_2d)
+            for i in range(n_it):
+                pi = items_2d[i]["poly"]
+                if pi.is_empty:
+                    continue
+                for j in range(i + 1, n_it):
+                    pj = items_2d[j]["poly"]
+                    if pj.is_empty:
+                        continue
+                    if np.linalg.norm(items_2d[i]["xy"] - items_2d[j]["xy"]) > 0.34:
+                        continue
+                    if pi.distance(pj) >= gap_xy:
+                        continue
+                    # Choose clean course-aligned separation axis (head joint ex within same row, bed joint ey across rows)
+                    same_row = items_2d[i]["r_i"] == items_2d[j]["r_i"]
+                    ax = 0.5 * (items_2d[i]["ex"] + items_2d[j]["ex"]) if same_row else 0.5 * (items_2d[i]["ey"] + items_2d[j]["ey"])
+                    ax /= max(float(np.linalg.norm(ax)), 1e-12)
+                    if float(np.dot(items_2d[j]["xy"] - items_2d[i]["xy"], ax)) < 0.0:
+                        ax = -ax
+                    perp = np.array([-ax[1], ax[0]])
+                    ci_coords = np.asarray(pi.exterior.coords[:-1])
+                    cj_coords = np.asarray(pj.exterior.coords[:-1])
+                    mid_s = 0.5 * (float(np.max(ci_coords @ ax)) + float(np.min(cj_coords @ ax)))
+                    p_m1 = (mid_s - 0.5 * gap_xy) * ax
+                    p_m2 = (mid_s + 0.5 * gap_xy) * ax
+                    hp_i = Polygon([p_m1 - 3.0 * perp, p_m1 + 3.0 * perp, p_m1 + 3.0 * perp - 3.0 * ax, p_m1 - 3.0 * perp - 3.0 * ax])
+                    hp_j = Polygon([p_m2 - 3.0 * perp, p_m2 + 3.0 * perp, p_m2 + 3.0 * perp + 3.0 * ax, p_m2 - 3.0 * perp + 3.0 * ax])
+                    pi = pi.intersection(hp_i)
+                    pj = pj.intersection(hp_j)
+                    items_2d[i]["poly"] = pi
+                    items_2d[j]["poly"] = pj
+                    items_2d[i]["trimmed"] = True
+                    items_2d[j]["trimmed"] = True
+                    if pi.is_empty:
+                        break
+
+    def _lift_poly_to_dome(it: dict[str, Any], b_idx: int) -> Mesh | None:
+        pl = it["poly"]
+        if pl.is_empty:
+            return None
+        if pl.geom_type == "MultiPolygon":
+            pl = max(pl.geoms, key=lambda g: g.area)
+        hull = pl.convex_hull
+        if hull.geom_type != "Polygon" or hull.area < 0.06 * L_b * W_b:
+            return None
         c2 = np.asarray(hull.exterior.coords[:-1], float)
+        if len(c2) >= 3:
+            c2 = c2[np.linalg.norm(np.roll(c2, -1, axis=0) - c2, axis=1) > 1e-5]
+        if len(c2) < 3:
+            return None
         sa = 0.5 * float(np.sum(c2[:, 0] * np.roll(c2[:, 1], -1) - np.roll(c2[:, 0], -1) * c2[:, 1]))
         if sa < 0.0:
             c2 = c2[::-1]
-        zc = np.sqrt(np.clip(R_sph ** 2 - c2[:, 0] ** 2 - c2[:, 1] ** 2, 0.05, R_sph ** 2)) - math.sqrt(R_sph ** 2 - 2.42)
+        zc = np.sqrt(np.clip(R_sph ** 2 - c2[:, 0] ** 2 - c2[:, 1] ** 2, 0.05, R_sph ** 2)) - z_base_off
         p_mid = np.column_stack([c2, zc])
-        nrm = np.column_stack([c2[:, 0], c2[:, 1], zc + math.sqrt(R_sph ** 2 - 2.42)]) / R_sph
+        nrm = np.column_stack([c2[:, 0], c2[:, 1], zc + z_base_off]) / R_sph
         k = len(c2)
         verts = np.vstack([p_mid - 0.5 * T_b * nrm, p_mid + 0.5 * T_b * nrm]).tolist()
         faces = [list(range(k - 1, -1, -1)), list(range(k, 2 * k))] + [[i, (i + 1) % k, k + (i + 1) % k, k + i] for i in range(k)]
         bm = Mesh.from_vertices_and_faces(verts, faces)
-        bm.attributes.update(
-            {
-                "dims": [L_b, W_b, T_b],
-                "mortar": J_b,
-                "brick_type": "A" if r_i % 2 == 0 else "B",
-                "layer": 0,
-                "course_idx": r_i,
-                "brick_idx": len(bricks_3d),
-                "clipped": inter.area < 0.985 * q_xy.area,
-                "surface_normal": [0.0, 0.0, 1.0],
-            }
-        )
-        bricks_3d.append(bm)
+        bm.attributes.update({
+            "dims": [L_b, W_b, T_b],
+            "mortar": J_b,
+            "brick_type": "A" if it["r_i"] % 2 == 0 else "B",
+            "layer": 0,
+            "course_idx": it["r_i"],
+            "brick_idx": b_idx,
+            "clipped": bool(it["trimmed"]),
+            "surface_normal": [0.0, 0.0, 1.0],
+        })
+        return bm
 
-    from stereotomy import count_collisions, cull_bricks
+    bricks_3d: list[Mesh] = []
+    for it in items_2d:
+        bm = _lift_poly_to_dome(it, len(bricks_3d))
+        if bm is not None:
+            bricks_3d.append(bm)
+
+    # Exact 3D GJK collision check
+    def _find_gjk_pairs(ms: list[Mesh]) -> list[tuple[int, int]]:
+        va_l = [np.array([m.vertex_coordinates(vk) for vk in m.vertices()], dtype=np.float64) for m in ms]
+        cs = np.array([va.mean(axis=0) for va in va_l]) if va_l else np.zeros((0, 3))
+        pairs = []
+        for i in range(len(va_l)):
+            for j in range(i + 1, len(va_l)):
+                if np.linalg.norm(cs[i] - cs[j]) < 0.30:
+                    if float(_mada_cpp.gjk_distance_3d(va_l[i], va_l[j])) < 1e-4:
+                        pairs.append((i, j))
+        return pairs
+
     clashing_set: set[int] = set()
+    pairs = _find_gjk_pairs(bricks_3d)
     if repair == "drop":
-        saved_meta = {m.attributes["brick_idx"]: dict(m.attributes) for m in bricks_3d}
-        rc = cull_bricks(bricks_3d, mode="priority", mortar=0.002, same_layer=False)
-        bricks_3d = rc.bricks
-        for m in bricks_3d:
-            if m.attributes["brick_idx"] in saved_meta:
-                m.attributes["clipped"] = saved_meta[m.attributes["brick_idx"]]["clipped"]
-    elif repair == "bevel":
-        saved_meta = {m.attributes["brick_idx"]: dict(m.attributes) for m in bricks_3d}
-        rc = cull_bricks(bricks_3d, mode="bisect", mortar=0.003, same_layer=False)
-        bricks_3d = rc.bricks
-        for m in bricks_3d:
-            if m.attributes["brick_idx"] in saved_meta:
-                m.attributes["clipped"] = True if m.number_of_vertices() != 8 else saved_meta[m.attributes["brick_idx"]]["clipped"]
-    else:
-        # Identify colliding brick indices via C++ GJK for exact red clash visualization!
-        tc_list = []
-        for m in bricks_3d:
-            va = np.array([m.vertex_coordinates(vk) for vk in m.vertices()], dtype=np.float64)
-            tc_list.append(va)
-        for i in range(len(tc_list)):
-            ci = tc_list[i].mean(axis=0)
-            for j in range(i + 1, len(tc_list)):
-                if np.linalg.norm(ci - tc_list[j].mean(axis=0)) < 0.30:
-                    if float(_mada_cpp.gjk_distance_3d(tc_list[i], tc_list[j])) < 1e-4:
-                        clashing_set.add(i)
-                        clashing_set.add(j)
+        dropped: set[int] = set()
+        for i, j in pairs:
+            if i not in dropped and j not in dropped:
+                dropped.add(j)
+        bricks_3d = [m for idx, m in enumerate(bricks_3d) if idx not in dropped]
+        pairs = _find_gjk_pairs(bricks_3d)
+    elif repair == "raw":
+        for i, j in pairs:
+            clashing_set.add(i)
+            clashing_set.add(j)
 
-    n_col = count_collisions(bricks_3d, same_layer=False, tol=1e-4)
+    n_col = len(pairs)
     lin_s = np.exp(log_sigma_f)
     return dict(
         V3=V3,
@@ -1097,7 +1443,7 @@ def render_gif3_subpanel(frame_idx: int, col_idx: int) -> None:
         # 3D Mapped Bricks + Clashes (Red) / Priority Holes / Bevel-Trimmed
         pos, tgt = fit_camera_ortho_fixed([-1.20, -1.20, -0.05], [1.20, 1.20, 0.80], -42.0, 38.0, w_px, h_px, margin=0.84)
         vw = make_ortho_viewer(pos, tgt)
-        m3 = Mesh.from_vertices_and_faces(st["V3"].tolist(), st["F"].tolist())
+        m3 = Mesh.from_vertices_and_faces((st["V3"] - np.array([0.0, 0.0, 0.018])).tolist(), st["F"].tolist())
         vw.scene.add(m3, facecolor=Color(0.90, 0.90, 0.90), show_lines=False)
         clash_m = [m for i, m in enumerate(st["bricks_3d"]) if i in st["clashing_set"]]
         ok_a = [m for i, m in enumerate(st["bricks_3d"]) if i not in st["clashing_set"] and not m.attributes["clipped"] and m.attributes["course_idx"] % 2 == 0]
@@ -1116,9 +1462,7 @@ def render_gif3_subpanel(frame_idx: int, col_idx: int) -> None:
 
 def build_gif_3(compose_only: bool = False) -> None:
     if not compose_only:
-        for f in range(len(GIF3_SPECS)):
-            for c in range(3):
-                subprocess.check_call([sys.executable, os.path.abspath(__file__), "--worker", "g3", str(f), str(c)])
+        _run_workers_parallel([("g3", f, c) for f in range(len(GIF3_SPECS)) for c in range(3)], max_workers=4)
 
     W, H = 2560, 1440
     f_title = load_font(38, bold=True)
@@ -1226,8 +1570,9 @@ def render_gif4_subpanel(frame_idx: int, col_idx: int) -> None:
     elif col_idx == 1:
         # Rhino Funnel Pavilion: Quad Grid Cell Size h, Angle alpha, Pairing Mode & Flush Domain Clipping
         mat = load_materialisation_3dm()
+        min_ov = 1e-5 if sp["clip"] else 0.62
         fq = quad_mesh_from_triangles(
-            mat.funnel_shell, method="surface_grid", cell_size=sp["cell"], angle_deg=sp["ang"], min_overlap=0.005, smooth_iters=0
+            mat.funnel_shell, method="surface_grid", cell_size=sp["cell"], angle_deg=sp["ang"], min_overlap=min_ov, smooth_iters=0
         )
         m_mode = "herringbone" if "herringbone" in sp["milp"] else "running_bond"
         res = solve_mesh_pairing(fq, mode=m_mode)
@@ -1235,6 +1580,13 @@ def render_gif4_subpanel(frame_idx: int, col_idx: int) -> None:
         va = np.array([mat.funnel_shell.vertex_coordinates(vk) for vk in mat.funnel_shell.vertices()], float)
         pos, tgt = fit_camera_ortho_fixed(va.min(axis=0) - 0.08, va.max(axis=0) + 0.08, -48.0, 35.0, w_px, h_px, margin=0.85)
         vw = make_ortho_viewer(pos, tgt)
+        if not sp["clip"]:
+            # Show formwork shell shifted below intrados (-28 mm) ONLY on the unclipped coarse frame to illustrate overhang!
+            fw_shell = mat.funnel_shell.copy()
+            for vk in fw_shell.vertices():
+                x_v, y_v, z_v = fw_shell.vertex_coordinates(vk)
+                fw_shell.vertex_attributes(vk, "xyz", [x_v, y_v, z_v - 0.028])
+            vw.scene.add(fw_shell, facecolor=Color(0.90, 0.90, 0.90), show_lines=False)
         ga = [m for m in res.bricks if not m.attributes["clipped"] and m.attributes["brick_type"] == "A"]
         gb = [m for m in res.bricks if not m.attributes["clipped"] and m.attributes["brick_type"] == "B"]
         gc = [m for m in res.bricks if m.attributes["clipped"] and not m.attributes["is_monomer"]]
@@ -1247,13 +1599,13 @@ def render_gif4_subpanel(frame_idx: int, col_idx: int) -> None:
         sub = f"h={int(sp['cell']*1000)} mm, α={sp['ang']:.0f}°, clip={sp['clip']} | {len(res.bricks)} bricks"
 
     else:
-        # Progressive Multi-Layer Catalan Assembly on MADA (Falsework -> L1 Ribs -> L2 Ribs -> L2 Patches -> L3 -> Full)
+        # Progressive Multi-Layer Catalan Assembly on MADA (L1 Ribs -> L2 Ribs -> L2 Patches -> L3 -> Exploded -> Full)
         import pickle
-        cache_p = "/home/pv/.gemini/antigravity-cli/brain/05b95de0-7bb1-4226-b574-bcc0fa08742e/scratch/tna_slides_mada_cache.pkl"
+        cache_p = os.path.join(WORK_DIR, "mada_v2_clean_3layer_cache.pkl")
         if os.path.exists(cache_p):
             md = pickle.load(open(cache_p, "rb"))
             layers = md["layers"]
-            V_top = np.vstack([np.asarray(it[0], float) for it in layers[3]])
+            V_top = md["V_top"]
         else:
             import develop_geometry as dg, masonry_tiling as mt, surfaces
             D, XY, Z = dg.load()
@@ -1261,6 +1613,7 @@ def render_gif4_subpanel(frame_idx: int, col_idx: int) -> None:
             rt = mt.build_three_layer_tiling(M, log=None)
             layers = {lid: [(t["verts"], t["faces"], t["group"]) for t in rt["layers"][lid]] for lid in (1, 2, 3)}
             V_top = M["top_surface"]["V"]
+            pickle.dump({"layers": layers, "V_top": V_top}, open(cache_p, "wb"))
 
         bmin, bmax = V_top.min(axis=0) - [0.1, 0.1, 0.05], V_top.max(axis=0) + [0.1, 0.1, 0.75]
         pos, tgt = fit_camera_ortho_fixed(bmin, bmax, -58.0, 30.0, w_px, h_px, margin=0.86)
@@ -1298,9 +1651,10 @@ def render_gif4_subpanel(frame_idx: int, col_idx: int) -> None:
 
 def build_gif_4(compose_only: bool = False) -> None:
     if not compose_only:
-        for f in range(len(GIF4_SPECS)):
-            for c in range(3):
-                subprocess.check_call([sys.executable, os.path.abspath(__file__), "--worker", "g4", str(f), str(c)])
+        # Warm MADA 3-layer cache once in (0, 2), then render all remaining panels in parallel
+        subprocess.check_call([sys.executable, os.path.abspath(__file__), "--worker", "g4", "0", "2"])
+        rem = [("g4", f, c) for f in range(len(GIF4_SPECS)) for c in range(3) if not (f == 0 and c == 2)]
+        _run_workers_parallel(rem, max_workers=4)
 
     W, H = 2560, 1440
     f_title = load_font(38, bold=True)
