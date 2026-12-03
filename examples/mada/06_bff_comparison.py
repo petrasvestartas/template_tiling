@@ -38,6 +38,20 @@ patch_fields = sd.compute_patch_course_fields(M)
 _, rib2_fp = mt.tile_ribs_layer2(M, Omega_tiling)
 rib2_excl = rib2_fp.buffer(mt.JOINT + 0.0022, join_style=2)
 
+patch_domains_cmp = {}
+for f in sorted(M["patches"]):
+    p = M["patches"][f]
+    vs = [v for v in p["poly_idx"] if M["cls"][v] in "VS"]
+    has_floor_sup = any(M["cls"][v] == "S" and M["Z"][v] < 0.02 for v in vs)
+    if has_floor_sup:
+        p_dom = p["poly"].buffer(0.14, join_style=2).intersection(Omega_tiling).difference(rib2_excl)
+        geoms = [p_dom] if p_dom.geom_type == "Polygon" else list(getattr(p_dom, "geoms", []))
+        p_dom = max(geoms, key=lambda g: g.area) if geoms else p["poly"].difference(rib2_excl)
+    else:
+        p_dom = p["poly"].intersection(Omega_tiling).difference(rib2_excl)
+    patch_domains_cmp[f] = p_dom
+patch_fields_ext = sd.compute_patch_course_fields(M, Omega_tiling=Omega_tiling, patch_domains=patch_domains_cmp)
+
 bff_patches = {}
 bff_tiles_all = []
 shm_tiles_all = []
@@ -51,14 +65,7 @@ total_flips = 0
 
 for f in sorted(M["patches"]):
     p = M["patches"][f]
-    vs = [v for v in p["poly_idx"] if M["cls"][v] in "VS"]
-    has_floor_sup = any(M["cls"][v] == "S" and M["Z"][v] < 0.02 for v in vs)
-    if has_floor_sup:
-        p_dom = p["poly"].buffer(0.14, join_style=2).intersection(Omega_tiling).difference(rib2_excl)
-        geoms = [p_dom] if p_dom.geom_type == "Polygon" else list(getattr(p_dom, "geoms", []))
-        p_dom = max(geoms, key=lambda g: g.area) if geoms else p["poly"].difference(rib2_excl)
-    else:
-        p_dom = p["poly"].intersection(Omega_tiling).difference(rib2_excl)
+    p_dom = patch_domains_cmp[f]
 
     res_bff = bff.tile_patch_via_bff(S, mt.OFFSET[2], p, patch_fields[f], p_dom)
     bff_patches[f] = res_bff
@@ -75,8 +82,9 @@ for f in sorted(M["patches"]):
     all_lin_scales.append(np.exp(d_info["log_scale_face"]))
     total_flips += d_info["flipped_triangles"]
 
-    Vp = S.offset_point(p["V"][:, :2], mt.OFFSET[2])
-    t_shm = mt.tile_field_domain(S, mt.OFFSET[2], Vp, p["T"], patch_fields[f], p_dom, layer_id=2, group_name=f"patch_{f}")
+    pf_e = patch_fields_ext[f]
+    Vp = S.offset_point(pf_e["V_carrier"][:, :2], mt.OFFSET[2])
+    t_shm = mt.tile_field_domain(S, mt.OFFSET[2], Vp, pf_e["T_carrier"], pf_e, p_dom, layer_id=2, group_name=f"patch_{f}")
     shm_tiles_all.extend(t_shm)
     shm_stats_per_patch.append((f, offset_analysis.evaluate_tile_set(t_shm, p_dom)))
 

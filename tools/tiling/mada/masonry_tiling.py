@@ -53,7 +53,8 @@ RIB_TILING_CHAINS = [
     (0, [21]),             # 50 -> 41
     (0, [19]),             # 41 -> 46
     (0, [17, 9, 0]),       # 43 -> 28 -> 8 -> 0 (gentle arch: 25.3, 23.4 deg)
-    # Rank 1: continuous interior spine ribs (< 23 deg turns)
+    # Rank 1: central symmetry waist rib [22] + continuous interior spine ribs (< 23 deg turns)
+    (1, [22]),             # 48 -> 50 (central waist symmetry axis -> [18] and [24] butt symmetrically on both sides!)
     (1, [5, 11, 18]),      # 11 -> 20 -> 33 -> 50
     (1, [2, 10, 16]),      # 1 -> 13 -> 31 -> 41
     (1, [26, 29, 36]),     # 55 -> 60 -> 73 -> 84
@@ -61,7 +62,6 @@ RIB_TILING_CHAINS = [
     # Rank 2: cross ribs (< 19 deg turns)
     (2, [3, 6, 8]),        # 8 -> 13 -> 20 -> 25
     (2, [13, 14, 15]),     # 28 -> 31 -> 33 -> 37
-    (2, [22]),             # 48 -> 50
     (2, [35, 28, 24]),     # 85 -> 72 -> 60 -> 50
     (2, [31, 39, 42]),     # 63 -> 73 -> 91 -> 94
 ]
@@ -327,8 +327,8 @@ def _chain_spine_2d(M, chain, foot_ext=0.12):
     d0 /= np.linalg.norm(d0)
     d1 = raw_xy[-1] - raw_xy[-2]
     d1 /= np.linalg.norm(d1)
-    ext0 = foot_ext + 0.10 if (cls[u_start_node] == "S" and Z[u_start_node] < 0.02) else 0.20
-    ext1 = foot_ext + 0.10 if (cls[v_end_node] == "S" and Z[v_end_node] < 0.02) else 0.20
+    ext0 = foot_ext + 0.14 if (cls[u_start_node] == "S" and Z[u_start_node] < 0.02) else 0.15
+    ext1 = foot_ext + 0.14 if (cls[v_end_node] == "S" and Z[v_end_node] < 0.02) else 0.15
     pre = raw_xy[0][None, :] - np.arange(ext0, 0.005, -0.01)[:, None] * d0[None, :]
     post = raw_xy[-1][None, :] + np.arange(0.01, ext1 + 0.005, 0.01)[:, None] * d1[None, :]
     full_xy = np.vstack([pre, raw_xy, post])
@@ -371,14 +371,12 @@ def _analytical_rib_corridor_2d(xy_uni, tang_uni, normal_3d, half_w_3d, dom):
     return ribbon.intersection(dom).buffer(0)
 
 
-def _midplane_footprint_2d(ct, L, W, dom):
-    hx, hy = 0.5 * L, 0.5 * W
-    uv = np.array([[-hx, -hy], [hx, -hy], [hx, hy], [-hx, hy]])
-    c = np.asarray(ct.c)
-    ex = np.asarray(ct.ex)
-    ey = np.asarray(ct.ey)
-    J = np.column_stack([ex[:2], ey[:2]])
-    return Polygon(c[:2][None, :] + uv @ J.T).intersection(dom)
+def _actual_tile_footprint_2d(ct, dom):
+    """Exact 2D convex-hull footprint of the placed (and bevel-trimmed) 3D tile `ct`, clipped to `dom`."""
+    v2 = np.asarray(ct.verts)[:, :2]
+    if len(v2) < 3:
+        return Polygon()
+    return Polygon(v2).convex_hull.intersection(dom)
 
 
 def _smooth_brick_union(poly, close_r=0.024):
@@ -411,13 +409,12 @@ def tile_ribs_layer1(M, Omega_tiling):
         )
         cpp_tiles.extend(chain_cts)
         if chain_cts:
-            n3 = S.offset_normal(xy_uni, h_off)
-            corr = _analytical_rib_corridor_2d(xy_uni, tang_uni, n3, 0.5 * TILE_L, dom)
-            fps = [_midplane_footprint_2d(ct, TILE_W, TILE_L, dom) for ct in chain_cts]
+            fps = [_actual_tile_footprint_2d(ct, dom) for ct in chain_cts]
             fps = [p for p in fps if not p.is_empty]
-            merged_corr = _smooth_brick_union(shapely.union_all([corr] + fps), close_r=0.026) if fps else corr
-            if not merged_corr.is_empty:
-                placed_rib_corridors.append(merged_corr)
+            if fps:
+                merged_corr = _smooth_brick_union(shapely.union_all(fps), close_r=0.022)
+                if not merged_corr.is_empty:
+                    placed_rib_corridors.append(merged_corr)
 
     return [cpp_tile_to_dict(ct) for ct in cpp_tiles]
 
@@ -444,15 +441,14 @@ def tile_ribs_layer2(M, Omega_tiling, surf_l2=None, lower_tiles_cpp=()):
         )
         cpp_tiles.extend(chain_cts)
         if chain_cts:
-            n3 = np.asarray(surf_l2.offset_normal(xy_uni))
-            corr = _analytical_rib_corridor_2d(xy_uni, tang_uni, n3, half_w_l2, dom)
-            fps = [_midplane_footprint_2d(ct, TILE_L, TILE_W, dom) for ct in chain_cts]
+            fps = [_actual_tile_footprint_2d(ct, dom) for ct in chain_cts]
             fps = [p for p in fps if not p.is_empty]
-            merged_corr = _smooth_brick_union(shapely.union_all([corr] + fps), close_r=0.028) if fps else corr
-            if not merged_corr.is_empty:
-                placed_rib_corridors.append(merged_corr)
+            if fps:
+                merged_corr = _smooth_brick_union(shapely.union_all(fps), close_r=0.022)
+                if not merged_corr.is_empty:
+                    placed_rib_corridors.append(merged_corr)
 
-    all_rib2_union = _smooth_brick_union(shapely.union_all(placed_rib_corridors), close_r=0.028) if placed_rib_corridors else Polygon()
+    all_rib2_union = _smooth_brick_union(shapely.union_all(placed_rib_corridors), close_r=0.022) if placed_rib_corridors else Polygon()
     return [cpp_tile_to_dict(ct) for ct in cpp_tiles], all_rib2_union
 
 
@@ -604,10 +600,86 @@ def build_three_layer_tiling(M, log=print, top_mode="smooth_arch"):
             S, surf_l2, Vp, Tp_base, pf, p_dom,
             layer_id=2, group_name=f"patch_{f}", hard_obstacles_cpp=cpp_l2_all, lower_tiles_cpp=cpp_l1,
         )
+        cpp_p = [t["_cpp"] for t in ptiles]
+        cpp_l2_all.extend(cpp_p)
+
+        # Close any small residual corner triangle > 0.45 cm^2 inside `p_dom` by over-extending & 3D-bevel-trimming!
+        p_cen_2d = (Vp_base[Tp_base[:, 0], :2] + Vp_base[Tp_base[:, 1], :2] + Vp_base[Tp_base[:, 2], :2]) / 3.0
+        p_ftree = cKDTree(p_cen_2d)
+        G_pf = pf["G"]
+        p_dom_cpp = shapely_to_cpp_polys(p_dom)
+        for _pass_p in range(2):
+            if not ptiles:
+                break
+            fps_p = [Polygon(t["verts"][:, :2]).convex_hull.buffer(JOINT + 0.0005, join_style=2) for t in ptiles]
+            rem_p = p_dom.difference(shapely.union_all(fps_p)).buffer(0)
+            h_p = [rem_p] if rem_p.geom_type == "Polygon" else [
+                g for g in getattr(rem_p, "geoms", []) if g.geom_type == "Polygon"
+            ]
+            h_p = [
+                g for g in h_p
+                if g.area > 4.5e-5 and float(S.f(np.array([[g.centroid.x, g.centroid.y]]))[0]) > -0.02
+            ]
+            if not h_p:
+                break
+            for hp in sorted(h_p, key=lambda g: -g.area):
+                cx, cy = float(hp.centroid.x), float(hp.centroid.y)
+                _, fi_n = p_ftree.query([cx, cy])
+                gf = G_pf[int(fi_n)]
+                xy_q = np.array([[cx, cy]], dtype=np.float64)
+                c_b = np.asarray(surf_l2.offset_point(xy_q))[0]
+                ez_b = np.asarray(surf_l2.offset_normal(xy_q))[0]
+                ez_b /= max(float(np.linalg.norm(ez_b)), 1e-12)
+                t_dir = np.cross(ez_b, gf)
+                if np.linalg.norm(t_dir) < 1e-8:
+                    t_dir = np.array([0.0, 1.0, -ez_b[1] / max(ez_b[2], 1e-6)])
+                ex_b = t_dir / float(np.linalg.norm(t_dir))
+                ey_b = np.cross(ez_b, ex_b)
+                ey_b /= max(float(np.linalg.norm(ey_b)), 1e-12)
+                closed_cts = _mada_cpp.close_residual_pocket_cpp(
+                    surf_l2, c_b, ex_b, ey_b, ez_b, p_dom_cpp, cpp_l2_all, cpp_l1, 2, f"patch_{f}", 0.165, 0.080,
+                )
+                for cct in closed_cts:
+                    ptiles.append(cpp_tile_to_dict(cct))
+                    cpp_l2_all.append(cct)
+
         tiles_l2_patches.extend(ptiles)
-        cpp_l2_all.extend(t["_cpp"] for t in ptiles)
 
     tiles_l2 = tiles_l2_ribs + tiles_l2_patches
+
+    # Also close any residual rib-node triangle > 0.50 cm^2 across all of Layer 2 (`Omega_tiling`)
+    for _pass_r2 in range(2):
+        fps_l2 = [Polygon(t["verts"][:, :2]).convex_hull.buffer(JOINT + 0.0005, join_style=2) for t in tiles_l2]
+        rem_l2 = Omega_tiling.difference(shapely.union_all(fps_l2)).buffer(0)
+        h_l2 = [rem_l2] if rem_l2.geom_type == "Polygon" else [
+            g for g in getattr(rem_l2, "geoms", []) if g.geom_type == "Polygon"
+        ]
+        h_l2 = [
+            g for g in h_l2
+            if g.area > 5.0e-5 and float(S.f(np.array([[g.centroid.x, g.centroid.y]]))[0]) > 0.005
+        ]
+        if not h_l2:
+            break
+        l2_c2d = np.array([t["center"][:2] for t in tiles_l2])
+        l2_t2d = cKDTree(l2_c2d)
+        for hp in sorted(h_l2, key=lambda g: -g.area):
+            cx, cy = float(hp.centroid.x), float(hp.centroid.y)
+            _, ni = l2_t2d.query([cx, cy])
+            ref_t = tiles_l2[int(ni)]
+            xy_q = np.array([[cx, cy]], dtype=np.float64)
+            c_b = np.asarray(surf_l2.offset_point(xy_q))[0]
+            ez_b = np.asarray(surf_l2.offset_normal(xy_q))[0]
+            ez_b /= max(float(np.linalg.norm(ez_b)), 1e-12)
+            ex_b = ref_t["ex"] - float(np.dot(ref_t["ex"], ez_b)) * ez_b
+            ex_b /= max(float(np.linalg.norm(ex_b)), 1e-12)
+            ey_b = np.cross(ez_b, ex_b)
+            ey_b /= max(float(np.linalg.norm(ey_b)), 1e-12)
+            closed_cts = _mada_cpp.close_residual_pocket_cpp(
+                surf_l2, c_b, ex_b, ey_b, ez_b, dom_polys_cpp, cpp_l2_all, cpp_l1, 2, ref_t["group"], 0.165, 0.085,
+            )
+            for cct in closed_cts:
+                tiles_l2.append(cpp_tile_to_dict(cct))
+                cpp_l2_all.append(cct)
 
     # 4. Pre-clear smooth C2 offset surface for Layer 3 above Layer 2 & solve top course field
     surf_l3 = _mada_cpp.SmoothOffsetGridCpp.build_cleared(
@@ -654,32 +726,30 @@ def build_three_layer_tiling(M, log=print, top_mode="smooth_arch"):
         )
         cpp_l3 = [t["_cpp"] for t in tiles_l3]
 
-    # Course-aligned residual pocket closer on Layer 3: closes any small oblique-leg or node-91 saddle triangle > 4.0 cm^2
-    # flush to Omega_tiling while strictly enforcing >= 5.05 mm 3D GJK clearance against Layer 2 and Layer 3!
+    # Course-aligned 3D-bevel-trimmed residual pocket closer on Layer 3: closes any small oblique-leg, skylight, or
+    # node-91 funnel triangle > 0.45 cm^2 flush to Omega_tiling with >= 5.05 mm 3D GJK clearance everywhere!
     if tiles_l3:
-        l2_centers = np.array([t["center"] for t in tiles_l2])
-        l2_tree = cKDTree(l2_centers)
         V_vis_t = top_field["V_carrier"]
         T_vis_t = top_field["T_carrier"]
         f_centers_2d = (V_vis_t[T_vis_t[:, 0], :2] + V_vis_t[T_vis_t[:, 1], :2] + V_vis_t[T_vis_t[:, 2], :2]) / 3.0
         f_tree = cKDTree(f_centers_2d)
         G_top = top_field["G"]
 
-        for _pass_fill in range(2):
+        for _pass_fill in range(3):
             fps_l3 = [
-                Polygon(t["verts"][:, :2]).convex_hull.buffer(JOINT + 0.0010, join_style=2)
+                Polygon(t["verts"][:, :2]).convex_hull.buffer(JOINT + 0.0005, join_style=2)
                 for t in tiles_l3
             ]
             rem_raw = Omega_tiling.difference(shapely.union_all(fps_l3)).buffer(0)
             hole_polys = [rem_raw] if rem_raw.geom_type == "Polygon" else [
                 g for g in getattr(rem_raw, "geoms", []) if g.geom_type == "Polygon"
             ]
-            hole_polys = [g for g in hole_polys if g.area > 0.00038]
+            hole_polys = [
+                g for g in hole_polys
+                if g.area > 4.5e-5 and float(S.f(np.array([[g.centroid.x, g.centroid.y]]))[0]) > 0.005
+            ]
             if not hole_polys:
                 break
-
-            l3_centers = np.array([t["center"] for t in tiles_l3])
-            l3_tree = cKDTree(l3_centers)
 
             for hp in sorted(hole_polys, key=lambda g: -g.area):
                 cx, cy = float(hp.centroid.x), float(hp.centroid.y)
@@ -702,10 +772,10 @@ def build_three_layer_tiling(M, log=print, top_mode="smooth_arch"):
                 u_span = float(uv_hp[:, 0].max() - uv_hp[:, 0].min())
                 v_span = float(uv_hp[:, 1].max() - uv_hp[:, 1].min())
                 us = [0.0] if u_span <= TILE_L else list(
-                    np.arange(float(uv_hp[:, 0].min()) + 0.45 * TILE_L, float(uv_hp[:, 0].max()) + 0.45 * TILE_L, TILE_L + JOINT)
+                    np.arange(float(uv_hp[:, 0].min()) + 0.42 * TILE_L, float(uv_hp[:, 0].max()) + 0.42 * TILE_L, TILE_L + JOINT)
                 )
                 vs = [0.0] if v_span <= TILE_W else list(
-                    np.arange(float(uv_hp[:, 1].min()) + 0.45 * TILE_W, float(uv_hp[:, 1].max()) + 0.45 * TILE_W, TILE_W + JOINT)
+                    np.arange(float(uv_hp[:, 1].min()) + 0.42 * TILE_W, float(uv_hp[:, 1].max()) + 0.42 * TILE_W, TILE_W + JOINT)
                 )
                 for vc in vs:
                     for uc in us:
@@ -718,51 +788,12 @@ def build_three_layer_tiling(M, log=print, top_mode="smooth_arch"):
                         ey_b = np.cross(ez_b, ex_b)
                         ey_b /= max(float(np.linalg.norm(ey_b)), 1e-12)
 
-                        accepted_ct = None
-                        for inset_try in (0.0, -0.0012, -0.0024):
-                            hp_try = hp if inset_try == 0.0 else hp.buffer(inset_try, join_style=2)
-                            if hp_try.is_empty or hp_try.area < 0.00032:
-                                break
-                            p_cpp = shapely_to_cpp_polys(hp_try)
-                            cands_0 = _mada_cpp.make_tile_cpp(c_b, ex_b, ey_b, ez_b, p_cpp, float(TILE_L), float(TILE_W), float(TILE_T), 0.012, True)
-                            if not cands_0:
-                                continue
-                            ct = cands_0[0]
-                            near_l2 = l2_tree.query_ball_point(np.asarray(ct.center), float(ct.radius) + 0.10)
-                            d_l2 = min((float(_mada_cpp.tile_distance_3d(ct, cpp_l2_all[i])) for i in near_l2), default=1.0)
-                            if d_l2 < 0.0053:
-                                lo_z, hi_z = 0.0, 0.048
-                                best_ct = None
-                                for _ in range(9):
-                                    mz = 0.5 * (lo_z + hi_z)
-                                    cs_m = _mada_cpp.make_tile_cpp(c_b + mz * ez_b, ex_b, ey_b, ez_b, p_cpp, float(TILE_L), float(TILE_W), float(TILE_T), 0.012, True)
-                                    if cs_m:
-                                        dm = min((float(_mada_cpp.tile_distance_3d(cs_m[0], cpp_l2_all[i])) for i in near_l2), default=1.0)
-                                        if dm >= 0.0054:
-                                            best_ct = cs_m[0]
-                                            hi_z = mz
-                                        else:
-                                            lo_z = mz
-                                    else:
-                                        lo_z = mz
-                                if best_ct is None:
-                                    continue
-                                ct = best_ct
-
-                            near_l3 = l3_tree.query_ball_point(np.asarray(ct.center), float(ct.radius) + 0.12)
-                            d_l3 = min((float(_mada_cpp.tile_distance_3d(ct, cpp_l3[i])) for i in near_l3), default=1.0)
-                            if d_l3 >= 0.00505:
-                                accepted_ct = ct
-                                break
-
-                        if accepted_ct is not None:
-                            accepted_ct.layer = 3
-                            accepted_ct.group = "top_shell"
-                            td = cpp_tile_to_dict(accepted_ct)
-                            tiles_l3.append(td)
-                            cpp_l3.append(accepted_ct)
-                            l3_centers = np.vstack([l3_centers, np.asarray(accepted_ct.center)[None, :]])
-                            l3_tree = cKDTree(l3_centers)
+                        closed_cts = _mada_cpp.close_residual_pocket_cpp(
+                            surf_l3, c_b, ex_b, ey_b, ez_b, dom_polys_cpp, cpp_l3, cpp_l2_all, 3, "top_shell", 0.165, 0.082,
+                        )
+                        for cct in closed_cts:
+                            tiles_l3.append(cpp_tile_to_dict(cct))
+                            cpp_l3.append(cct)
 
     # 5. Seat masonite falsework profiles cleanly under Layer 1 rib tiles
     adjust_falsework_under_tiles(M, tiles_l1)

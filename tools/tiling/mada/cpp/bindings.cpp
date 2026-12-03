@@ -178,6 +178,12 @@ NB_MODULE(_mada_cpp, m) {
           "domain_polys"_a, "hard_obstacles"_a, "layer_id"_a, "group_name"_a,
           "lower_tiles"_a = std::vector<mada::TileCpp>{});
 
+    m.def("close_residual_pocket_cpp", &mada::close_residual_pocket_cpp,
+          "surf"_a, "c"_a, "ex"_a, "ey"_a, "ez"_a,
+          "domain_polys"_a, "same_layer_tiles"_a, "lower_tiles"_a,
+          "layer_id"_a, "group_name"_a,
+          "L"_a = 0.155, "W"_a = 0.075);
+
     m.def("lay_naive_along_curves_cpp", &mada::lay_naive_along_curves_cpp,
           "shell"_a, "h_off"_a, "V_mesh"_a, "F_mesh"_a,
           "field"_a, "domain_polys"_a, "mode"_a);

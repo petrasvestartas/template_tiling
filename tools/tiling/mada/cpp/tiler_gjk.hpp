@@ -139,6 +139,22 @@ std::vector<TileCpp> tile_field_domain_cpp(
     const std::vector<TileCpp>& lower_tiles = {}
 );
 
+// Place and 3D-bevel-trim a course-aligned closer tile over any small residual boundary/funnel pocket
+std::vector<TileCpp> close_residual_pocket_cpp(
+    const SmoothOffsetGridCpp& surf,
+    const Eigen::Vector3d& c,
+    const Eigen::Vector3d& ex,
+    const Eigen::Vector3d& ey,
+    const Eigen::Vector3d& ez,
+    const std::vector<PolyWithHoles2D>& domain_polys,
+    const std::vector<TileCpp>& same_layer_tiles,
+    const std::vector<TileCpp>& lower_tiles,
+    int layer_id,
+    const std::string& group_name,
+    double L = 0.155,
+    double W = 0.075
+);
+
 // Naive fixed-step curve tiler for Deliverable 5 controlled test ('on_curve' vs 'plain_offset_between')
 std::vector<TileCpp> lay_naive_along_curves_cpp(
     const SmoothShellCpp& shell,

@@ -211,10 +211,10 @@ def compute_top_course_field(M, domain_poly=None, mode="smooth_arch"):
     X = M["X"]
 
     if mode == "smooth_arch":
-        # Solve on the opening-closed smooth shell (so courses pass cleanly over both octagonal openings without
-        # diffraction kinks at node 91, exactly like a mason carrying level arch courses past window openings!).
+        # Solve on the opening-closed smooth shell over-extended by 26 cm around all outer arches & V-feet so every
+        # course contour runs well past every boundary and cuts clean corner closer pieces with zero truncation!
         base_poly = domain_poly if domain_poly is not None else M["Omega"]
-        hull_closed = Polygon(base_poly.exterior).buffer(0.06, join_style=2)
+        hull_closed = Polygon(base_poly.exterior).buffer(0.26, join_style=2)
         # Clip cleanly at x >= 0.0 so the straight West support wall x = 0 is the exact 1D starting boundary phi == 0!
         minx, miny, maxx, maxy = hull_closed.bounds
         west_clip = Polygon([[0.0, miny - 1.0], [maxx + 1.0, miny - 1.0], [maxx + 1.0, maxy + 1.0], [0.0, maxy + 1.0]])
@@ -471,26 +471,27 @@ def compute_patch_course_fields(M, Omega_tiling=None, patch_domains=None):
             geoms = [p_dom] if p_dom.geom_type == "Polygon" else [g for g in getattr(p_dom, "geoms", []) if g.area > 1e-4]
             poly_base = max(geoms, key=lambda g: g.area) if geoms else p["poly"]
 
-            # Buffer carrier outward by 9 cm on side & end boundaries so final closer courses never truncate, while
-            # clipping flush along `poly_base`'s starting rib edge so `phi == 0` sits exact-to-the-mm on `p_dom`!
+            # Over-extend carrier outward by 24 cm on side & end boundaries so every course curve runs well past all
+            # oblique ribs & acute corners (cutting small closer pieces rather than leaving empty triangles), while
+            # anchoring flush at the minimum projection along `poly_base`'s starting rib edge (`phi >= 0` everywhere)!
             n_in = np.array([-d_ref[1], d_ref[0]])
             cen_p = np.asarray(poly_base.centroid.coords[0])
             if float(np.dot(cen_p - 0.5 * (X[u_rib] + X[v_rib]), n_in)) < 0.0:
                 n_in = -n_in
             ext_coords = np.asarray(poly_base.exterior.coords[:-1], dtype=np.float64)[:, :2]
-            near_start = [pt for pt in ext_coords if seg_ls.distance(Point(pt[0], pt[1])) < 0.135]
+            near_start = [pt for pt in ext_coords if seg_ls.distance(Point(pt[0], pt[1])) < 0.145]
             if near_start:
-                proj_0 = float(np.percentile([(pt - X[u_rib]) @ n_in for pt in near_start], 25))
+                proj_0 = float(np.min([(pt - X[u_rib]) @ n_in for pt in near_start])) - 0.001
             else:
-                proj_0 = float(np.min((ext_coords - X[u_rib]) @ n_in))
+                proj_0 = float(np.min((ext_coords - X[u_rib]) @ n_in)) - 0.001
             p_anchor = X[u_rib] + proj_0 * n_in
             half_plane = Polygon([
-                p_anchor - 4.0 * d_ref,
-                p_anchor + 4.0 * d_ref,
-                p_anchor + 4.0 * d_ref + 5.0 * n_in,
-                p_anchor - 4.0 * d_ref + 5.0 * n_in,
+                p_anchor - 4.5 * d_ref,
+                p_anchor + 4.5 * d_ref,
+                p_anchor + 4.5 * d_ref + 5.5 * n_in,
+                p_anchor - 4.5 * d_ref + 5.5 * n_in,
             ])
-            poly_buf = poly_base.buffer(0.095, join_style=2).intersection(half_plane).buffer(0)
+            poly_buf = poly_base.buffer(0.24, join_style=2).intersection(half_plane).buffer(0)
             if poly_buf.geom_type == "MultiPolygon":
                 poly_buf = max(poly_buf.geoms, key=lambda g: g.area)
             poly_p = poly_buf if not poly_buf.is_empty else poly_base
