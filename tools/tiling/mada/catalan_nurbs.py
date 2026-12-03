@@ -214,7 +214,7 @@ def _flat_solids(tiles, trim, planes, lid, plan=None, near=0.35):
         out = []
         for tile in tiles:
             solids, was_cut = cut_solids(tile, plan, planes)
-            out += [dict(verts=np.asarray(sd["vertices"]), faces=sd["faces"], is_cut=bool(was_cut) or tile.kind == "H", course=int(tile.course), layer=int(lid)) for sd in solids]
+            out += [dict(verts=np.asarray(sd["vertices"]), faces=sd["faces"], is_cut=bool(was_cut), course=int(tile.course), layer=int(lid)) for sd in solids]
         return out
     surf, h = trim["surf"], trim["h"]
     mids = np.array([t.centre + (t.lift + 0.5 * t.thickness) * t.ez for t in tiles])
@@ -250,7 +250,7 @@ def _flat_solids(tiles, trim, planes, lid, plan=None, near=0.35):
             local = Polygon(rings[0], rings[1:]).buffer(0)
         solids, was_cut = cut_solids(tile, plan, planes, local=local)
         for sd in solids:
-            out.append(dict(verts=np.asarray(sd["vertices"]), faces=sd["faces"], is_cut=bool(was_cut) or tile.kind == "H", course=int(tile.course), layer=int(lid)))
+            out.append(dict(verts=np.asarray(sd["vertices"]), faces=sd["faces"], is_cut=bool(was_cut), course=int(tile.course), layer=int(lid)))
     return out
 
 
@@ -1135,7 +1135,7 @@ def build_gothic_ribbed_catalan():
 
 def build_herringbone_dome():
     """11. Guastavino Banded Chevron / Herringbone Dome (Bronx Zoo Elephant House 1908 / Chapel of Our Lady):
-    Span 4.80 m, Rise 1.38 m, Oculus 1.00 m | Crisp springing & oculus border rings + 8 meridional bands +
+    Span 4.80 m, Rise 1.38 m, Oculus 1.00 m | Crisp springing & oculus border rings + 4 meridional bands +
     chevron herringbone gores (L1) + concentric compression hoops (L2)."""
     span, rise, r_oc = 4.80, 1.38, 0.50
     r_max = 0.5 * span
@@ -1183,19 +1183,19 @@ def build_herringbone_dome():
     floor = np.array([[0.0, 0.0, 1.0, 0.0]])
     planes = _flat_planes(floor)
     band = FLAT_W + FLAT_J
-    # the collar is a tight ring: its tile ends stand out from it by their sag, so the gores start one more joint away
-    r_in, r_out = r_from_rim(band), r_from_oculus(band + FLAT_J)
+    # the collar is a tight ring, so it is laid in headers (a tile length wide) and the gores start a joint past it
+    r_in, r_out = r_from_rim(band), r_from_oculus(FLAT_L + FLAT_J)
     field_ring = Point(0.0, 0.0).buffer(r_in, 256).difference(Point(0.0, 0.0).buffer(r_out, 256))
     UVf, Ff = np.asarray(md_full.UV), np.asarray(md_full.F, dtype=np.int32)
     Vf = np.asarray(md_full.V)
     az_f = np.arctan2(Vf[Ff, 1].mean(axis=1), Vf[Ff, 0].mean(axis=1))
 
-    # layer 1: the springing ring and the oculus collar, a course each, then 8 meridian bands and 16 chevron half-gores
+    # layer 1: the springing ring and the oculus collar, a course each, then 4 meridian bands and 8 chevron half-gores (wide, so few tiles are cut)
     trim1 = _flat_trim(surf, outer_uv, [hole_uv], _flat_h(1) + 0.5 * FLAT_T)
     l1_tiles = []
     l1_tiles += _flat_spine_layer(surf, circle_uv(r_from_rim(0.5 * FLAT_W)), trim1, planes, 1)
-    l1_tiles += _flat_spine_layer(surf, circle_uv(r_from_oculus(0.5 * FLAT_W)), trim1, planes, 1)
-    n_sec = 8
+    l1_tiles += _flat_spine_layer(surf, circle_uv(r_from_oculus(0.5 * FLAT_L)), trim1, planes, 1, header=True)
+    n_sec = 4
     big = 10.0
     for m in range(n_sec):
         ang = m * (2.0 * np.pi / n_sec)
@@ -1246,7 +1246,7 @@ def build_herringbone_dome():
     return _pack_vault_result(
         "11_herringbone_dome",
         "Guastavino Banded Herringbone Dome (Bronx Zoo / Chapel of Our Lady)",
-        "Span 4.80 m, oculus 1.00 m | Border ring + 8 meridional bands + chevron gores (L1) + hoops (L2)",
+        "Span 4.80 m, oculus 1.00 m | Border ring + 4 meridional bands + chevron gores (L1) + hoops (L2)",
         [surf], [md_full], [fld_f], [l1_tiles, l2_tiles],
     )
 

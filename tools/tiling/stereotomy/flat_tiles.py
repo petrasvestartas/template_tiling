@@ -123,6 +123,68 @@ class CourseChart:
         return float(np.nanmin(self.s)), float(np.nanmax(self.s)), float(self.bs[0]), float(self.bs[-1])
 
 
+class OffsetChart:
+    """Chart (a, b) of a height field z = height(x, y) made of rows: the base curve (plan points) offset on the surface
+    by b, each point stepped square to its row in the tangent plane, and a the arc length along each row from the
+    transversal through the base curve's middle. The rows keep the exact pitch and a is exact along each row, so a
+    bond laid in the chart keeps its joints on a doubly curved surface: only the angle between the two drifts."""
+
+    def __init__(self, height: Callable, base_xy: np.ndarray, reach: float, db: float = 0.004):
+        self.height, self.db = height, db
+        n_b = int(np.ceil(reach / db))
+        rows = {0: np.asarray(base_xy, float)}
+        for sign in (1, -1):
+            xy = rows[0]
+            for k in range(1, n_b + 1):
+                P, N = self._lift(xy), self._normal(xy)
+                T = np.gradient(P, axis=0)
+                T /= np.linalg.norm(T, axis=1)[:, None]
+                xy = xy + db * sign * np.cross(N, T)[:, :2]
+                rows[sign * k] = xy
+        self.bs = db * np.arange(-n_b, n_b + 1)
+        self.P = [self._lift(rows[k]) for k in range(-n_b, n_b + 1)]
+        i_ref = len(base_xy) // 2
+        self.s = []
+        for P in self.P:
+            sl = np.concatenate([[0.0], np.cumsum(np.linalg.norm(np.diff(P, axis=0), axis=1))])
+            self.s.append(sl - sl[i_ref])
+
+    def _lift(self, xy: np.ndarray) -> np.ndarray:
+        return np.column_stack([xy, self.height(xy[..., 0], xy[..., 1])])
+
+    def _normal(self, xy: np.ndarray) -> np.ndarray:
+        e = 1e-5
+        x, y = xy[..., 0], xy[..., 1]
+        hx = (self.height(x + e, y) - self.height(x - e, y)) / (2 * e)
+        hy = (self.height(x, y + e) - self.height(x, y - e)) / (2 * e)
+        N = np.stack([-hx, -hy, np.ones_like(hx)], axis=-1)
+        return N / np.linalg.norm(N, axis=-1, keepdims=True)
+
+    def _point(self, a: float, b: float) -> np.ndarray | None:
+        k = (b - self.bs[0]) / self.db
+        k0 = int(np.clip(np.floor(k), 0, len(self.bs) - 2))
+        t = k - k0
+        pts = []
+        for P, s in ((self.P[k0], self.s[k0]), (self.P[k0 + 1], self.s[k0 + 1])):
+            if not s[0] <= a <= s[-1]:
+                return None
+            pts.append(np.array([np.interp(a, s, P[:, i]) for i in range(2)]))
+        return (1 - t) * pts[0] + t * pts[1]
+
+    def frame(self, a: float, b: float) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
+        """Point, course tangent and normal at chart (a, b); None off the rows."""
+        xy, q = self._point(a, b), self._point(a + 0.01, b)
+        if xy is None or q is None:
+            return None
+        p, n = self._lift(xy[None])[0], self._normal(xy[None])[0]
+        t = self._lift(q[None])[0] - p
+        t = t - np.dot(t, n) * n
+        return p, t / np.linalg.norm(t), n
+
+    def extent(self) -> tuple[float, float, float, float]:
+        return min(s[0] for s in self.s), max(s[-1] for s in self.s), float(self.bs[0]), float(self.bs[-1])
+
+
 class ConformalChart:
     """A conformal flattening (Boundary First Flattening, free boundary) of a grid surface used as the chart (a, b):
     angles are kept and the plane is scaled so that no distance in it is longer than on the surface, so a bond laid
@@ -237,21 +299,17 @@ def along_courses(courses: Iterable[tuple[int, np.ndarray]], normal_at: Callable
     nearest ``anchor`` (plan) and moved half a tile on odd courses (plus ``shift`` tiles); a closed ring takes a
     whole number of tiles. A tile takes its direction from its chord along the course and its normal from
     ``normal_at``. Where a course bends in the surface the head joints open on the outer side so the inner one
-    keeps ``joint``, and the tile moves half its sag inwards, so no two tiles of a ring or of two rings meet. A course
-    bent so tight that half a tile's sag passes three quarters of the joint is laid in half tiles (kind "H", cut on site)."""
-    full = length
-    tiles = []
-    for course, pl in courses:
-        length = full
-        step = length + joint
-        pl = np.asarray(pl, float)
-        if len(pl) < 2:
-            continue
+    keeps ``joint``, and the tile moves half its sag inwards, so no two tiles of a ring or of two rings meet. Where a
+    stretcher's half sag would pass three quarters of the joint, courses 2m and 2m + 1 are laid together as one
+    header course: whole tiles turned across both (kind "D"), so no tile is cut to turn a tight bend."""
+    from scipy.spatial import cKDTree
+
+    def frames(pl):
+        # centre, chord direction, normal and bend (curvature in the surface, towards its inside) at arc length s_t
         sl = np.concatenate([[0.0], np.cumsum(np.linalg.norm(np.diff(pl, axis=0), axis=1))])
-        closed = sl[-1] > 3.0 * step and np.linalg.norm(pl[-1] - pl[0]) < 0.5 * step
+        closed = sl[-1] > 3.0 * (length + joint) and np.linalg.norm(pl[-1] - pl[0]) < 0.5 * (length + joint)
 
         def point(s_t):
-            # the polyline at arc length s_t, carried on straight past its ends (around a closed ring)
             if closed:
                 s_t = s_t % sl[-1]
             s_c = float(np.clip(s_t, 0.0, sl[-1]))
@@ -260,49 +318,76 @@ def along_courses(courses: Iterable[tuple[int, np.ndarray]], normal_at: Callable
             tg = tg / max(np.linalg.norm(tg), 1e-12)
             return pl[i] + tg * (s_c - sl[i]) + tg * (s_t - s_c)
 
-        def frame(s_t):
-            # centre, chord direction, normal and the course's bend (curvature in the surface, towards its inside)
+        def frame(s_t, along, across):
             c = point(s_t)
             n = np.asarray(normal_at(c), float)
-            a, m, b = point(s_t - 0.5 * length), c, point(s_t + 0.5 * length)
-            tg = b - a if np.linalg.norm(b - a) > 0.5 * length else point(s_t + 1e-3) - point(s_t - 1e-3)
+            a, m, b = point(s_t - 0.5 * along), c, point(s_t + 0.5 * along)
+            tg = b - a if np.linalg.norm(b - a) > 0.5 * along else point(s_t + 1e-3) - point(s_t - 1e-3)
             t1, t2 = m - a, b - m
             t1, t2 = t1 - (t1 @ n) * n, t2 - (t2 @ n) * n
             if min(np.linalg.norm(t1), np.linalg.norm(t2)) < 1e-9:
                 return c, tg, n, 0.0, np.zeros(3)
             t1, t2 = t1 / np.linalg.norm(t1), t2 / np.linalg.norm(t2)
             turn = t2 - t1
-            kappa = min(2.0 * np.arcsin(min(np.linalg.norm(turn) / 2.0, 1.0)) / (0.5 * length), 1.0 / width)
+            kappa = min(2.0 * np.arcsin(min(np.linalg.norm(turn) / 2.0, 1.0)) / (0.5 * along), 1.0 / across)
             return c, tg, n, kappa, turn / max(np.linalg.norm(turn), 1e-12)
 
+        return sl, closed, frame
+
+    def bend(pl):
+        sl, _, frame = frames(pl)
+        return max(frame(x, length, width)[3] for x in np.linspace(0.0, sl[-1], max(int(sl[-1] / (0.5 * length)), 2)))
+
+    def lay_course(pl, course, stagger, along, across, kind, turned):
+        sl, closed, frame = frames(pl)
+        step = along + joint
+
         def local_step(s_t):
-            return step / (1.0 - 0.5 * width * frame(s_t)[3])
+            return step / (1.0 - 0.5 * across * frame(s_t, along, across)[3])
 
-        bend = max(frame(x)[3] for x in np.linspace(0.0, sl[-1], max(int(sl[-1] / (0.5 * full)), 2)))
-        kind = "A"
-        if 0.0625 * full * full * bend > 0.75 * joint:
-            length, step, kind = 0.5 * full, 0.5 * full + joint, "H"
-
+        s0 = sl[int(np.argmin(np.linalg.norm(pl[:, :2] - np.asarray(anchor)[:2], axis=1)))] + (0.5 * (stagger % 2) + shift) * step
         if closed:
             n_t = max(int(sum(1.0 / local_step(x) for x in np.arange(0.0, sl[-1], 0.02)) * 0.02), 3)
-            s0 = sl[int(np.argmin(np.linalg.norm(pl[:, :2] - np.asarray(anchor)[:2], axis=1)))] + (0.5 * (course % 2) + shift) * step
             places = list(s0 + sl[-1] / n_t * np.arange(n_t))
         else:
-            s0 = sl[int(np.argmin(np.linalg.norm(pl[:, :2] - np.asarray(anchor)[:2], axis=1)))] + (0.5 * (course % 2) + shift) * step
             places = [s0]
-            while places[-1] < sl[-1] + 0.5 * length:
+            while places[-1] < sl[-1] + 0.5 * along:
                 places.append(places[-1] + local_step(places[-1]))
-            while places[0] > -0.5 * length:
+            while places[0] > -0.5 * along:
                 places.insert(0, places[0] - local_step(places[0]))
-            places = [x for x in places if -0.5 * length <= x <= sl[-1] + 0.5 * length]
+            places = [x for x in places if -0.5 * along <= x <= sl[-1] + 0.5 * along]
+        out = []
         for s_t in places:
-            c, tg, n, kappa, inward = frame(s_t)
+            c, tg, n, kappa, inward = frame(s_t, along, across)
             ex = tg - (tg @ n) * n
             if np.linalg.norm(ex) < 1e-9:
                 continue
             ex /= np.linalg.norm(ex)
-            c = c + 0.0625 * length * length * kappa * inward
-            tiles.append(Tile(c, ex, np.cross(n, ex), n, length, width, thickness, kind, course, layer))
+            c = c + 0.0625 * along * along * kappa * inward
+            if turned:
+                ex = np.cross(n, ex)
+            out.append(Tile(c, ex, np.cross(n, ex), n, length, width, thickness, kind, course, layer))
+        return out
+
+    branches = [(int(k), np.asarray(pl, float)) for k, pl in courses if len(pl) >= 2]
+    tight = [0.0625 * length * length * bend(pl) > 0.75 * joint for _, pl in branches]
+    trees = [cKDTree(pl) for _, pl in branches]
+    tiles = []
+    covered = set()
+    for e, (k, pl) in enumerate(branches):
+        if k % 2:
+            continue
+        # its partner: the branch of course k + 1 that runs beside it
+        near = [(float(np.median(trees[o].query(pl)[0])), o) for o, (q, _) in enumerate(branches) if q == k + 1]
+        d, o = min(near) if near else (np.inf, -1)
+        if d < 1.5 * (width + joint) and (tight[e] or tight[o]):
+            # the header course runs on the line halfway between the pair
+            mid = 0.5 * (pl + branches[o][1][trees[o].query(pl)[1]])
+            tiles += lay_course(mid, k, k // 2, width, length, "D", True)
+            covered |= {e, o}
+    for e, (k, pl) in enumerate(branches):
+        if e not in covered:
+            tiles += lay_course(pl, k, k, length, width, "A", False)
     return tiles
 
 

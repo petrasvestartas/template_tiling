@@ -81,7 +81,8 @@ def rect(hx, hy):
 def s16_hypar():
     from stereotomy.flat_tiles import ConformalChart, cut_at_outline, herringbone, lay
 
-    srf = grid(lambda x, y: 0.75 + 0.20 * (x * x - y * y), -1.9, 1.9, -1.9, 1.9)
+    # a herringbone runs both ways, so it needs a conformal chart: its joints open by up to 11 % where the hypar stretches
+    srf = grid(lambda x, y: 0.75 + 0.20 * (x * x - y * y), -1.6, 1.6, -1.6, 1.6)
     chart = ConformalChart(srf, plan=rect(1.4 + L, 1.4 + L))
     tiles = lay(chart, herringbone(chart, L, WD, J), T)
     solids = cut_at_outline(tiles, rect(1.4, 1.4))
@@ -181,8 +182,6 @@ def s16_rings():
                for k, p in enumerate(lat)]
     tiles = along_courses(courses, lambda c: (c - centre) / np.linalg.norm(c - centre), L, WD, J, T, (radius, 0.0))
     solids = cut_at_outline(tiles, None, [floor_plane()])
-    for s in solids:
-        s["cut"] = s["cut"] or s["kind"] == "H"
     return groups_of(solids), len(solids), ([-2.4, -2.4, 0.0], [2.4, 2.4, 1.8]), -40.0, 30.0
 
 
@@ -250,10 +249,12 @@ def s17_stack45():
 
 
 def s17_hypar_lines():
-    from stereotomy.flat_tiles import ConformalChart, cut_at_outline, lay, running_bond
+    from stereotomy.flat_tiles import OffsetChart, cut_at_outline, lay, running_bond
 
-    chart = ConformalChart(grid(lambda x, y: 0.75 + 0.20 * (x * x - y * y), -1.9, 1.9, -1.9, 1.9), plan=rect(1.4 + L, 1.4 + L))
-    tiles = lay(chart, running_bond(chart, L, WD, J, angle=np.pi / 4), T)
+    # rows offset from the straight line x = y of the hypar, so the courses start along its rulings
+    d = np.linspace(-2.2, 2.2, 881) / np.sqrt(2.0)
+    chart = OffsetChart(lambda x, y: 0.75 + 0.20 * (x * x - y * y), np.column_stack([d, d]), 2.1)
+    tiles = lay(chart, running_bond(chart, L, WD, J), T)
     solids = cut_at_outline(tiles, rect(1.4, 1.4))
     return groups_of(solids), len(solids), ([-1.45, -1.45, 0.3], [1.45, 1.45, 1.2]), -40.0, 38.0
 
