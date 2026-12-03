@@ -17,8 +17,8 @@ Rippmann and Block, Computational Tessellation of Freeform, Cut-Stone Vaults, Ne
 Here the course curves are the level sets of one scalar field phi on the thrust surface, built from distance fields as
 the MADA tile courses are (tools/tiling/mada/signed_distance.py): the heat-method geodesic distance to the supports,
 its gradient smoothed and turned square to the free edges within EDGE metres of them (a second distance field, to
-the edge arches and openings, where the force runs along the edge), divided by the course height (80 cm at the
-supports, 40 cm at the farthest point) and integrated by least squares (a Poisson equation, phi = 0 on the supports).
+the edge arches and openings, where the force runs along the edge), divided by the course height (70 cm at the
+supports, 40 cm at the farthest point, lower where the stones are thicker so that they weigh the same) and integrated by least squares (a Poisson equation, phi = 0 on the supports).
 So the courses are offsets of the supports, ring-shaped around the internal touchdown, meeting at ridges where two
 supports are equally far, and square to every open edge, as in the course drawing of the built vault (DETAIL 2016,
 Fig. 10b), which was drawn partly by hand. FIELD = "distance" leaves out the turn at the free edges; FIELD = "force"
@@ -28,6 +28,11 @@ are divided along phi = k + 0.5.
 The script prints the counts, sizes and weights of both sets of blocks and the share of joint length that runs across
 the force (a bed joint, within 30 degrees of square to it: the sliding limit for a friction coefficient of 0.6), with
 it (a head joint, within 30 degrees) or in between, and the same for the stones as built against the new courses.
+It then measures the new pattern against the stones as built in plan, centimetre by centimetre: how far every joint
+lies from the closest joint of the other pattern, and the share within 5 and 10 cm, for all joints and for the bed
+joints alone. The rules alone reach about 60 % of the bed joint length within 10 cm (a pattern placed at random reaches
+48 %): the courses of the built vault keep their own phase in every leg and are denser around the internal support,
+decisions of the hand-drawn patches that no global parameter reproduces.
 The viewer shows, from above as in the figures, the course stripes, the new voussoirs and the stones as built.
 
     pip install compas compas_dem compas_tna compas_viewer scipy potpourri3d
@@ -48,11 +53,12 @@ from scipy.sparse.linalg import spsolve
 from scipy.spatial import cKDTree
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-HEIGHT = 0.80, 0.40                                   # course height at the supports and at the top, m
+HEIGHT = 0.70, 0.40                                   # course height at the supports and at the top, m
 WIDTH = 0.50                                          # voussoir length along a course, m
 SUBDIVIDE = 3                                         # 1-to-4 splits of the thrust network triangles
 FIELD = "edges"                                       # courses: "distance" offsets, "edges" (distance, square to free edges), "force"
 EDGE = 0.6                                            # m, band along the free edges where the courses turn square to them
+WEIGHT = 1.0                                          # 0 - 1, courses lower where the stones are thicker (1: equal weight)
 SPREAD = 0.15                                         # m, smoothing length of the distance gradient
 SMOOTH = 3                                            # averaging passes of the force tensors over the network
 STAGGER = 200                                         # iterations of the bond optimisation
@@ -177,6 +183,9 @@ direction /= np.linalg.norm(direction, axis=1)[:, None] + 1e-12
 if FIELD in ("force", "edges"):
     level = np.clip(geodesic[F].mean(1) / farthest, 0, 1)
     height = HEIGHT[0] + (HEIGHT[1] - HEIGHT[0]) * level
+    zb_, zt_ = stone(((A + B + C) / 3)[:, :2])
+    thick = np.clip((zt_ - zb_) * np.abs(normal[:, 2]), 0.04, 0.4)
+    height = height * (np.median(thick) / thick) ** WEIGHT
     W = diags(np.repeat(area, 3))
     L = (G.T @ W @ G).tocsr()
     rhs = G.T @ W @ (direction / height[:, None]).ravel()
@@ -483,6 +492,30 @@ for name, count, weight, segments in (("new", len(blocks), mass, new_edges), ("a
 bed_, head_, rest_ = joints(built_edges, course_direction, np.ones(len(F), bool))
 print(f"   the stones as built against the new courses: {100 * bed_:.0f} % of their joint length runs with the courses, "
       f"{100 * head_:.0f} % across them, {100 * rest_:.0f} % in between")
+
+# the pattern measured against the stones as built, in plan: both joint networks sampled every centimetre (as pixels of
+# 1 cm), every sample's distance to the closest joint of the other network, away from the outline (8 cm), for all joints
+# and for the bed joints (across the force) alone. Courses of 40 - 80 cm put at random give about a third within 10 cm.
+rim_tree = cKDTree(V[rim, :2])
+
+
+def samples(segments, bed_only):
+    a, b = np.array([s_[0] for s_ in segments]), np.array([s_[1] for s_ in segments])
+    _, t = triangle_tree.query(0.5 * (a + b))
+    d = b - a
+    across = np.abs(np.einsum("ij,ij->i", d, flow[t])) < np.cos(np.radians(45)) * np.linalg.norm(d, axis=1)
+    out = [p_[:2] + s_ * (q_[:2] - p_[:2]) for p_, q_, keep in zip(a, b, across | (not bed_only))
+           if keep for s_ in np.linspace(0, 1, max(2, int(np.linalg.norm(q_[:2] - p_[:2]) / 0.01)))]
+    out = np.array(out)
+    return out[rim_tree.query(out)[0] > 0.08]
+
+
+for kind, bed_only in (("all joints", False), ("bed joints", True)):
+    new_, built_ = samples(new_edges, bed_only), samples(built_edges, bed_only)
+    to_built, to_new = cKDTree(built_).query(new_)[0], cKDTree(new_).query(built_)[0]
+    print(f"   {kind}: new to built {100 * to_built.mean():.1f} cm on average, {100 * np.mean(to_built < 0.05):.0f} / "
+          f"{100 * np.mean(to_built < 0.10):.0f} % within 5 / 10 cm; built to new {100 * to_new.mean():.1f} cm, "
+          f"{100 * np.mean(to_new < 0.05):.0f} / {100 * np.mean(to_new < 0.10):.0f} %")
 
 # viewer, from above with the leg at the bottom as in the papers' figures: the course stripes (the bed joints phi = k
 # on the thrust surface), the new voussoirs (courses in two alternating greys) and the stones as built
