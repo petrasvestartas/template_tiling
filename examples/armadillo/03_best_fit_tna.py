@@ -217,7 +217,7 @@ if SHOW:
     dual = force.transformed(to_side * Scale.from_factors([size, size, size]))
 
     viewer = Viewer()
-    width = box.xsize + 1.5 + dual.aabb().xsize                # the vault and the force diagram side by side
+    width = box.xsize + 1.5 + dual.aabb().xsize + 2.0          # the vault and the force diagram side by side, room for the legend
     middle = [box.xmin + width / 2, box.ymin + box.ysize / 2, 1.0]
     viewer.renderer.camera.target = middle
     viewer.renderer.camera.position = [middle[0], middle[1] - 0.95 * width, 0.75 * width]
@@ -229,15 +229,10 @@ if SHOW:
     for (u_, v_), (a_, b_), color in zip(edges, force.ordered_edges(form), colors):
         thrust.add(Line(*form.edge_coordinates((u_, v_))), linecolor=color, linewidth=2)
         diagram.add(Line(*dual.edge_coordinates((a_, b_))), linecolor=color)
-    tags = viewer.scene.add_group(name="reactions")
-    for name, group_ in groups.items():
-        offset = S[group_].mean(0) - center
-        x_, y_ = S[group_].mean(0) + 2.0 * offset / np.linalg.norm(offset)
-        tags.add(Tag(f"{name} {reaction[group_, 2].sum():.1f} kN", [x_, y_, 0.0 if name != "D" else 5.0]))
     legend = viewer.scene.add_group(name=f"legend {low:.2f} - {high:.2f} kN")
     x0, y0, width = box.xmax + 1.5, box.ymin - 0.8, 0.6 * box.xsize
     for i in range(20):
         legend.add(Line([x0 + width * i / 20, y0, 0.0], [x0 + width * (i + 1) / 20, y0, 0.0]), linecolor=ramp(i / 19), linewidth=8)
-    legend.add(Tag(f"{low:.2f} kN", [x0 - 1.6, y0, 0.0]))
+    legend.add(Tag(f"{low:.2f} kN", [x0 - 2.6, y0, 0.0]))
     legend.add(Tag(f"{high:.2f} kN", [x0 + width + 0.1, y0, 0.0]))
     viewer.show()
