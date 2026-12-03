@@ -257,25 +257,114 @@ def build_slide10() -> None:
 
 
 # ============================================================================
+# GIF 20: flat-tile parameter sweep (course angle, bond, vault)
+# ============================================================================
+def sail_chart(a=1.6, b=1.4, h=1.1):
+    from stereotomy.flat_tiles import CourseChart
+
+    r = (a * a + b * b + h * h) / (2.0 * h)
+    return CourseChart(grid(lambda x, y: h - r + np.sqrt(np.maximum(r * r - x * x - y * y, 0.0)), -2.05, 2.05, -1.85, 1.85))
+
+
+G20_ANGLES = [0.0, 18.0, 36.0, 54.0, 72.0, 90.0]
+G20_BONDS = ["Half bond", "Third bond", "Stack bond", "Grammar A A ½", "Herringbone 45°", "Herringbone 0°"]
+G20_VAULTS = ["s16_sail", "s16_barrel", "s16_groin", "s16_hypar", "s16_two_layers", "s16_rings"]
+G20_VAULT_NAMES = ["Sail vault", "Barrel vault", "Groin vault", "Hypar saddle", "Two crossed layers", "Dome in rings"]
+
+
+def g20_angle(i: str):
+    from stereotomy.flat_tiles import cut_at_outline, lay, running_bond
+
+    chart = sail_chart()
+    tiles = lay(chart, running_bond(chart, L, WD, J, angle=np.radians(G20_ANGLES[int(i)])), T)
+    solids = cut_at_outline(tiles, rect(1.6, 1.4), [floor_plane()])
+    return groups_of(solids), len(solids), ([-1.65, -1.45, 0.0], [1.65, 1.45, 1.15]), -42.0, 34.0
+
+
+def g20_bond(i: str):
+    from stereotomy.flat_tiles import CourseChart, cut_at_outline, herringbone, lay, running_bond
+
+    k = int(i)
+    chart = CourseChart(barrel_grid(2.555, 0.83, 2.86))
+    p = L + J
+    if k == 0:
+        units = running_bond(chart, L, WD, J)
+    elif k == 1:
+        units = running_bond(chart, L, WD, J, stagger=(0.0, p / 3.0, 2.0 * p / 3.0))
+    elif k == 2:
+        units = running_bond(chart, L, WD, J, stagger=(0.0,))
+    elif k == 3:
+        units = running_bond(chart, L, WD, J, pattern=[((None, "A"), (None, "A"), (0.5 * (L - J), "B"))],
+                             stagger=(0.0, 0.5 * p, 0.25 * p))
+    else:
+        units = herringbone(chart, L, WD, J, angle=np.radians(45.0 if k == 4 else 0.0))
+    solids = cut_at_outline(lay(chart, units, T), rect(5.0, 1.43), [floor_plane()])
+    key = (lambda s: 0 if s["kind"] == "A" else 1) if k >= 3 else (lambda s: s["course"] % 2)
+    return groups_of(solids, key=key), len(solids), ([-1.35, -1.5, 0.0], [1.35, 1.5, 0.9]), -32.0, 30.0
+
+
+def g20_vault(i: str):
+    return globals()[G20_VAULTS[int(i)]]()
+
+
+def build_gif20() -> None:
+    jobs = [f"{fn}:{i}" for i in range(6) for fn in ("g20_angle", "g20_bond", "g20_vault")]
+    render_all(jobs, size=(1440, 1530))
+    width, height = 2560, 1440
+    f_title, f_col, f_sub, f_leg = font(38, True), font(28, True), font(20, True), font(22, False)
+    cols = ["a) Course angle on a sail vault", "b) Bond on a barrel vault", "c) Vault"]
+    pngs = [[os.path.join(WORK, f"{fn}_{i}.png") for i in range(6)] for fn in ("g20_angle", "g20_bond", "g20_vault")]
+    boxes = G.column_crop_boxes(pngs)
+    cw = (width - 96 - 56) // 3
+    img_h = G.fit_height(boxes, cw, 1140)
+    frames = []
+    for f in range(6):
+        cv = Image.new("RGB", (width, height), (255, 255, 255))
+        dr = ImageDraw.Draw(cv)
+        dr.text((48, 22), "Flat tiles 140 × 65 × 20 mm, 6 mm joints: laid past the outline, cut exactly at it",
+                fill=G.RGB_TEXT_BLUE, font=f_title)
+        tag = f"angle {G20_ANGLES[f]:.0f}°  |  {G20_BONDS[f]}  |  {G20_VAULT_NAMES[f]}"
+        G.draw_progress_pill(dr, 48, 82, 480, f, 6, tag, f_sub)
+        dr.line([(48, 142), (width - 48, 142)], fill=G.RGB_RULE_BLUE, width=3)
+        for c in range(3):
+            x0 = 48 + c * (cw + 28)
+            dr.text((x0 + 6, 158), cols[c], fill=G.RGB_TEXT_BLUE, font=f_col)
+            meta = json.load(open(pngs[c][f].replace(".png", ".json")))
+            G.paste_fit(cv, meta["png"], boxes[c], (x0, 200, cw, img_h))
+            label = [f"angle {G20_ANGLES[f]:.0f}°", G20_BONDS[f], G20_VAULT_NAMES[f]][c]
+            dr.text((x0 + 6, 200 + img_h + 16), f"{label}  |  {meta['n']:,} tiles, {meta['cut']:,} cut at the outline",
+                    fill=G.RGB_TEXT_BLUE, font=f_sub)
+        G.draw_legend_row(dr, [(G.RGB_A, "Whole tile, course A"), (G.RGB_B, "Whole tile, course B"),
+                               (G.RGB_CUT, "Tile cut at the outline, a groin or a closer"), (G.RGB_MONO, "First layer")],
+                          48, 200 + img_h + 62, f_leg)
+        frames.append(cv.crop((0, 0, width, 200 + img_h + 104)))
+    G.save_clean_gif(frames, os.path.join(G.OUT_CATALAN, "20_gif_cpp_stereotomy_params.gif"), duration_ms=1150,
+                     blend_y=(196, 200 + img_h + 4))
+
+
+# ============================================================================
 # Rendering and composition
 # ============================================================================
-def render_panel(name: str, w: int = 2380, h: int = 1860) -> None:
-    groups, n, bbox, az, el = globals()[name]()
+def render_panel(job: str, w: int = 2380, h: int = 1860) -> None:
+    name, _, arg = job.partition(":")
+    groups, n, bbox, az, el = globals()[name](arg) if arg else globals()[name]()
+    name = f"{name}_{arg}" if arg else name
     pos, tgt = G.fit_camera_ortho_fixed(bbox[0], bbox[1], az, el, w, h, margin=0.92)
     vw = G.make_ortho_viewer(pos, tgt)
     for meshes, rgb in groups:
         G.add_sharp_bricks(vw, meshes, rgb, linewidth=1.6)
     png = os.path.join(WORK, f"{name}.png")
+    n_cut = sum(len(group) for group, rgb in groups if rgb == G.RGB_CUT)
     with open(os.path.join(WORK, f"{name}.json"), "w") as fh:
-        json.dump({"png": png, "n": n}, fh)
+        json.dump({"png": png, "n": n, "cut": n_cut}, fh)
     G.grab_fbo(vw, png, w, h)
 
 
-def render_all(names: list[str]) -> None:
+def render_all(names: list[str], size: tuple[int, int] = (2380, 1860)) -> None:
     from concurrent.futures import ThreadPoolExecutor
 
     def one(name: str) -> None:
-        subprocess.check_call([sys.executable, os.path.abspath(__file__), "--panel", name])
+        subprocess.check_call([sys.executable, os.path.abspath(__file__), "--panel", name, "--size", f"{size[0]}x{size[1]}"])
 
     with ThreadPoolExecutor(max_workers=3) as ex:
         list(ex.map(one, names))
@@ -323,15 +412,18 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--slide", default="")
     ap.add_argument("--panel", default="")
-    ap.add_argument("--compose-only", action="store_true")
+    ap.add_argument("--size", default="2380x1860")
     args = ap.parse_args()
     if args.panel:
-        render_panel(args.panel)
+        w, h = (int(v) for v in args.size.split("x"))
+        render_panel(args.panel, w, h)
         return
     if args.slide == "16":
         build_slide16()
     if args.slide == "10":
         build_slide10()
+    if args.slide == "20":
+        build_gif20()
 
 
 if __name__ == "__main__":
