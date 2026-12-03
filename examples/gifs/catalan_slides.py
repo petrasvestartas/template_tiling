@@ -257,6 +257,69 @@ def build_slide10() -> None:
 
 
 # ============================================================================
+# Slide 17: the three tile panels of the state of the art, redone in flat tiles (the block panels stay)
+# ============================================================================
+def s17_stack45():
+    from stereotomy.flat_tiles import cut_at_outline, lay, running_bond
+
+    chart = sail_chart()
+    tiles = lay(chart, running_bond(chart, L, WD, J, stagger=(0.0,), angle=np.pi / 4), T)
+    solids = cut_at_outline(tiles, rect(1.6, 1.4), [floor_plane()])
+    return groups_of(solids), len(solids), ([-1.65, -1.45, 0.0], [1.65, 1.45, 1.15]), -42.0, 34.0
+
+
+def s17_hypar_lines():
+    from stereotomy.flat_tiles import CourseChart, cut_at_outline, lay, running_bond
+
+    chart = CourseChart(grid(lambda x, y: 0.75 + 0.20 * (x * x - y * y), -1.9, 1.9, -1.9, 1.9))
+    tiles = lay(chart, running_bond(chart, L, WD, J, angle=np.pi / 4), T)
+    solids = cut_at_outline(tiles, rect(1.4, 1.4))
+    return groups_of(solids), len(solids), ([-1.45, -1.45, 0.3], [1.45, 1.45, 1.2]), -40.0, 38.0
+
+
+def s17_elliptic():
+    from stereotomy.flat_tiles import CourseChart, cut_at_outline, lay, running_bond
+
+    chart = CourseChart(grid(lambda x, y: 1.0 - 0.16 * x * x - 0.42 * y * y, -2.3, 2.3, -1.75, 1.75))
+    tiles = lay(chart, running_bond(chart, L, WD, J), T)
+    solids = cut_at_outline(tiles, rect(2.0, 1.45), [floor_plane()])
+    return groups_of(solids), len(solids), ([-2.05, -1.5, 0.0], [2.05, 1.5, 1.05]), -38.0, 32.0
+
+
+SLIDE17 = [
+    (2, "s17_stack45", "3. Sail Vault — Stack Bond at 45° ({n} tiles)"),
+    (4, "s17_hypar_lines", "5. Hypar — Courses Along Its Straight Lines ({n} tiles)"),
+    (5, "s17_elliptic", "6. Elliptic Dome — Long-Axis Courses ({n} tiles)"),
+]
+
+
+def build_slide17() -> None:
+    render_all([name for _, name, _ in SLIDE17])
+    src = os.environ.get("SLIDE17_SRC", os.path.join(G.OUT_CATALAN, "17_sota_curved_tiling.jpg"))
+    cv = Image.open(src).convert("RGB")
+    dr = ImageDraw.Draw(cv)
+    rows = [(53, 100, 112, 1060), (1084, 1131, 1143, 2070)]
+    for k, name, title in SLIDE17:
+        meta = json.load(open(os.path.join(WORK, f"{name}.json")))
+        x0, x1 = COLS[k % 3]
+        ty, ry, iy0, iy1 = rows[k // 3]
+        dr.rectangle((x0 - 4, ty - 40, x1 + 40, iy1), fill=(255, 255, 255))
+        dr.text((x0 + 4, ty - 15), title.format(n=f"{meta['n']:,}"), fill=G.RGB_TEXT_BLUE, font=font(42, True))
+        dr.line([(x0, ry), (x1, ry)], fill=G.RGB_RULE_BLUE, width=3)
+        box = G.column_crop_boxes([[meta["png"]]], pad=6)[0]
+        G.paste_fit(cv, meta["png"], box, (x0, iy0 + 20, x1 - x0, iy1 - iy0 - 40))
+    dr.rectangle((0, 2090, W, H), fill=(255, 255, 255))
+    f_leg = font(30, False)
+    cx = 80
+    for rgb, txt in (((220, 209, 189), "Stone course A"), ((194, 181, 162), "Stone course B"), (G.RGB_A, "Tile or cell, course A"),
+                     (G.RGB_B, "Tile or cell, course B"), (G.RGB_CUT, "Tile cut at the outline, Voronoi row B")):
+        dr.rectangle((cx, 2106, cx + 30, 2136), fill=rgb, outline=(36, 26, 20), width=2)
+        dr.text((cx + 42, 2100), txt, fill=G.RGB_TEXT_BLUE, font=f_leg)
+        cx += int(dr.textlength(txt, font=f_leg)) + 100
+    cv.save(os.path.join(G.OUT_CATALAN, "17_sota_curved_tiling.jpg"), quality=92)
+
+
+# ============================================================================
 # GIF 20: flat-tile parameter sweep (course angle, bond, vault)
 # ============================================================================
 def sail_chart(a=1.6, b=1.4, h=1.1):
@@ -422,6 +485,8 @@ def main() -> None:
         build_slide16()
     if args.slide == "10":
         build_slide10()
+    if args.slide == "17":
+        build_slide17()
     if args.slide == "20":
         build_gif20()
 
