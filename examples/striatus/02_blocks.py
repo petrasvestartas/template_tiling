@@ -1,0 +1,111 @@
+"""Step 2 of the Striatus bridge: the deck blocks rebuilt from the thrust network of step 1.
+
+Bhooshan et al. 2022 cut the deck into blocks on the form-found surface: each block is a patch of faces of the design
+mesh, thickened along the surface normals to its extrados and intrados, its side faces running along the normals so
+that the joints stand perpendicular to the thrust (stereotomy, Figs. 5 and 6). This script does the same on the thrust
+network of step 1: the 16 deck pieces of the model as built (64 faces each, data["blocks"]), thickened by the deck's
+depth as built (data["depth"], top to bottom of the blocks), and the same blocks cut from the deck's middle surface as
+built for comparison. The joints follow the normals and are not planarised, unlike the printed blocks.
+It prints how far the rebuilt blocks are from the blocks as built and whether the thrust network stays inside them.
+
+    pip install compas compas_tna compas_viewer
+    python 02_blocks.py
+"""
+import os
+
+import numpy as np
+from compas.colors import Color
+from compas.datastructures import Mesh
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+SHOW_BLOCKS = globals().get("SHOW", True)
+SHOW = False
+exec(open(os.path.join(HERE, "01_tna_form_finding.py")).read())  # leaves form, force, data, built, scale, edges
+
+faces = data["faces"]
+depth = np.array(data["depth"])
+
+# 1. the thrust surface: step 1's thrust network, its support corners at their height as built
+thrust = built.copy()
+for vertex in form.vertices():
+    thrust[vertex] = form.vertex_coordinates(vertex)
+
+
+def normals(points):
+    """Unit vertex normals of the deck surface through these points."""
+    surface = Mesh.from_vertices_and_faces(points.tolist(), faces)
+    return np.array([surface.vertex_normal(vertex) for vertex in surface.vertices()])
+
+
+# 2. extrados and intrados: the surface moved half the depth up and down along its normals
+def envelope(points):
+    n = normals(points)
+    return points + 0.5 * depth[:, None] * n, points - 0.5 * depth[:, None] * n
+
+
+def block(top, bottom, patch):
+    """One closed block: extrados and intrados of a patch of faces, side faces along the normals on its outline.
+    Returns the block and its outline on the extrados and the intrados, as pairs of points."""
+    used = sorted({vertex for face in patch for vertex in faces[face]})
+    index = {vertex: i for i, vertex in enumerate(used)}
+    count = len(used)
+    vertices = [top[v].tolist() for v in used] + [bottom[v].tolist() for v in used]
+    polygons = [[index[v] for v in faces[face]] for face in patch]
+    polygons += [[count + index[v] for v in reversed(faces[face])] for face in patch]
+    halfedges = {(a, b) for face in patch for a, b in zip(faces[face], faces[face][1:] + faces[face][:1])}
+    outline = []
+    for a, b in halfedges:
+        if (b, a) not in halfedges:  # on the outline of the patch: a joint with the next block or a free edge
+            polygons.append([index[b], index[a], count + index[a], count + index[b]])
+            outline += [(top[a], top[b]), (bottom[a], bottom[b])]
+    return Mesh.from_vertices_and_faces(vertices, polygons), outline
+
+
+top, bottom = envelope(thrust)
+built_top, built_bottom = envelope(built)
+rebuilt = [block(top, bottom, patch) for patch in data["blocks"]]
+as_built = [block(built_top, built_bottom, patch) for patch in data["blocks"]]
+
+# 3. checks: distance of every rebuilt block corner to the block as built, the thrust inside the blocks as built
+gap = np.linalg.norm(np.vstack([top - built_top, bottom - built_bottom]), axis=1)
+offset = np.abs(np.einsum("ij,ij->i", thrust - built, normals(built)))
+inside = offset <= 0.5 * depth + 1e-9
+interior = [v for v in range(len(built)) if v not in set(data["supports"])]
+print(f"2. blocks: {len(rebuilt)} deck blocks, {sum(m.number_of_faces() for m, _ in rebuilt)} faces")
+print(f"   rebuilt from the thrust network: {np.sqrt(np.mean(gap ** 2)):.3f} m RMS ({gap.max():.2f} m at most) from the blocks as built")
+print(f"   thrust network inside the deck as built at {100 * inside[interior].mean():.0f} % of its nodes")
+
+# viewer: the blocks as built above, the blocks rebuilt from the thrust network below, with the thrust network
+# coloured by its horizontal force
+if SHOW_BLOCKS:
+    from compas.geometry import Line
+    from compas.geometry import Translation
+    from compas_viewer import Viewer
+
+    force_edges = list(force.ordered_edges(form))
+    forces = [scale * force.edge_length(edge) for edge in force_edges]
+    low, high = min(forces), np.percentile(forces, 99)
+
+    def ramp(i):
+        i = min(1.0, i)
+        return Color.from_i(i).darkened(30 * max(0.0, 1.0 - abs(i - 0.75) / 0.2))
+
+    box = form.aabb()
+    shift = Translation.from_vector([0, 0, -(box.zsize + 2.0)])  # the rebuilt blocks under the blocks as built
+    viewer = Viewer()
+    viewer.config.renderer.show_grid = False
+    middle = [box.xmin + box.xsize / 2, box.ymin + box.ysize / 2, box.zmin - 1.0]
+    viewer.renderer.camera.target = middle
+    viewer.renderer.camera.position = [middle[0] + 0.3 * box.xsize, middle[1] - 1.05 * box.xsize, middle[2] + 0.6 * box.xsize]
+    above = viewer.scene.add_group(name="blocks as built")
+    below = viewer.scene.add_group(name="blocks from the thrust network")
+
+    for group, blocks, move in ((above, as_built, Translation()), (below, rebuilt, shift)):
+        for mesh, outline in blocks:
+            group.add(mesh.transformed(move), facecolor=Color.grey().lightened(70), show_lines=False, opacity=0.6)
+            for a, b in outline:
+                group.add(Line(a, b).transformed(move), linecolor=Color.grey().darkened(40), linewidth=2)
+    for (u, v), h in zip(edges, forces):
+        a, b = form.edge_coordinates((u, v))
+        below.add(Line(a, b).transformed(shift), linecolor=ramp((h - low) / (high - low)), linewidth=2)
+    viewer.show()

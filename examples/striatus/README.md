@@ -9,11 +9,13 @@ compas_viewer at the end, nothing written to disk. `compas`, `compas_tna` and `c
 pip install compas compas_tna compas_viewer
 cd examples/striatus
 python 01_tna_form_finding.py        # the Striatus deck's thrust network and its force diagram
+python 02_blocks.py                  # the deck blocks rebuilt from the thrust network
 ```
 
 | example | takes | leaves | what it shows |
 |---|---|---|---|
 | `01_tna_form_finding.py` | `data/templates/striatus/striatus_form_diagram.json` | `form`, `force`, `data` | the deck plan as built (1173 nodes, 1024 quads, 45 supports at the five arm ends), the dual force diagram, `horizontal_nodal` with the form diagram allowed to move a little (alpha 95), `vertical_from_q` at the force scale fitted to the deck as built. Shown: the as-built deck in grey, the thrust network, the form diagram in plan and the force diagram beside it, every edge coloured by its horizontal force (blue low, red high) |
+| `02_blocks.py` | step 1's `form`, `data["blocks"]`, `data["depth"]` | 16 closed block meshes | the 16 deck blocks cut from the thrust network as in Bhooshan et al. 2022: each a patch of 64 faces, thickened by the deck's depth along the surface normals, joints along the normals (not planarised). Shown: the same blocks cut from the deck as built above, the blocks from the thrust network below with the network coloured by force |
 
 ## The data
 
@@ -26,6 +28,8 @@ halfway down to their bottom quads, subdivided once.
 - `balustrade_loads`: per node on the open edges, in kN: the 128 balustrade pieces (12.5 m³) at 15 kN/m³, each spread on
   its two nearest edge nodes. The balustrade arches lean on the deck and add their weight to it (Dell'Endice et al. 2023).
 - `supports`: the 45 nodes on the five arm ends that rest on the steel footings.
+- `depth`: per node, the deck's depth as built, top to bottom of the blocks (0.17 m mean, 0.26 m at most).
+- `blocks`: the 16 deck pieces of the model as built, each a list of 64 faces.
 - `density`: 15 kN/m³, 2400 kg/m³ concrete at about 60 % solid (Dell'Endice et al. 2023, §2.4.1).
 
 Self-weight 84 kN for the deck and 187 kN for the balustrades, 27 t in all (the papers give about 25 t).
@@ -36,7 +40,9 @@ Run the script and compare: the largest angle between a form edge and its force 
 0.21 m at most from the plan as built; the thrust network stays 0.11 m RMS (0.30 m at most) from the deck's middle
 surface, the crown 1.49 m against 1.53 m as built. The quad form diagram is not in horizontal equilibrium as built (a
 quad mesh has fewer free force densities than equations), so the form diagram has to move a little; held fixed, the
-best fit is 0.14 m RMS with 5° between form and force edges.
+best fit is 0.14 m RMS with 5° between form and force edges. The blocks rebuilt from the thrust network are 0.135 m RMS
+(0.36 m at most) from the same blocks cut from the deck as built; the thrust network stays inside the deck as built at
+55 % of its nodes, since its 0.11 m RMS is more than half the 0.17 m depth.
 
 ## References
 
