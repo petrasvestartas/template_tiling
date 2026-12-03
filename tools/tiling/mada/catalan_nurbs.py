@@ -15,6 +15,8 @@ and tiled in multiple staggered/cross-laminated layers with exact 3D GJK polyhed
   8. helicoidal_stair     - Guastavino Helicoidal Vaulted Staircase (Ochsendorf 2010, Union Club; 3D overhanging NURBS)
   9. funicular_pavilion   - Free-Form 3-Leg Funicular Tile Pavilion with Oculus (Davis/Block 2012 & Lopez Lopez 2013-14)
 """
+from contextlib import contextmanager
+
 import numpy as np
 from scipy.spatial import cKDTree
 
@@ -165,6 +167,18 @@ def _tile_patch_layers(
 FLAT_L, FLAT_W, FLAT_T, FLAT_J, FLAT_BED = 0.280, 0.140, 0.015, 0.007, 0.011
 
 
+@contextmanager
+def _tile_size(length, width, thickness, joint, bed):
+    """The flat tiles of one vault at its own published size (tile, joint and bed), the default size after it."""
+    global FLAT_L, FLAT_W, FLAT_T, FLAT_J, FLAT_BED
+    default = (FLAT_L, FLAT_W, FLAT_T, FLAT_J, FLAT_BED)
+    FLAT_L, FLAT_W, FLAT_T, FLAT_J, FLAT_BED = length, width, thickness, joint, bed
+    try:
+        yield
+    finally:
+        FLAT_L, FLAT_W, FLAT_T, FLAT_J, FLAT_BED = default
+
+
 def _flat_h(lid):
     """Height of layer lid's bottom face above the surface."""
     return (lid - 1) * (FLAT_T + FLAT_BED)
@@ -270,7 +284,8 @@ def _flat_cpp_tile(piece):
 def _flat_course_layer(surf, UV, F, phi, trim, planes, lid, shift=0.0, plan=None, even=False, below=()):
     """Layer lid of flat tiles along the iso-courses of phi (one course every W + J) on the mesh (UV, F) of the
     surface, cut at the plan outline and the planes. With ``even`` phi need not be a distance: each course is put at
-    the first level that keeps it W + J from the course before it everywhere inside the trim. A tile that comes
+    the first level that keeps it W + J from the course before it everywhere inside the trim, widened by how far a
+    flat tile strays from the sharper of the two courses where they bend inside the surface. A tile that comes
     within a bed's half of a solid ``below`` (the layer under it, where the surface bends sharply) is lifted clear."""
     from stereotomy.flat_tiles import along_courses
 
@@ -307,11 +322,33 @@ def _flat_course_layer(surf, UV, F, phi, trim, planes, lid, shift=0.0, plan=None
             uv = UV[tree.query(P)[1]]
             return P, P[shapely.contains_xy(trim["poly_uv"].buffer(0.02), uv[:, 0], uv[:, 1])]
 
+        def sagitta(branches):
+            # how far a flat tile strays sideways from a course that bends inside the surface: the in-surface deviation
+            # of the course's middle from the chord of one tile length, at its sharpest bend inside the trim
+            worst = 0.0
+            for br in branches:
+                P = dense([br])[0]
+                k = int(round(0.5 * FLAT_L / 0.01))
+                if len(P) <= 2 * k:
+                    continue
+                if trim is not None:
+                    uv = UV[tree.query(P)[1]]
+                    keep = shapely.contains_xy(trim["poly_uv"].buffer(0.02), uv[:, 0], uv[:, 1])[k:-k]
+                else:
+                    keep = np.ones(len(P) - 2 * k, dtype=bool)
+                d = P[k:-k] - 0.5 * (P[:-2 * k] + P[2 * k:])
+                n = N[tree.query(P[k:-k])[1]]
+                d = d - np.sum(d * n, axis=1)[:, None] * n
+                if keep.any():
+                    worst = max(worst, float(np.linalg.norm(d[keep], axis=1).max()))
+            return worst
+
         k0 = max(0, int(np.floor(phi.min() / pitch)))
         l0 = (k0 + 0.5 + off) * pitch
         courses = [(k0, br) for br in traced(l0)]
         for d in (1, -1):
             k, prev = k0, dense(traced(l0))[0]
+            prev_sag = sagitta(traced(l0))
             level = l0
             while phi.min() < level + d * pitch < phi.max():
                 step = d * pitch
@@ -320,7 +357,7 @@ def _flat_course_layer(surf, UV, F, phi, trim, planes, lid, shift=0.0, plan=None
                     if not branches:
                         break
                     inside = dense(branches)[1]
-                    if len(inside) == 0 or cKDTree(prev).query(inside)[0].min() >= pitch or abs(step) > 2.0 * pitch:
+                    if len(inside) == 0 or cKDTree(prev).query(inside)[0].min() >= pitch + max(prev_sag, sagitta(branches)) or abs(step) > 2.0 * pitch:
                         break
                     step += d * 0.002
                 if not branches:
@@ -329,6 +366,7 @@ def _flat_course_layer(surf, UV, F, phi, trim, planes, lid, shift=0.0, plan=None
                 k += d
                 courses += [(k, br) for br in branches]
                 prev = dense(branches)[0]
+                prev_sag = sagitta(branches)
     anchor = V.mean(axis=0) if trim is None else np.asarray(surf.eval_offset_points(np.asarray([trim["poly_uv"].representative_point().coords[0]]), float(h)))[0]
     tiles = along_courses(courses, lambda c: N[tree.query(c)[1]], FLAT_L, FLAT_W, FLAT_J, FLAT_T, anchor, shift=shift + 0.5 * off, layer=lid)
     if below:
@@ -338,7 +376,7 @@ def _flat_course_layer(surf, UV, F, phi, trim, planes, lid, shift=0.0, plan=None
         corners = np.array([[x, y, z] for x in (-0.5, 0.5) for y in (-0.5, 0.5) for z in (0.0, 1.0)])
         for tile in tiles:
             near = low_tree.query_ball_point(tile.centre, 0.4)
-            for _ in range(25):
+            for _ in range(50):
                 box = tile.centre + (tile.lift + corners[:, 2:] * FLAT_T) * tile.ez + corners[:, :1] * FLAT_L * tile.ex + corners[:, 1:2] * FLAT_W * tile.ey
                 box = np.ascontiguousarray(box)
                 if all(_mada_cpp.gjk_distance_3d(box, low[j]) >= 0.5 * FLAT_BED for j in near):
@@ -437,11 +475,12 @@ def build_barrel_lopez():
         [0.0, 1.0, 0.0, -0.5 * depth],
         [0.0, -1.0, 0.0, -0.5 * depth],
     ])
-    out = _flat_patch_layers(surf, outer_uv, [], src_fn, planes, h_uv=0.055, h_edge_uv=0.036)
+    with _tile_size(0.280, 0.140, 0.014, 0.008, 0.010):
+        out = _flat_patch_layers(surf, outer_uv, [], src_fn, planes, h_uv=0.055, h_edge_uv=0.036)
     return _pack_vault_result(
         "01_barrel_lopez",
         "Catalan Segmental Barrel Vault (Lopez Lopez et al. 2019)",
-        "Span 2.80 m, rise 0.28 m (1:10), depth 2.00 m | Rasilla 280x140x15 mm (2 layers)",
+        "Span 2.80 m, rise 0.28 m (1:10), depth 2.00 m | Rasilla 280x140x14 mm (2 layers)",
         [surf], [out["mesh"]], [out["field"]], out["layers"],
     )
 
@@ -479,11 +518,12 @@ def build_dome_ochsendorf():
         )
 
     planes = np.array([[0.0, 0.0, 1.0, 0.0]])
-    out = _flat_patch_layers(surf, outer_uv, [hole_uv], src_fn, planes, h_uv=0.036, h_edge_uv=0.024)
+    with _tile_size(0.305, 0.152, 0.020, 0.010, 0.013):
+        out = _flat_patch_layers(surf, outer_uv, [hole_uv], src_fn, planes, h_uv=0.036, h_edge_uv=0.024, even=True)
     return _pack_vault_result(
         "02_dome_ochsendorf",
         "Guastavino Spherical Dome with Oculus (Ochsendorf 2010)",
-        "Span 5.00 m, rise 1.45 m, oculus 1.00 m | Rasilla 280x140x15 mm (2 layers)",
+        "Span 5.00 m, rise 1.45 m, oculus 1.00 m | Guastavino 305x152x20 mm (6\"x12\", 2 layers)",
         [surf], [out["mesh"]], [out["field"]], out["layers"],
     )
 
@@ -672,11 +712,12 @@ def build_pendentive_dome():
         [0.0, 1.0, 0.0, -half],
         [0.0, -1.0, 0.0, -half],
     ])
-    out = _flat_patch_layers(surf, outer_uv, [hole_uv], src_fn, planes, h_uv=0.038, h_edge_uv=0.024)
+    with _tile_size(0.280, 0.140, 0.018, 0.010, 0.013):
+        out = _flat_patch_layers(surf, outer_uv, [hole_uv], src_fn, planes, h_uv=0.038, h_edge_uv=0.024)
     return _pack_vault_result(
         "04_pendentive_dome",
         "Guastavino Pendentive Dome on Square Bay (Ochsendorf 2010)",
-        "Bay 4.20 x 4.20 m, R = 3.05 m, crown 2.28 m w/ oculus | 280x140x15 mm hoop courses",
+        "Bay 4.20 x 4.20 m, R = 3.05 m, crown 2.28 m w/ oculus | 280x140x18 mm hoop courses",
         [surf], [out["mesh"]], [out["field"]], out["layers"],
     )
 
@@ -854,11 +895,12 @@ def build_gaudi_conoid():
         [0.0, 1.0, 0.0, -0.5 * Ly],
         [0.0, -1.0, 0.0, -0.5 * Ly],
     ])
-    out = _flat_patch_layers(surf, outer_uv, [], src_fn, planes, h_uv=0.034, h_edge_uv=0.024)
+    with _tile_size(0.280, 0.140, 0.014, 0.007, 0.010):
+        out = _flat_patch_layers(surf, outer_uv, [], src_fn, planes, h_uv=0.034, h_edge_uv=0.024)
     return _pack_vault_result(
         "07_gaudi_conoid",
         "Gaudi's Undulating Conoid Roof (Sagrada Familia Schools 1909)",
-        "Bay 5.60 x 3.40 m, sinusoidal conoid shell | Catalan Rasilla 280x140x15 mm (2 layers)",
+        "Bay 5.60 x 3.40 m, sinusoidal conoid shell | Catalan Rasilla 280x140x14 mm (2 layers)",
         [surf], [out["mesh"]], [out["field"]], out["layers"],
     )
 
@@ -902,7 +944,8 @@ def build_helicoidal_stair():
     ])[:1]
     # Note: u in [0, 1] outer_uv cleanly clips start (theta=0) and top landing edge (theta=270 deg)
     outer_uv = np.array([[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]])
-    flat = _flat_patch_layers(surf, outer_uv, [], src_fn, planes, h_uv=0.022, h_edge_uv=0.015, even=True)
+    with _tile_size(0.250, 0.125, 0.015, 0.007, 0.010):
+        flat = _flat_patch_layers(surf, outer_uv, [], src_fn, planes, h_uv=0.022, h_edge_uv=0.015, even=True)
 
     # Layer 3: Authentic Catalan stair steps above the 2-layer helical vault (Tarrago Fig. 23A & St. Paul's Fig. 7.1):
     # Each step has: (a) DEAD-HORIZONTAL masonry tread blocks, (b) DEAD-VERTICAL brick riser wall, and
@@ -1337,7 +1380,8 @@ def build_eth_2011_prototype():
         return solve_boundary_chain_field(V, F, [(s.eval_points(uv_sw), 1.0)], t_coef=8.0, eikonal_iters=2)
 
     planes = np.array([[0.0, 0.0, 1.0, 0.0]])
-    out = _flat_patch_layers(surf, outer_uv, [], src_fn, planes, h_uv=0.040, h_edge_uv=0.024, even=True)
+    with _tile_size(0.280, 0.140, 0.016, 0.007, 0.012):
+        out = _flat_patch_layers(surf, outer_uv, [], src_fn, planes, h_uv=0.040, h_edge_uv=0.024, even=True)
     return _pack_vault_result(
         "12_eth_2011_prototype",
         "ETH 2011 Free-Form Funicular Prototype (Davis, Rippmann & Block 2012)",
@@ -1378,7 +1422,8 @@ def build_medellin_wuf7_funnel():
         )
 
     planes = np.array([[0.0, 0.0, 1.0, 0.0]])
-    out = _flat_patch_layers(surf, outer_uv, [hole_uv], src_fn, planes, h_uv=0.040, h_edge_uv=0.024)
+    with _tile_size(0.280, 0.140, 0.018, 0.008, 0.012):
+        out = _flat_patch_layers(surf, outer_uv, [hole_uv], src_fn, planes, h_uv=0.040, h_edge_uv=0.024, even=True)
     return _pack_vault_result(
         "13_medellin_wuf7_funnel",
         "Medellin WUF7 Funnel-Column Catalan Shell (Lopez Lopez et al. 2014)",
@@ -1426,11 +1471,12 @@ def build_dieste_muncunill_shed():
         [0.0, 1.0, 0.0, -0.5 * Ly],
         [0.0, -1.0, 0.0, -0.5 * Ly],
     ])
-    out = _flat_patch_layers(surf, outer_uv, [], src_fn, planes, h_uv=0.042, h_edge_uv=0.026, even=True)
+    with _tile_size(0.280, 0.140, 0.015, 0.007, 0.011):
+        out = _flat_patch_layers(surf, outer_uv, [], src_fn, planes, h_uv=0.042, h_edge_uv=0.026, even=True)
     return _pack_vault_result(
         "14_dieste_muncunill_shed",
         "Muncunill / Dieste Gaussian Catenary Vault (Lopez Lopez SAHC 2016)",
-        "Span 5.20 m, depth 3.20 m, rise 0.48->1.48 m clerestory | Rasilla 280x140x15 mm (2 layers)",
+        "Span 5.20 m, depth 3.20 m, rise 0.48->1.48 m clerestory | Rasilla 260x130x14 mm (2 layers)",
         [surf], [out["mesh"]], [out["field"]], out["layers"],
     )
 
@@ -1486,7 +1532,8 @@ def build_vaulted_floor_lunettes():
                 )
             return _src
 
-        out_q = _flat_patch_layers(surf, q_uv, [], make_src(q_phi), q_planes, h_uv=0.048, h_edge_uv=0.032, even=True)
+        with _tile_size(0.260, 0.130, 0.014, 0.007, 0.011):
+            out_q = _flat_patch_layers(surf, q_uv, [], make_src(q_phi), q_planes, h_uv=0.048, h_edge_uv=0.032, even=True)
         fields_all.append(out_q["field"])
         for lid in range(2):
             layers_all[lid].extend(out_q["layers"][lid])
@@ -1544,7 +1591,8 @@ def build_parabolic_stair():
         [0.0, 1.0, 0.0, -0.5 * width],
         [0.0, -1.0, 0.0, -0.5 * width],
     ])
-    flat = _flat_patch_layers(surf, outer_uv, [], src_fn, planes, h_uv=0.032, h_edge_uv=0.022, even=True)
+    with _tile_size(0.250, 0.123, 0.015, 0.007, 0.010):
+        flat = _flat_patch_layers(surf, outer_uv, [], src_fn, planes, h_uv=0.032, h_edge_uv=0.022, even=True)
 
     # Layer 3: Authentic Guastavino Patent No. 336,047 horizontal treads, vertical risers, and horizontal brick spandrel courses!
     l2_all = [_flat_cpp_tile(t) for t in flat["layers"][1]]
@@ -1725,7 +1773,8 @@ def build_uturn_stair():
         )
 
     planes = np.array([[0.0, 0.0, 1.0, 0.0]])
-    flat = _flat_patch_layers(surf, outer_uv, [], src_fn, planes, h_uv=0.022, h_edge_uv=0.016, even=True)
+    with _tile_size(0.250, 0.125, 0.015, 0.007, 0.010):
+        flat = _flat_patch_layers(surf, outer_uv, [], src_fn, planes, h_uv=0.022, h_edge_uv=0.016, even=True)
 
     # Layer 3: 18 authentic horizontal treads + vertical risers + spandrel backing (6 straight + 6 curved winders + 6 straight)
     l2_all = [_flat_cpp_tile(t) for t in flat["layers"][1]]

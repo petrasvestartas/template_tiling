@@ -27,6 +27,11 @@ sys.path.insert(0, os.path.join(HERE, "..", "..", "tools", "tiling"))
 
 import generate_parameter_gifs as G  # noqa: E402
 
+# every tile in the one pale terracotta sampled from photos of Catalan tile vaults, whole or cut, in every layer,
+# flat-shaded by one light with no outline (as slides 18, 19 and the MADA movie); which tile is which stays in the code
+G.RGB_A = G.RGB_B = G.RGB_CUT = G.RGB_MONO = (206, 150, 118)
+LIGHT = np.array([-0.45, 0.35, 0.82]) / np.linalg.norm([-0.45, 0.35, 0.82])
+
 WORK = G.WORK_DIR
 FONT_DIR = os.environ.get("CATALAN_FONTS", "")
 W, H = 3840, 2160
@@ -44,9 +49,9 @@ def font(size: int, bold: bool):
 
 
 # ============================================================================
-# Flat tiles 140 x 65 x 20 mm, 6 mm joints, laid past the outline and cut at it
+# Flat tiles 240 x 115 x 25 mm, 10 mm joints (the size the C++ stereotomy family drew them at), laid past the outline and cut at it
 # ============================================================================
-L, WD, T, J = 0.140, 0.065, 0.020, 0.006
+L, WD, T, J = 0.240, 0.115, 0.025, 0.010
 
 
 def meshes(solids: list[dict]):
@@ -174,7 +179,7 @@ def s16_groin():
 def s16_rings():
     from stereotomy.flat_tiles import along_courses, cut_at_outline
 
-    radius, zc, top = 2.4, -0.6, np.radians(80.0)
+    radius, zc, top = 2.4, -0.6, np.radians(76.0)
     centre = np.array([0.0, 0.0, zc])
     pitch = (WD + J) / radius
     lat = np.arange(np.arcsin(-zc / radius) - 0.06 + 0.5 * pitch, top, pitch)
@@ -291,13 +296,6 @@ def build_slide17() -> None:
         box = G.column_crop_boxes([[meta["png"]]], pad=6)[0]
         G.paste_fit(cv, meta["png"], box, (x0, iy0 + 20, x1 - x0, iy1 - iy0 - 40))
     dr.rectangle((0, 2090, W, H), fill=(255, 255, 255))
-    f_leg = font(30, False)
-    cx = 80
-    for rgb, txt in (((220, 209, 189), "Stone course A"), ((194, 181, 162), "Stone course B"), (G.RGB_A, "Tile or cell, course A"),
-                     (G.RGB_B, "Tile or cell, course B"), (G.RGB_CUT, "Tile cut at the outline, Voronoi row B")):
-        dr.rectangle((cx, 2106, cx + 30, 2136), fill=rgb, outline=(36, 26, 20), width=2)
-        dr.text((cx + 42, 2100), txt, fill=G.RGB_TEXT_BLUE, font=f_leg)
-        cx += int(dr.textlength(txt, font=f_leg)) + 100
     cv.save(os.path.join(G.OUT_CATALAN, "17_sota_curved_tiling.jpg"), quality=92)
 
 
@@ -394,13 +392,6 @@ def build_slide12() -> None:
         dr.rectangle((x0, y - 10, x1, y + 62), fill=(255, 255, 255))
         dr.text((x0 + 2, y), title, fill=G.RGB_TEXT_BLUE, font=f_title)
     dr.rectangle((0, 2095, W, H), fill=(255, 255, 255))
-    f_leg = font(30, False)
-    cx = 80
-    for rgb, txt in ((G.RGB_A, "Whole tile or brick"), (G.RGB_B, "Whole tile, course B"), (G.RGB_CUT, "Tile cut at the outline or a mitre"),
-                     (G.RGB_WARN, "Overlapping tile, sliver or pinched brick")):
-        dr.rectangle((cx, 2106, cx + 30, 2136), fill=rgb, outline=(36, 26, 20), width=2)
-        dr.text((cx + 42, 2100), txt, fill=G.RGB_TEXT_BLUE, font=f_leg)
-        cx += int(dr.textlength(txt, font=f_leg)) + 100
     cv.save(os.path.join(G.OUT_CATALAN, "12_geometric_edge_cases.jpg"), quality=92)
 
 
@@ -471,7 +462,7 @@ def build_gif20() -> None:
     jobs = [f"{fn}:{i}" for i in range(6) for fn in ("g20_angle", "g20_bond", "g20_vault")]
     render_all(jobs, size=(1440, 1530))
     width, height = 2560, 1440
-    f_col, f_leg = font(28, True), font(22, False)
+    f_col = font(28, True)
     cols = ["a) Course angle", "b) Bond", "c) Vault"]
     pngs = [[os.path.join(WORK, f"{fn}_{i}.png") for i in range(6)] for fn in ("g20_angle", "g20_bond", "g20_vault")]
     boxes = G.column_crop_boxes(pngs)
@@ -486,10 +477,7 @@ def build_gif20() -> None:
             label = [f"{G20_ANGLES[f]:.0f}°", G20_BONDS[f], G20_VAULT_NAMES[f]][c]
             dr.text((x0 + 6, 24), f"{cols[c]}: {label}", fill=G.RGB_TEXT_BLUE, font=f_col)
             G.paste_fit(cv, pngs[c][f], boxes[c], (x0, 70, cw, img_h))
-        G.draw_legend_row(dr, [(G.RGB_A, "Whole tile, course A"), (G.RGB_B, "Whole tile, course B"),
-                               (G.RGB_CUT, "Tile cut at the outline, a groin or a closer"), (G.RGB_MONO, "First layer")],
-                          48, 70 + img_h + 30, f_leg)
-        frames.append(cv.crop((0, 0, width, 70 + img_h + 72)))
+        frames.append(cv.crop((0, 0, width, 70 + img_h + 8)))
     G.save_clean_gif(frames, os.path.join(G.OUT_CATALAN, "20_gif_cpp_stereotomy_params.gif"), duration_ms=1150,
                      blend_y=(66, 70 + img_h + 4))
 
@@ -560,8 +548,8 @@ def render_slide08_dome_field() -> str:
 
 
 def abc_column(jpg: str, panels: list[tuple[int, str]], rows: list[tuple[int, int]] = ABC_ROWS,
-               title: str = "c) Flat 280 × 140 × 15 mm tiles, layer 1") -> Image.Image:
-    """The slide with its column c redrawn: each row's vault in flat tiles, the column title and the legend."""
+               title: str = "c) Flat tiles at original size, layer 1") -> Image.Image:
+    """The slide with its column c redrawn: each row's vault in flat tiles and the column title."""
     render_all([name for _, name in panels])
     src = os.environ.get(f"SLIDE{jpg[:2]}_SRC", os.path.join(G.OUT_CATALAN, jpg))
     cv = Image.open(src).convert("RGB")
@@ -575,12 +563,6 @@ def abc_column(jpg: str, panels: list[tuple[int, str]], rows: list[tuple[int, in
         G.paste_fit(cv, meta["png"], box, (x0, iy0 + 30, x1 - x0, iy1 - iy0 - 60))
     dr.text((x0 + 8, 82), title, fill=G.RGB_TEXT_BLUE, font=font(44, True), anchor="ls")
     dr.rectangle((0, 2089, W, H), fill=(255, 255, 255))
-    f_leg = font(30, False)
-    cx = 64
-    for rgb, txt in ((G.RGB_A, "Whole tile, course A"), (G.RGB_B, "Whole tile, course B"), (G.RGB_CUT, "Tile cut at the outline")):
-        dr.rectangle((cx, 2106, cx + 30, 2136), fill=rgb, outline=(36, 26, 20), width=2)
-        dr.text((cx + 42, 2100), txt, fill=G.RGB_TEXT_BLUE, font=f_leg)
-        cx += int(dr.textlength(txt, font=f_leg)) + 100
     return cv
 
 
@@ -638,12 +620,6 @@ def build_slide14() -> None:
             meta = json.load(open(os.path.join(WORK, f"atlas_stair_{b}@{side}.json")))
             box = G.column_crop_boxes([[meta["png"]]], pad=6)[0]
             G.paste_fit(cv, meta["png"], box, (x0 + i * cw // 2 + 10, y0 + 70, cw // 2 - 20, rh - 90))
-    f_leg = font(30, False)
-    cx = 64
-    for rgb, txt in ((G.RGB_A, "Whole tile, course A"), (G.RGB_B, "Whole tile, course B"), (G.RGB_CUT, "Tile cut at the outline, or a step block")):
-        dr.rectangle((cx, 2106, cx + 30, 2136), fill=rgb, outline=(36, 26, 20), width=2)
-        dr.text((cx + 42, 2100), txt, fill=G.RGB_TEXT_BLUE, font=f_leg)
-        cx += int(dr.textlength(txt, font=f_leg)) + 100
     cv.save(os.path.join(G.OUT_CATALAN, "14_guastavino_stairs_atlas_9.jpg"), quality=92)
 
 
@@ -654,23 +630,17 @@ GALLERY03 = ["build_barrel_lopez", "build_dome_ochsendorf", "build_sail_vault_iw
 
 
 def build_slide03() -> None:
-    """The 17 gallery vaults in flat tiles, six to a row, with the title and the legend."""
+    """The 17 gallery vaults in flat tiles, six to a row, with the title."""
     names = [f"gallery_vault:{b}" for b in GALLERY03]
     render_all(names, (1400, 1200))
     cv = Image.new("RGB", (W, H), (255, 255, 255))
     dr = ImageDraw.Draw(cv)
-    dr.text((84, 82), "c) Flat 280 × 140 × 15 mm tiles, layer 1", fill=G.RGB_TEXT_BLUE, font=font(44, True), anchor="ls")
+    dr.text((84, 82), "c) Flat tiles at original size, layer 1", fill=G.RGB_TEXT_BLUE, font=font(44, True), anchor="ls")
     cw, rh, y0 = (W - 120) // 6, 640, 130
     for k, name in enumerate(names):
         meta = json.load(open(os.path.join(WORK, f"{name.replace(':', '_')}.json")))
         box = G.column_crop_boxes([[meta["png"]]], pad=6)[0]
         G.paste_fit(cv, meta["png"], box, (60 + (k % 6) * cw + 20, y0 + (k // 6) * rh + 20, cw - 40, rh - 40))
-    f_leg = font(30, False)
-    cx = 84
-    for rgb, txt in ((G.RGB_A, "Whole tile, course A"), (G.RGB_B, "Whole tile, course B"), (G.RGB_CUT, "Tile cut at the outline, or a step block")):
-        dr.rectangle((cx, 2106, cx + 30, 2136), fill=rgb, outline=(36, 26, 20), width=2)
-        dr.text((cx + 42, 2100), txt, fill=G.RGB_TEXT_BLUE, font=f_leg)
-        cx += int(dr.textlength(txt, font=f_leg)) + 100
     cv.save(os.path.join(G.OUT_CATALAN, "03_gallery_tiling.jpg"), quality=92)
 
 
@@ -694,11 +664,11 @@ def render_panel(job: str, w: int = 2380, h: int = 1860) -> None:
     pos, tgt = G.fit_camera_ortho_fixed(bbox[0], bbox[1], az, el, w, h, margin=0.92)
     vw = G.make_ortho_viewer(pos, tgt)
     for meshes, rgb in groups:
-        G.add_sharp_bricks(vw, meshes, rgb, linewidth=1.6)
+        # seen from below, the soffit is lit from below
+        G.add_sharp_bricks(vw, meshes, rgb, light=LIGHT if el >= 0.0 else LIGHT * np.array([1.0, 1.0, -1.0]))
     png = os.path.join(WORK, f"{name}.png")
-    n_cut = sum(len(group) for group, rgb in groups if rgb == G.RGB_CUT)
     with open(os.path.join(WORK, f"{name}.json"), "w") as fh:
-        json.dump({"png": png, "n": n, "cut": n_cut}, fh)
+        json.dump({"png": png, "n": n}, fh)
     G.grab_fbo(vw, png, w, h)
 
 
@@ -712,11 +682,10 @@ def render_all(names: list[str], size: tuple[int, int] = (2380, 1860)) -> None:
         list(ex.map(one, names))
 
 
-def compose_grid(panels: list[tuple[str, str]], legend: list[tuple[tuple[int, int, int], str]], out: str) -> None:
+def compose_grid(panels: list[tuple[str, str]], out: str) -> None:
     cv = Image.new("RGB", (W, H), (255, 255, 255))
     dr = ImageDraw.Draw(cv)
     f_title = font(44, True)
-    f_leg = font(30, False)
     rows = [(53, 100, 112, 1060), (1084, 1131, 1143, 2070)]
     for k, (name, title) in enumerate(panels):
         meta = json.load(open(os.path.join(WORK, f"{name}.json")))
@@ -725,27 +694,13 @@ def compose_grid(panels: list[tuple[str, str]], legend: list[tuple[tuple[int, in
         dr.text((x0 + 4, ty - 12), title.format(n=f"{meta['n']:,}"), fill=G.RGB_TEXT_BLUE, font=f_title)
         box = G.column_crop_boxes([[meta["png"]]], pad=6)[0]
         G.paste_fit(cv, meta["png"], box, (x0, iy0 + 20, x1 - x0, iy1 - iy0 - 40))
-    cx = 80
-    for rgb, txt in legend:
-        dr.rectangle((cx, 2106, cx + 30, 2136), fill=rgb, outline=(36, 26, 20), width=2)
-        dr.text((cx + 42, 2100), txt, fill=G.RGB_TEXT_BLUE, font=f_leg)
-        cx += int(dr.textlength(txt, font=f_leg)) + 100
     cv.save(out, quality=92)
 
 
 def build_slide16() -> None:
     names = [n for n, _ in SLIDE16]
     render_all(names)
-    compose_grid(
-        SLIDE16,
-        [
-            (G.RGB_A, "Whole tiles, course A"),
-            (G.RGB_B, "Whole tiles, course B"),
-            (G.RGB_CUT, "Tiles cut at the outline, a groin or a ring closer"),
-            (G.RGB_MONO, "First layer"),
-        ],
-        os.path.join(G.OUT_CATALAN, "16_stereotomy_cpp_family.jpg"),
-    )
+    compose_grid(SLIDE16, os.path.join(G.OUT_CATALAN, "16_stereotomy_cpp_family.jpg"))
 
 
 def main() -> None:
