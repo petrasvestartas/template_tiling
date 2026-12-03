@@ -1194,17 +1194,16 @@ def build_gif_2(compose_only: bool = False) -> None:
 # ============================================================================
 # Sweeps boundary straightening lambda in [0, 1], UV grid angle theta_uv, and 3D GJK clash handling
 GIF3_SPECS = [
-    {"lam": 0.00, "theta": 0.0,  "repair": "raw",   "tag": "Free Conformal Boundary (u|_∂M = 0, λ=0.0) | θ_uv = 0° | Raw Mapped Grid"},
-    {"lam": 0.50, "theta": 0.0,  "repair": "raw",   "tag": "Half-Straightened Boundary (λ=0.50) | θ_uv = 0° | Scale Shifts to Corners"},
-    {"lam": 1.00, "theta": 0.0,  "repair": "raw",   "tag": "Straightened Square Springing (λ=1.0) | θ_uv = 0° | Corner Compression"},
-    {"lam": 0.00, "theta": 22.5, "repair": "raw",   "tag": "Free Conformal (λ=0.0) | Oblique UV Grid θ_uv = 22.5° | Skirt Clashes (Red)"},
-    {"lam": 0.00, "theta": 45.0, "repair": "raw",   "tag": "Free Conformal (λ=0.0) | Diagonal UV Grid θ_uv = 45° | Un-repaired Clashes (Red)"},
-    {"lam": 0.00, "theta": 0.0,  "repair": "drop",       "tag": "Free Conformal (λ=0.0) | Greedy Clash Dropping → Leaves Missing-Brick Holes"},
-    {"lam": 0.00, "theta": 0.0,  "repair": "mortar_fit", "tag": "Free Conformal (λ=0.0) | Perimeter-Calibrated Mortar + Vertical Boundary Cut → 0 Interior Cuts"},
+    {"lam": 0.00, "theta": 0.0,  "tag": "Free boundary, grid at 0°"},
+    {"lam": 0.50, "theta": 0.0,  "tag": "Boundary half straightened"},
+    {"lam": 1.00, "theta": 0.0,  "tag": "Boundary straightened to a square"},
+    {"lam": 1.00, "theta": 22.5, "tag": "Square boundary, grid turned 22.5°"},
+    {"lam": 0.00, "theta": 22.5, "tag": "Free boundary, grid turned 22.5°"},
+    {"lam": 0.00, "theta": 45.0, "tag": "Free boundary, grid turned 45°"},
 ]
 
 
-def _compute_dome_bff_state(lam: float, theta_deg: float, repair: str) -> dict[str, Any]:
+def _compute_dome_bff_state(lam: float, theta_deg: float) -> dict[str, Any]:
     import scipy.sparse.linalg as spla
     from scipy.spatial import Delaunay
     from shapely.geometry import Polygon
@@ -1212,16 +1211,18 @@ def _compute_dome_bff_state(lam: float, theta_deg: float, repair: str) -> dict[s
     import bff
 
     # Guastavino-proportioned spherical cap patch (2.20 x 2.20 m plan, R_sph = 2.05 m -> ~0.68 m rise)
+    # the flattened patch runs 0.30 m past the 2.20 m outline, so the tiles are laid past it and cut at it
     dom_poly = Polygon([(-1.10, -1.10), (1.10, -1.10), (1.10, 1.10), (-1.10, 1.10)])
-    n_side = 34
-    lin = np.linspace(-1.10, 1.10, n_side)
+    ext = 1.40
+    n_side = 57
+    lin = np.linspace(-ext, ext, n_side)
     bnd_pts = np.vstack([
-        np.column_stack([lin[:-1], np.full(n_side - 1, -1.10)]),
-        np.column_stack([np.full(n_side - 1, 1.10), lin[:-1]]),
-        np.column_stack([lin[:0:-1], np.full(n_side - 1, 1.10)]),
-        np.column_stack([np.full(n_side - 1, -1.10), lin[:0:-1]]),
+        np.column_stack([lin[:-1], np.full(n_side - 1, -ext)]),
+        np.column_stack([np.full(n_side - 1, ext), lin[:-1]]),
+        np.column_stack([lin[:0:-1], np.full(n_side - 1, ext)]),
+        np.column_stack([np.full(n_side - 1, -ext), lin[:0:-1]]),
     ])
-    in_lin = np.linspace(-1.03, 1.03, n_side - 2)
+    in_lin = np.linspace(-ext + 0.05, ext - 0.05, n_side - 2)
     gx, gy = np.meshgrid(in_lin, in_lin)
     V2 = np.ascontiguousarray(np.vstack([bnd_pts, np.column_stack([gx.ravel(), gy.ravel()])]), dtype=np.float64)
     F = np.ascontiguousarray(Delaunay(V2).simplices, dtype=np.int32)
@@ -1259,7 +1260,7 @@ def _compute_dome_bff_state(lam: float, theta_deg: float, repair: str) -> dict[s
 
     # Smoothly distribute pi/2 turning across the 3 closest boundary vertices at each corner (prevents UV corner foldover at lam=1!)
     kt_rect = np.zeros(nb)
-    corners_xy = np.array([[-1.1, -1.1], [1.1, -1.1], [1.1, 1.1], [-1.1, 1.1]])
+    corners_xy = np.array([[-ext, -ext], [ext, -ext], [ext, ext], [-ext, ext]])
     for cxy in corners_xy:
         dists = np.linalg.norm(V2[B] - cxy[None, :], axis=1)
         near = np.argsort(dists)[:3]
@@ -1297,19 +1298,25 @@ def _compute_dome_bff_state(lam: float, theta_deg: float, repair: str) -> dict[s
     a2_raw = 0.5 * np.abs(d1[:, 0] * d2[:, 1] - d1[:, 1] * d2[:, 0])
     # Normalize global conformal scale so the dome crown has exact 1:1 brick scale (clashes occur cleanly in compressed outer corners!)
     cen_xy = (V2[F[:, 0]] + V2[F[:, 1]] + V2[F[:, 2]]) / 3.0
-    if repair == "mortar_fit":
-        # Perimeter-calibrated UV pitch: bricks never compress below nominal joint, mortar absorbs curvature (0 interior cuts)
-        ref_scale = float(np.percentile(np.sqrt(a2_raw / a3), 98)) * 1.012
-    else:
-        crown_mask = np.linalg.norm(cen_xy, axis=1) < 0.35
-        ref_scale = float(np.median(np.sqrt(a2_raw[crown_mask] / a3[crown_mask])))
+    inside_f = np.max(np.abs(cen_xy), axis=1) < 1.10
+    # the grid pitch is set where the map stretches most inside the outline: no two tiles come closer than the
+    # nominal 6 mm joint, and the joints open where the map compresses
+    ref_scale = float(np.max(np.sqrt(a2_raw[inside_f] / a3[inside_f]))) * 1.01
     uv /= max(ref_scale, 1e-9)
 
     d1 = uv[F[:, 1]] - uv[F[:, 0]]
     d2 = uv[F[:, 2]] - uv[F[:, 0]]
     a2 = 0.5 * np.abs(d1[:, 0] * d2[:, 1] - d1[:, 1] * d2[:, 0])
 
-    th = math.radians(theta_deg)
+    # turn the flattened patch so the plan x axis at the crown maps onto u: grid angle 0 runs along the outline
+    from scipy.spatial import Delaunay as _Del
+    tri_xy = _Del(V2)
+    ends = np.array([[-0.1, 0.0], [0.1, 0.0]])
+    simp = tri_xy.find_simplex(ends)
+    bary = np.einsum("nij,nj->ni", tri_xy.transform[simp, :2], ends - tri_xy.transform[simp, 2])
+    bary = np.column_stack([bary, 1.0 - bary.sum(axis=1)])
+    d_uv = np.diff(np.einsum("ni,nij->nj", bary, uv[tri_xy.simplices[simp]]), axis=0)[0]
+    th = math.radians(theta_deg) - math.atan2(d_uv[1], d_uv[0])
     R_uv = np.array([[math.cos(th), -math.sin(th)], [math.sin(th), math.cos(th)]], float)
     uv_rot = np.ascontiguousarray(uv @ R_uv.T, dtype=np.float64)
 
@@ -1318,156 +1325,73 @@ def _compute_dome_bff_state(lam: float, theta_deg: float, repair: str) -> dict[s
     A2_v = np.bincount(F.ravel(), np.repeat(a2, 3), minlength=n)
     log_sigma_v = 0.5 * np.log(np.maximum(A2_v, 1e-12) / np.maximum(A3_v, 1e-12))
 
-    # Lay 2D running-bond grid in UV and lift to 3D via inverse barycentric mapping
-    L_b, W_b, T_b, J_b = 0.22, 0.105, 0.024, 0.011
+    # the outline in the flattened plane: the plan square mapped through the patch's triangles
+    from stereotomy.flat_tiles import Tile, cut_tile, solid
+    from compas.datastructures import Mesh
+    edge_xy = np.vstack([np.linspace(c0, c1, 60, endpoint=False) for c0, c1 in zip(
+        np.asarray(dom_poly.exterior.coords[:-1]), np.roll(np.asarray(dom_poly.exterior.coords[:-1]), -1, axis=0))])
+    simp = tri_xy.find_simplex(edge_xy)
+    bary = np.einsum("nij,nj->ni", tri_xy.transform[simp, :2], edge_xy - tri_xy.transform[simp, 2])
+    bary = np.column_stack([bary, 1.0 - bary.sum(axis=1)])
+    b_uv = np.einsum("ni,nij->nj", bary, uv_rot[tri_xy.simplices[simp]])
+    uv_dom = Polygon(b_uv).buffer(0)
+
+    # running bond in the flattened plane, over the whole patch
+    L_b, W_b, T_b, J_b = 0.140, 0.065, 0.020, 0.006
     step_u, step_v = L_b + J_b, W_b + J_b
-    b_uv = uv_rot[B]
-    uv_dom = Polygon(b_uv)
+    tri_uv = _Del(uv_rot)
     u_lo, v_lo = b_uv.min(axis=0) - [step_u, step_v]
     u_hi, v_hi = b_uv.max(axis=0) + [step_u, step_v]
     uv_boxes = []
-    cand_uv = []
+    bricks_3d: list[Mesh] = []
     for r_i, vc in enumerate(np.arange(v_lo + 0.5 * W_b, v_hi, step_v)):
-        stag = 0.5 * step_u if (r_i % 2 == 1) else 0.0
-        for c_i, uc in enumerate(np.arange(u_lo + stag, u_hi, step_u)):
+        for uc in np.arange(u_lo + (0.5 * step_u if r_i % 2 else 0.0), u_hi, step_u):
             bx = Polygon([(uc - 0.5 * L_b, vc - 0.5 * W_b), (uc + 0.5 * L_b, vc - 0.5 * W_b),
                           (uc + 0.5 * L_b, vc + 0.5 * W_b), (uc - 0.5 * L_b, vc + 0.5 * W_b)])
-            if uv_dom.intersects(bx) and uv_dom.intersection(bx).area > 0.10 * L_b * W_b:
+            if uv_dom.intersects(bx):
                 uv_boxes.append(uv_dom.intersection(bx))
-                cand_uv.append((uc, vc, r_i, c_i))
 
-    from compas.datastructures import Mesh
-    cen_uv = (uv_rot[F[:, 0]] + uv_rot[F[:, 1]] + uv_rot[F[:, 2]]) / 3.0
-
-    # Store 2D tangent-projected footprints & frames so Course-Aligned Joint Trim keeps 100% crisp rectangular/trapezoidal mason cuts!
-    items_2d: list[dict[str, Any]] = []
-    for uc, vc, r_i, c_i in cand_uv:
-        d2_f = np.sum((cen_uv - [uc, vc]) ** 2, axis=1)
-        best_fi = int(np.argmin(d2_f))
-        for fi in np.argsort(d2_f)[:12]:
-            q0, q1, q2 = uv_rot[F[fi, 0]], uv_rot[F[fi, 1]], uv_rot[F[fi, 2]]
-            M2 = np.column_stack([q1 - q0, q2 - q0])
-            if abs(np.linalg.det(M2)) < 1e-14:
+            # a flat tile at the lattice point, mapped back onto the dome, along the mapped u direction
+            si = int(tri_uv.find_simplex(np.array([[uc, vc]]))[0])
+            if si < 0:
                 continue
-            ab = np.linalg.solve(M2, np.array([uc, vc]) - q0)
-            if min(1.0 - ab[0] - ab[1], ab[0], ab[1]) >= -1e-4:
-                best_fi = int(fi)
-                break
-        q0, q1, q2 = uv_rot[F[best_fi, 0]], uv_rot[F[best_fi, 1]], uv_rot[F[best_fi, 2]]
-        t0, t1, t2 = V2[F[best_fi, 0]], V2[F[best_fi, 1]], V2[F[best_fi, 2]]
-        M_uv = np.column_stack([q1 - q0, q2 - q0])
-        M_xy = np.column_stack([t1 - t0, t2 - t0])
-        ab = np.linalg.solve(M_uv, np.array([uc, vc]) - q0)
-        xy = (1.0 - ab[0] - ab[1]) * t0 + ab[0] * t1 + ab[1] * t2
-        tang2 = M_xy @ np.linalg.solve(M_uv, np.array([1.0, 0.0]))
-        tang2 /= max(float(np.linalg.norm(tang2)), 1e-12)
-        ey2 = np.array([-tang2[1], tang2[0]])
+            ab = tri_uv.transform[si, :2] @ (np.array([uc, vc]) - tri_uv.transform[si, 2])
+            w3 = np.array([ab[0], ab[1], 1.0 - ab[0] - ab[1]])
+            vids = tri_uv.simplices[si]
+            xy = w3 @ V2[vids]
+            M_uv = np.column_stack([uv_rot[vids[1]] - uv_rot[vids[0]], uv_rot[vids[2]] - uv_rot[vids[0]]])
+            M_xy = np.column_stack([V2[vids[1]] - V2[vids[0]], V2[vids[2]] - V2[vids[0]]])
+            du_xy = M_xy @ np.linalg.solve(M_uv, np.array([1.0, 0.0]))
+            zc_pt = math.sqrt(max(R_sph ** 2 - float(xy @ xy), 0.05))
+            n3 = np.array([xy[0], xy[1], zc_pt]) / R_sph
+            p3 = np.array([xy[0], xy[1], zc_pt - z_base_off])
+            t3 = np.array([du_xy[0], du_xy[1], -(n3[0] * du_xy[0] + n3[1] * du_xy[1]) / n3[2]])
+            ex = t3 - (t3 @ n3) * n3
+            ex /= np.linalg.norm(ex)
+            tile = Tile(p3 - 0.5 * T_b * n3, ex, np.cross(n3, ex), n3, L_b, W_b, T_b, course=r_i)
+            pieces, was_cut = cut_tile(tile, dom_poly)
+            for piece in pieces:
+                sd_ = solid(tile, piece)
+                bm = Mesh.from_vertices_and_faces(sd_["vertices"], sd_["faces"])
+                bm.attributes.update({"course_idx": r_i, "clipped": bool(was_cut)})
+                bricks_3d.append(bm)
 
-        # Account for surface slope foreshortening in XY so nominal 3D brick length/width is exact on the dome!
-        zc_pt = math.sqrt(max(R_sph ** 2 - float(xy[0] ** 2 + xy[1] ** 2), 0.05))
-        n3 = np.array([xy[0], xy[1], zc_pt]) / R_sph
-        tx3 = np.array([tang2[0], tang2[1], -(n3[0] * tang2[0] + n3[1] * tang2[1]) / max(n3[2], 0.25)])
-        ty3 = np.array([ey2[0], ey2[1], -(n3[0] * ey2[0] + n3[1] * ey2[1]) / max(n3[2], 0.25)])
-        lx_xy = L_b / float(np.linalg.norm(tx3))
-        wy_xy = W_b / float(np.linalg.norm(ty3))
-
-        q_xy = Polygon([
-            xy + sx * 0.5 * lx_xy * tang2 + sy * 0.5 * wy_xy * ey2
-            for sx, sy in ((-1, -1), (1, -1), (1, 1), (-1, 1))
-        ])
-        inter = dom_poly.intersection(q_xy)
-        if inter.is_empty or inter.area < 0.08 * lx_xy * wy_xy:
-            continue
-        items_2d.append({
-            "xy": xy, "ex": tang2, "ey": ey2, "poly": inter, "orig_area": q_xy.area,
-            "r_i": r_i, "c_i": c_i, "trimmed": inter.area < 0.975 * q_xy.area,
-        })
-
-    def _lift_poly_to_dome(it: dict[str, Any], b_idx: int) -> Mesh | None:
-        pl = it["poly"]
-        if pl.is_empty:
-            return None
-        if pl.geom_type == "MultiPolygon":
-            pl = max(pl.geoms, key=lambda g: g.area)
-        hull = pl.convex_hull
-        if hull.geom_type != "Polygon" or hull.area < 0.04 * L_b * W_b:
-            return None
-        c2 = np.asarray(hull.exterior.coords[:-1], float)
-        if len(c2) >= 3:
-            c2 = c2[np.linalg.norm(np.roll(c2, -1, axis=0) - c2, axis=1) > 1e-5]
-        if len(c2) < 3:
-            return None
-        sa = 0.5 * float(np.sum(c2[:, 0] * np.roll(c2[:, 1], -1) - np.roll(c2[:, 0], -1) * c2[:, 1]))
-        if sa < 0.0:
-            c2 = c2[::-1]
-        zc = np.sqrt(np.clip(R_sph ** 2 - c2[:, 0] ** 2 - c2[:, 1] ** 2, 0.05, R_sph ** 2)) - z_base_off
-        p_mid = np.column_stack([c2, zc])
-        nrm = np.column_stack([c2[:, 0], c2[:, 1], zc + z_base_off]) / R_sph
-        p_bot = p_mid - 0.5 * T_b * nrm
-        p_top = p_mid + 0.5 * T_b * nrm
-        # Enforce 100% PLUMB VERTICAL cut walls along the 2D boundary polygon `[-1.10, +1.10]^2`!
-        on_bnd = (np.abs(np.abs(c2[:, 0]) - 1.10) < 1.5e-3) | (np.abs(np.abs(c2[:, 1]) - 1.10) < 1.5e-3)
-        if np.any(on_bnd):
-            vz = 0.5 * T_b / np.maximum(nrm[on_bnd, 2], 0.45)
-            p_bot[on_bnd, 0] = c2[on_bnd, 0]
-            p_bot[on_bnd, 1] = c2[on_bnd, 1]
-            p_bot[on_bnd, 2] = p_mid[on_bnd, 2] - vz
-            p_top[on_bnd, 0] = c2[on_bnd, 0]
-            p_top[on_bnd, 1] = c2[on_bnd, 1]
-            p_top[on_bnd, 2] = p_mid[on_bnd, 2] + vz
-        k = len(c2)
-        verts = np.vstack([p_bot, p_top]).tolist()
-        faces = [list(range(k - 1, -1, -1)), list(range(k, 2 * k))] + [[i, (i + 1) % k, k + (i + 1) % k, k + i] for i in range(k)]
-        bm = Mesh.from_vertices_and_faces(verts, faces)
-        bm.attributes.update({
-            "dims": [L_b, W_b, T_b],
-            "mortar": J_b,
-            "brick_type": "A" if it["r_i"] % 2 == 0 else "B",
-            "layer": 0,
-            "course_idx": it["r_i"],
-            "brick_idx": b_idx,
-            "clipped": bool(it["trimmed"]),
-            "surface_normal": [0.0, 0.0, 1.0],
-        })
-        return bm
-
-    bricks_3d: list[Mesh] = []
-    for it in items_2d:
-        bm = _lift_poly_to_dome(it, len(bricks_3d))
-        if bm is not None:
-            bricks_3d.append(bm)
-
-    # Exact 3D GJK collision check
-    def _find_gjk_pairs(ms: list[Mesh]) -> list[tuple[int, int]]:
-        va_l = [np.array([m.vertex_coordinates(vk) for vk in m.vertices()], dtype=np.float64) for m in ms]
-        cs = np.array([va.mean(axis=0) for va in va_l]) if va_l else np.zeros((0, 3))
-        pairs = []
-        for i in range(len(va_l)):
-            for j in range(i + 1, len(va_l)):
-                if np.linalg.norm(cs[i] - cs[j]) < 0.30:
-                    if float(_mada_cpp.gjk_distance_3d(va_l[i], va_l[j])) < 1e-4:
-                        pairs.append((i, j))
-        return pairs
-
-    clashing_set: set[int] = set()
-    pairs = _find_gjk_pairs(bricks_3d)
-    if repair == "drop":
-        dropped: set[int] = set()
-        for i, j in pairs:
-            if i not in dropped and j not in dropped:
-                dropped.add(j)
-        bricks_3d = [m for idx, m in enumerate(bricks_3d) if idx not in dropped]
-        pairs = _find_gjk_pairs(bricks_3d)
-    elif repair == "raw":
-        for i, j in pairs:
-            clashing_set.add(i)
-            clashing_set.add(j)
+    # overlapping tiles (a joint under 0.1 mm): where the map compresses the lattice
+    va_l = [np.array([m.vertex_coordinates(vk) for vk in m.vertices()], dtype=np.float64) for m in bricks_3d]
+    cs = np.array([va.mean(axis=0) for va in va_l])
+    pairs = []
+    for i in range(len(va_l)):
+        for j in np.flatnonzero(np.linalg.norm(cs[i + 1:] - cs[i], axis=1) < 0.20) + i + 1:
+            if float(_mada_cpp.gjk_distance_3d(va_l[i], va_l[j])) < 1e-4:
+                pairs.append((i, int(j)))
+    clashing_set: set[int] = {k for pr in pairs for k in pr}
 
     n_col = len(pairs)
-    lin_s = np.exp(log_sigma_f)
+    lin_s = np.exp(log_sigma_f[inside_f])
     return dict(
         V3=V3,
         F=F,
+        F_in=F[inside_f],
         uv_rot=uv_rot,
         b_uv=b_uv,
         uv_boxes=uv_boxes,
@@ -1475,6 +1399,7 @@ def _compute_dome_bff_state(lam: float, theta_deg: float, repair: str) -> dict[s
         rms_log=float(np.sqrt(np.mean(log_sigma_f ** 2))),
         s_p5=float(np.percentile(lin_s, 5)),
         s_p95=float(np.percentile(lin_s, 95)),
+        j_max_mm=1000.0 * (step_u / float(lin_s.min()) - L_b),
         bricks_3d=bricks_3d,
         clashing_set=clashing_set,
         n_col=int(n_col),
@@ -1487,7 +1412,7 @@ def render_gif3_subpanel(frame_idx: int, col_idx: int) -> None:
     from compas.geometry import Polyline
 
     sp = GIF3_SPECS[frame_idx]
-    st = _compute_dome_bff_state(sp["lam"], sp["theta"], sp["repair"])
+    st = _compute_dome_bff_state(sp["lam"], sp["theta"])
     w_px, h_px = 1440, 1530
     out_png = os.path.join(WORK_DIR, f"g3_f{frame_idx}_c{col_idx}.png")
     meta_json = os.path.join(WORK_DIR, f"g3_f{frame_idx}_c{col_idx}.json")
@@ -1516,7 +1441,7 @@ def render_gif3_subpanel(frame_idx: int, col_idx: int) -> None:
         b_pts = [to_px(p) for p in st["b_uv"]] + [to_px(st["b_uv"][0])]
         dr.line(b_pts, fill=(215, 28, 28), width=5)
         im.save(out_png, "PNG")
-        sub = f"λ_straight = {sp['lam']:.2f}  |  θ_uv = {sp['theta']:.1f}°"
+        sub = f"straightening {sp['lam']:.2f}  |  grid angle {sp['theta']:.1f}°"
 
     elif col_idx == 1:
         # 3D Conformal Scale Distortion |log sigma| Heatmap on the Dome Patch
@@ -1526,16 +1451,16 @@ def render_gif3_subpanel(frame_idx: int, col_idx: int) -> None:
         vals = np.abs(st["log_sigma_v"])
         vn = np.clip(vals / 0.22, 0.0, 1.0)
         vcols = {i: Color(*cmap(float(vn[i]))[:3]) for i in range(len(st["V3"]))}
-        m3 = Mesh.from_vertices_and_faces(st["V3"].tolist(), st["F"].tolist())
+        m3 = Mesh.from_vertices_and_faces(st["V3"].tolist(), st["F_in"].tolist())
         vw.scene.add(m3, vertexcolor=vcols, use_vertexcolors=True, linecolor=Color(0.22, 0.24, 0.28), linewidth=0.75, show_lines=True)
         grab_fbo(vw, out_png, w_px, h_px)
-        sub = f"RMS |log σ| = {st['rms_log']:.3f}  |  scale [{st['s_p5']:.2f}, {st['s_p95']:.2f}]"
+        sub = f"scale from {st['s_p5']:.2f} to {st['s_p95']:.2f}"
 
     else:
         # 3D Mapped Bricks + Clashes (Red) / Priority Holes / Bevel-Trimmed
         pos, tgt = fit_camera_ortho_fixed([-1.20, -1.20, -0.05], [1.20, 1.20, 0.80], -42.0, 38.0, w_px, h_px, margin=0.84)
         vw = make_ortho_viewer(pos, tgt)
-        m3 = Mesh.from_vertices_and_faces((st["V3"] - np.array([0.0, 0.0, 0.018])).tolist(), st["F"].tolist())
+        m3 = Mesh.from_vertices_and_faces((st["V3"] - np.array([0.0, 0.0, 0.004])).tolist(), st["F_in"].tolist())
         vw.scene.add(m3, facecolor=Color(0.90, 0.90, 0.90), show_lines=False)
         clash_m = [m for i, m in enumerate(st["bricks_3d"]) if i in st["clashing_set"]]
         ok_a = [m for i, m in enumerate(st["bricks_3d"]) if i not in st["clashing_set"] and not m.attributes["clipped"] and m.attributes["course_idx"] % 2 == 0]
@@ -1546,7 +1471,8 @@ def render_gif3_subpanel(frame_idx: int, col_idx: int) -> None:
         add_sharp_bricks(vw, ok_c, RGB_CUT)
         add_sharp_bricks(vw, clash_m, RGB_WARN)
         grab_fbo(vw, out_png, w_px, h_px)
-        sub = f"repair='{sp['repair']}'  |  {len(st['bricks_3d'])} bricks, {st['n_col']} clashes"
+        n_cut = sum(bool(m.attributes["clipped"]) for m in st["bricks_3d"])
+        sub = f"{len(st['bricks_3d']) - n_cut} whole, {n_cut} cut at the outline  |  joints 6 to {st['j_max_mm']:.0f} mm"
 
     with open(meta_json, "w") as fh:
         json.dump({"png": out_png, "sub": sub}, fh)
@@ -1563,9 +1489,9 @@ def build_gif_3(compose_only: bool = False) -> None:
     f_leg = load_font(22, bold=False)
 
     col_titles = [
-        "a) 2D Flattened UV Domain & Brick Lattice",
-        "b) Conformal Area Distortion |log σ| on 3D Cap",
-        "c) Inverse-Mapped 3D Bricks & Clash Repair",
+        "a) Flattened patch, outline in red, tile grid",
+        "b) Scale change of the flattening",
+        "c) Flat 140 × 65 × 20 mm tiles mapped back",
     ]
     crop_boxes = column_crop_boxes([[os.path.join(WORK_DIR, f"g3_f{fi}_c{ci}.png") for fi in range(len(GIF3_SPECS))] for ci in range(3)])
     img_h = fit_height(crop_boxes, (2560 - 96 - 56) // 3, 1140)
@@ -1573,7 +1499,7 @@ def build_gif_3(compose_only: bool = False) -> None:
     for f in range(len(GIF3_SPECS)):
         cv = Image.new("RGB", (W, H), (255, 255, 255))
         dr = ImageDraw.Draw(cv)
-        dr.text((48, 22), "BFF Conformal Flattening Sensitivity — Boundary Curvature, UV Orientation & 3D Clash Repair", fill=RGB_TEXT_BLUE, font=f_title)
+        dr.text((48, 22), "Flatten, tile, map back: Boundary First Flattening on a sail vault", fill=RGB_TEXT_BLUE, font=f_title)
         draw_progress_pill(dr, 48, 82, 480, f, len(GIF3_SPECS), GIF3_SPECS[f]["tag"], f_sub)
         dr.line([(48, 142), (W - 48, 142)], fill=RGB_RULE_BLUE, width=3)
 
@@ -1588,11 +1514,10 @@ def build_gif_3(compose_only: bool = False) -> None:
         draw_legend_row(
             dr,
             [
-                ((215, 28, 28), "Flattened UV Boundary γ(s)"),
-                ((180, 50, 140), "High Scale Stretch |log σ|"),
-                (RGB_A, "Whole Mapped Brick"),
-                (RGB_CUT, "Border / Bevel-Trimmed Brick"),
-                (RGB_WARN, "3D Area-Compression Clash"),
+                ((215, 28, 28), "Outline"),
+                (RGB_A, "Whole tile, course A"),
+                (RGB_B, "Whole tile, course B"),
+                (RGB_CUT, "Tile cut at the outline"),
             ],
             48,
             200 + img_h + 62,
