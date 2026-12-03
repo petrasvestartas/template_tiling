@@ -214,6 +214,49 @@ SLIDE16 = [
 
 
 # ============================================================================
+# Slide 10: the two right panels of the algorithm comparison, redone in flat tiles
+# ============================================================================
+def s10_grammar():
+    from stereotomy.flat_tiles import CourseChart, cut_at_outline, lay, running_bond
+
+    half = 0.5 * (L - J)
+    chart = CourseChart(barrel_grid(2.4, 0.85, 3.6))
+    pattern = [((None, "A"), (None, "A"), (half, "B"))]
+    stagger = (0.0, 0.5 * (L + J), 0.25 * (L + J))
+    tiles = lay(chart, running_bond(chart, L, WD, J, pattern=pattern, stagger=stagger, angle=np.radians(30.0)), T)
+    solids = cut_at_outline(tiles, rect(5.0, 1.8), [floor_plane()])
+    groups = groups_of(solids, key=lambda s: 0 if s["kind"] == "A" else 1)
+    return groups, len(solids), ([-1.25, -1.85, 0.0], [1.25, 1.85, 0.9]), -125.0, 32.0
+
+
+def s10_marching():
+    from stereotomy.flat_tiles import CourseChart, cut_at_outline, lay, running_bond
+
+    a, b, h = 1.7, 1.5, 0.95
+    r = (a * a + b * b + h * h) / (2.0 * h)
+    srf = grid(lambda x, y: h - r + np.sqrt(np.maximum(r * r - x * x - y * y, 0.0)), -2.2, 2.2, -2.0, 2.0)
+    chart = CourseChart(srf)
+    tiles = lay(chart, running_bond(chart, L, WD, J, angle=np.radians(45.0)), T)
+    solids = cut_at_outline(tiles, rect(a, b), [floor_plane()])
+    return groups_of(solids), len(solids), ([-1.75, -1.55, 0.0], [1.75, 1.55, 1.0]), -45.0, 30.0
+
+
+def build_slide10() -> None:
+    render_all(["s10_grammar", "s10_marching"])
+    src = os.environ.get("SLIDE10_SRC", os.path.join(G.OUT_CATALAN, "10_algorithms_comparison.jpg"))
+    cv = Image.open(src).convert("RGB")
+    dr = ImageDraw.Draw(cv)
+    for name, (x0, x1) in (("s10_grammar", (1942, 2837)), ("s10_marching", (2883, 3778))):
+        dr.rectangle((x0, 1040, x1, 1905), fill=(255, 255, 255))
+        meta = json.load(open(os.path.join(WORK, f"{name}.json")))
+        box = G.column_crop_boxes([[meta["png"]]], pad=6)[0]
+        G.paste_fit(cv, meta["png"], box, (x0, 1060, x1 - x0, 820))
+    dr.rectangle((2883, 1985, 3778, 2030), fill=(255, 255, 255))
+    dr.text((2887, 2015), "+ Laid past the edge, every tile cut at the outline", fill=G.RGB_TEXT_BLUE, font=font(29, True), anchor="ls")
+    cv.save(os.path.join(G.OUT_CATALAN, "10_algorithms_comparison.jpg"), quality=92)
+
+
+# ============================================================================
 # Rendering and composition
 # ============================================================================
 def render_panel(name: str, w: int = 2380, h: int = 1860) -> None:
@@ -287,6 +330,8 @@ def main() -> None:
         return
     if args.slide == "16":
         build_slide16()
+    if args.slide == "10":
+        build_slide10()
 
 
 if __name__ == "__main__":

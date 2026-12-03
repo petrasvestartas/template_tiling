@@ -158,20 +158,26 @@ def lay(chart: CourseChart, units: Iterable[tuple[float, float, float, float, fl
 
 def running_bond(chart: CourseChart, length: float, width: float, joint: float,
                  pattern: Sequence[Sequence[tuple[float, str]]] = (((None, "A"),),),
-                 stagger: Sequence[float] | None = None) -> list[tuple]:
-    """Chart units of courses of tiles laid lengthwise; ``pattern[k]`` the (length, kind) cycle of course k."""
+                 stagger: Sequence[float] | None = None, angle: float = 0.0) -> list[tuple]:
+    """Chart units of courses of tiles laid lengthwise; ``pattern[k]`` the (length, kind) cycle of course k.
+    With ``angle`` the courses run at that angle to the chart's courses."""
     a0, a1, b0, b1 = chart.extent()
+    reach = np.hypot(max(abs(a0), abs(a1)), max(abs(b0), abs(b1))) if angle else 0.0
+    ra0, ra1, rb0, rb1 = (-reach, reach, -reach, reach) if angle else (a0, a1, b0, b1)
+    rot = np.array([[np.cos(angle), -np.sin(angle)], [np.sin(angle), np.cos(angle)]])
     pitch = width + joint
     if stagger is None:
         stagger = (0.0, 0.5 * (length + joint))
     units = []
-    for k in range(int(np.floor(b0 / pitch)), int(np.ceil(b1 / pitch)) + 1):
+    for k in range(int(np.floor(rb0 / pitch)), int(np.ceil(rb1 / pitch)) + 1):
         cyc = [(length if ln is None else ln, kind) for ln, kind in pattern[k % len(pattern)]]
         period = sum(ln + joint for ln, _ in cyc)
-        a = stagger[k % len(stagger)] - np.ceil((stagger[k % len(stagger)] - a0) / period + 1) * period
-        while a < a1 + period:
+        a = stagger[k % len(stagger)] - np.ceil((stagger[k % len(stagger)] - ra0) / period + 1) * period
+        while a < ra1 + period:
             for ln, kind in cyc:
-                units.append((a + 0.5 * ln, (k + 0.5) * pitch, 0.0, ln, width, kind, k))
+                c = rot @ np.array([a + 0.5 * ln, (k + 0.5) * pitch])
+                if a0 <= c[0] <= a1 and b0 <= c[1] <= b1:
+                    units.append((c[0], c[1], angle, ln, width, kind, k))
                 a += ln + joint
     return units
 
