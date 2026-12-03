@@ -1036,8 +1036,8 @@ std::vector<TileCpp> make_tile_with_domain(
                                 std::vector<Eigen::MatrixXd>&& p_in, bool out_cut) -> std::optional<TileCpp> {
         Eigen::VectorXd proj_u = (v_in.rowwise() - c.transpose()) * ex;
         Eigen::VectorXd proj_v = (v_in.rowwise() - c.transpose()) * ey;
-        if ((proj_u.maxCoeff() - proj_u.minCoeff()) < 0.0022 ||
-            (proj_v.maxCoeff() - proj_v.minCoeff()) < 0.0020) {
+        if ((proj_u.maxCoeff() - proj_u.minCoeff()) < 1e-5 ||
+            (proj_v.maxCoeff() - proj_v.minCoeff()) < 1e-5) {
             return std::nullopt;
         }
         TileCpp t;
@@ -1384,7 +1384,7 @@ bool bevel_trim_cut_tile_against_obstacle(TileCpp& t, const TileCpp& obs, double
         Eigen::VectorXd proj_v = (cand.verts.rowwise() - cand.c.transpose()) * cand.ey;
         double du = proj_u.maxCoeff() - proj_u.minCoeff();
         double dv = proj_v.maxCoeff() - proj_v.minCoeff();
-        if (du < 0.0022 || dv < 0.0020) continue;
+        if (du < 1e-5 || dv < 1e-5) continue;
 
         if (cand.parts.size() <= 1) {
             cand.parts = {cand.verts};
@@ -1794,7 +1794,7 @@ std::vector<TileCpp> march_branch_tiles_cpp(
     std::vector<TileCpp> branch_tiles;
     branch_tiles.reserve(back_stations.size());
     for (const auto& st : back_stations) {
-        auto made = make_tile_with_domain(st.c, st.ex, st.ey, st.ez, &dom, st.L_tile, kTileW, kTileT, 0.0018, true);
+        auto made = make_tile_with_domain(st.c, st.ex, st.ey, st.ez, &dom, st.L_tile, kTileW, kTileT, 0.0, true);
         for (auto& t : made) {
             // Check against immediate neighbours along the same branch (voussoir-tapering head joint across concave valleys!)
             bool ok = true;

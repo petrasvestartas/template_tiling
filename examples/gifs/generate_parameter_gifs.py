@@ -807,14 +807,14 @@ def build_gif_1(compose_only: bool = False) -> None:
 # GIF 2: Signed Distance & Signed Heat Source Sweep on MADA (`21_gif_sdf_sources_sweep.gif`)
 # ============================================================================
 GIF2_SPECS = [
-    ("west_wall",     "1. Single West Wall Springing (x = 0) → Global Seam-Free Arch Courses"),
-    ("sw_foot",       "2. Single South-West Foot (43–46) → Smooth Concentric Fan Across Both Lobes"),
-    ("south_feet",    "3. Both South Floor Feet (43–46 & 77–79) → Smooth Northward Climbing Arches"),
-    ("smooth_global", "4. All 5 Floor Supports (Signed Heat Method) → Global Level Courses (0 Seams)"),
-    ("openings",      "5. Skylight Opening Rims (1 & 2) → Concentric Oculus Rings + Central Seam"),
-    ("five_voronoi",  "6. Partitioned 5-Support Fans → Multi-Patch Voronoi Medial Seams"),
-    ("arm_raw",       "7. 4-Arm Perimeter Guides (Sharp Geodesic l_vec = 0.06 m) → Angular Seams"),
-    ("arm_smooth",    "8. 4-Arm Perimeter Guides + C2 Eikonal Polish (l_vec = 0.42 m) → Smooth Seams"),
+    ("west_wall",     "Source: the west wall"),
+    ("sw_foot",       "Source: the south-west foot"),
+    ("south_feet",    "Source: both south feet"),
+    ("smooth_global", "Source: all five feet"),
+    ("openings",      "Source: the two skylight rims"),
+    ("five_voronoi",  "Five feet, one fan each, seams between them"),
+    ("arm_raw",       "Four arm edges, sharp field"),
+    ("arm_smooth",    "Four arm edges, smoothed field"),
 ]
 
 
@@ -839,7 +839,6 @@ def render_gif2_frame(frame_idx: int) -> None:
     top = M["top_surface"]
     V_vis = np.ascontiguousarray(top["V"], dtype=np.float64)
     T_vis = np.ascontiguousarray(top["T"], dtype=np.int32)
-    surf_l3 = _mada_cpp.SmoothOffsetGridCpp(S._cpp, float(mt.OFFSET[3]))
 
     # True perforated tiling domain mesh (where supports, arms & skylight rims are TRUE 1D boundaries -> 0 gradient cancellation!)
     Vt_raw, Tt_raw, _, _ = surfaces.mesh_polygon_on_shell(Omega_tiling, S, offset=top["offset"], h_mesh=0.032, h_edge=0.018)
@@ -881,6 +880,67 @@ def render_gif2_frame(frame_idx: int) -> None:
         dxy = Vc[outside, :2] - V_dom[bv, :2]
         out[outside] = phi_d[bv] + np.sum(gv_xy[bv] * dxy, axis=1)
         return np.ascontiguousarray(out, dtype=np.float64)
+
+    # Distance from the floor line of each support: the source is the carrier below z = 0 at that foot (the foot tab), so
+    # phi = 0 on the floor contour itself and the courses run level with the floor cut; a support with no foot below the
+    # floor (the west wall) is its own segment.
+    def floor_field(lines: list[LineString], l_vec: float) -> np.ndarray:
+        src = []
+        for ls in lines:
+            dist = np.array([ls.distance(Point(p[0], p[1])) for p in V_dom])
+            below = np.flatnonzero((dist < 0.4) & (V_dom[:, 2] <= 0.0))
+            src.append(below if len(below) else np.flatnonzero(dist < 0.02))
+        return sd._solve_c2_unit_geodesic_field(V_dom, T_dom, np.unique(np.concatenate(src)), l_vec=l_vec)
+
+    # Flat 140 x 65 x 20 mm tiles along the iso-courses of phi on an over-extended carrier, cut plumb at the domain
+    # outline and flat at the floor, every piece kept, interior tiles whole.
+    def lay_flat_courses(Vm: np.ndarray, Tm: np.ndarray, phi_m: np.ndarray, domain) -> list[dict]:
+        from stereotomy.flat_tiles import Tile, cut_tile, solid
+        L_t, W_t, T_t, J_t = 0.140, 0.065, 0.020, 0.006
+        fn = np.cross(Vm[Tm[:, 1]] - Vm[Tm[:, 0]], Vm[Tm[:, 2]] - Vm[Tm[:, 0]])
+        fn *= np.sign(fn[:, 2:3] + 1e-15)
+        vn = np.zeros_like(Vm)
+        for k_c in range(3):
+            np.add.at(vn, Tm[:, k_c], fn)
+        vn /= np.maximum(np.linalg.norm(vn, axis=1, keepdims=True), 1e-15)
+        vtree = cKDTree(Vm)
+        phi_m = np.ascontiguousarray(phi_m, dtype=np.float64)
+        fld = _mada_cpp.evaluate_scalar_field_gradients(Vm, Tm, phi_m)
+        anchor_xy = np.asarray(domain.representative_point().coords[0])
+        floor = ((0.0, 0.0, 0.0), (0.0, 0.0, -1.0))
+        west_wall = ((0.0, 0.0, 0.0), (-1.0, 0.0, 0.0))
+        out = []
+        # courses centred on (k + 1/2)(W + J): the first one sits on the source, at most one more below it (cut by the floor)
+        k_first = int(np.floor(max(float(phi_m.min()), -(W_t + J_t)) / (W_t + J_t)))
+        for course in range(k_first, int(np.ceil(float(phi_m.max()) / (W_t + J_t)))):
+            lv = (course + 0.5) * (W_t + J_t)
+            for br in _mada_cpp.extract_course_curves_cpp(Vm, Tm, phi_m, float(lv), np.asarray(fld.G), np.asarray(fld.N_f)):
+                pl = np.asarray(br, float)
+                if len(pl) < 2:
+                    continue
+                sl = np.concatenate([[0.0], np.cumsum(np.linalg.norm(np.diff(pl, axis=0), axis=1))])
+                s0 = sl[int(np.argmin(np.linalg.norm(pl[:, :2] - anchor_xy, axis=1)))] + 0.5 * (course % 2) * (L_t + J_t)
+                k0 = int(np.floor((0.0 - s0) / (L_t + J_t))) - 1
+                for s_t in s0 + (L_t + J_t) * np.arange(k0, k0 + int(sl[-1] / (L_t + J_t)) + 3):
+                    if s_t < -0.5 * L_t or s_t > sl[-1] + 0.5 * L_t:
+                        continue
+                    s_c = float(np.clip(s_t, 0.0, sl[-1]))
+                    i = min(int(np.searchsorted(sl, s_c, side="right")) - 1, len(pl) - 2)
+                    tg = pl[i + 1] - pl[i]
+                    c = pl[i] + tg * (s_c - sl[i]) / max(sl[i + 1] - sl[i], 1e-12) + tg / max(np.linalg.norm(tg), 1e-12) * (s_t - s_c)
+                    # the tile's direction is its chord along the course, which no kink of the curve can turn
+                    ends = [pl[min(int(np.searchsorted(sl, np.clip(s_c + h, 0.0, sl[-1]))), len(pl) - 1)] for h in (-0.5 * L_t, 0.5 * L_t)]
+                    if np.linalg.norm(ends[1] - ends[0]) > 0.5 * L_t:
+                        tg = ends[1] - ends[0]
+                    n = vn[vtree.query(c)[1]]
+                    ex = tg - (tg @ n) * n
+                    ex /= np.linalg.norm(ex)
+                    tile = Tile(c, ex, np.cross(n, ex), n, L_t, W_t, T_t, course=course)
+                    pieces, was_cut = cut_tile(tile, domain, [floor, west_wall])
+                    for piece in pieces:
+                        sd_ = solid(tile, piece)
+                        out.append({"verts": sd_["vertices"], "faces": sd_["faces"], "is_cut": was_cut, "course": course})
+        return out
 
     guide_polys_3d: list[np.ndarray] = []
     seam_segs_3d: list[tuple[np.ndarray, np.ndarray]] = []
@@ -927,19 +987,16 @@ def render_gif2_frame(frame_idx: int) -> None:
                         if len(pts_hit) == 2:
                             seam_segs_3d.append((pts_hit[0], pts_hit[1]))
 
-        cpp_obs = []
         for gi, (d_gi, bp) in enumerate(zip(D_c, branch_polys)):
             if bp.is_empty:
                 continue
             others = [branch_polys[j] for j in range(n_br) if j != gi and not branch_polys[j].is_empty]
             dom_r = bp.difference(shapely.union_all(others).buffer(0.003, join_style=1)).intersection(Omega_tiling).buffer(0) if others else bp
-            geoms_g = [dom_r] if dom_r.geom_type == "Polygon" else [g for g in getattr(dom_r, "geoms", []) if g.area > 0.0015]
+            geoms_g = [dom_r] if dom_r.geom_type == "Polygon" else [g for g in getattr(dom_r, "geoms", []) if g.area > 0.0]
             if not geoms_g:
                 continue
             dom_gi = geoms_g[0] if len(geoms_g) == 1 else shapely.MultiPolygon(geoms_g)
-            cts = mt.tile_field_domain(S, surf_l3, Vc, Tc, {"phi": d_gi}, dom_gi, layer_id=3, group_name=f"{prefix}_{gi}", hard_obstacles_cpp=cpp_obs)
-            tiles_l3.extend(cts)
-            cpp_obs.extend(t["_cpp"] for t in cts)
+            tiles_l3.extend(lay_flat_courses(Vc, Tc, d_gi, dom_gi))
         return phi_v
 
     if mode_key == "west_wall":
@@ -947,34 +1004,31 @@ def render_gif2_frame(frame_idx: int) -> None:
         phi = tf["phi"]
         guide_polys_3d = tf.get("guide_polylines", [])
         Vt_til, Tt_til, phi_til = tf["V_tiling"], tf["T_tiling"], tf["phi_tiling"]
-        tiles_l3 = mt.tile_field_domain(S, surf_l3, Vt_til, Tt_til, {"phi": phi_til}, Omega_tiling, layer_id=3, group_name="g2")
+        tiles_l3 = lay_flat_courses(np.ascontiguousarray(Vt_til, dtype=np.float64), np.ascontiguousarray(Tt_til, dtype=np.int32), phi_til, Omega_tiling)
     elif mode_key == "sw_foot":
         ls = LineString([X[43], X[46]])
-        src_d = bnd_dom[[ls.distance(Point(V_dom[vi, 0], V_dom[vi, 1])) < 0.22 for vi in bnd_dom]]
-        phi_d = sd._solve_c2_unit_geodesic_field(V_dom, T_dom, src_d, l_vec=0.45)
+        phi_d = floor_field([ls], 0.45)
         phi_c = _extrapolate_dom_field_to_vc(phi_d)
         phi = np.maximum(0.0, sd._interpolate_phi_2d(V_dom, T_dom, phi_d, V_vis))
         guide_polys_3d.append(S.offset_point(np.linspace(X[43], X[46], 20), top["offset"] + 0.014))
-        tiles_l3 = mt.tile_field_domain(S, surf_l3, Vc, Tc, {"phi": phi_c}, Omega_tiling, layer_id=3, group_name="g2")
+        tiles_l3 = lay_flat_courses(Vc, Tc, phi_c, Omega_tiling)
     elif mode_key == "south_feet":
         ls1, ls2 = LineString([X[43], X[46]]), LineString([X[77], X[79]])
-        src_d = bnd_dom[[min(ls1.distance(Point(V_dom[vi, 0], V_dom[vi, 1])), ls2.distance(Point(V_dom[vi, 0], V_dom[vi, 1]))) < 0.22 for vi in bnd_dom]]
-        phi_d = sd._solve_c2_unit_geodesic_field(V_dom, T_dom, src_d, l_vec=0.48)
+        phi_d = floor_field([ls1, ls2], 0.48)
         phi_c = _extrapolate_dom_field_to_vc(phi_d)
         phi = np.maximum(0.0, sd._interpolate_phi_2d(V_dom, T_dom, phi_d, V_vis))
         guide_polys_3d.append(S.offset_point(np.linspace(X[43], X[46], 20), top["offset"] + 0.014))
         guide_polys_3d.append(S.offset_point(np.linspace(X[77], X[79], 20), top["offset"] + 0.014))
-        tiles_l3 = mt.tile_field_domain(S, surf_l3, Vc, Tc, {"phi": phi_c}, Omega_tiling, layer_id=3, group_name="g2")
+        tiles_l3 = lay_flat_courses(Vc, Tc, phi_c, Omega_tiling)
     elif mode_key == "smooth_global":
         supp_pairs = [(0, 10), (15, 18), (43, 46), (77, 79), (99, 100)]
         supp_lines = [LineString([X[a_s], X[b_s]]) for a_s, b_s in supp_pairs]
         for a_s, b_s in supp_pairs:
             guide_polys_3d.append(S.offset_point(np.linspace(X[a_s], X[b_s], 16), top["offset"] + 0.014))
-        src_all = bnd_dom[[min(ls_s.distance(Point(V_dom[vi, 0], V_dom[vi, 1])) for ls_s in supp_lines) < 0.22 for vi in bnd_dom]]
-        phi_d = sd._solve_c2_unit_geodesic_field(V_dom, T_dom, src_all, l_vec=0.58)
+        phi_d = floor_field(supp_lines, 0.58)
         phi_c = _extrapolate_dom_field_to_vc(phi_d)
         phi = np.maximum(0.0, sd._interpolate_phi_2d(V_dom, T_dom, phi_d, V_vis))
-        tiles_l3 = mt.tile_field_domain(S, surf_l3, Vc, Tc, {"phi": phi_c}, Omega_tiling, layer_id=3, group_name="g2")
+        tiles_l3 = lay_flat_courses(Vc, Tc, phi_c, Omega_tiling)
     elif mode_key == "openings":
         holes = list(M["Omega"].interiors)
         d_holes_dom = []
@@ -990,8 +1044,7 @@ def render_gif2_frame(frame_idx: int) -> None:
         for a_s, b_s in supp_pairs:
             ls_s = LineString([X[a_s], X[b_s]])
             guide_polys_3d.append(S.offset_point(np.linspace(X[a_s], X[b_s], 16), top["offset"] + 0.014))
-            src_s = bnd_dom[[ls_s.distance(Point(V_dom[vi, 0], V_dom[vi, 1])) < 0.22 for vi in bnd_dom]]
-            d_supp_dom.append(sd._solve_c2_unit_geodesic_field(V_dom, T_dom, src_s, l_vec=0.35))
+            d_supp_dom.append(floor_field([ls_s], 0.35))
         phi = _partition_and_tile_branches(d_supp_dom, "sup")
     else:  # arm_raw vs arm_smooth
         l_v = 0.04 if mode_key == "arm_raw" else 0.42
@@ -1008,7 +1061,6 @@ def render_gif2_frame(frame_idx: int) -> None:
 
     V, T = V_vis, T_vis
 
-    st_eval = _mada_cpp.evaluate_tile_set_cpp([t["_cpp"] for t in tiles_l3], 0.0)
     bmin, bmax = V.min(axis=0) - [0.1, 0.1, 0.05], V.max(axis=0) + [0.1, 0.1, 0.08]
     w_px, h_px = 1830, 1530
     pos, tgt = fit_camera_ortho_fixed(bmin, bmax, -60.0, 32.0, w_px, h_px, margin=0.87)
@@ -1046,11 +1098,9 @@ def render_gif2_frame(frame_idx: int) -> None:
         json.dump(
             {
                 "label": mode_label,
-                "total": int(st_eval.total),
-                "whole": int(st_eval.whole),
-                "cut": int(st_eval.outline_cut + st_eval.floor_cut),
-                "collisions": int(st_eval.collisions),
-                "min_mm": float(st_eval.min_mm),
+                "total": len(tiles_l3),
+                "whole": sum(not t["is_cut"] for t in tiles_l3),
+                "cut": sum(bool(t["is_cut"]) for t in tiles_l3),
             },
             fh,
         )
@@ -1103,14 +1153,14 @@ def build_gif_2(compose_only: bool = False) -> None:
         meta = json.load(open(os.path.join(WORK_DIR, f"g2_f{f}_meta.json")))
         cv = Image.new("RGB", (W, H), (255, 255, 255))
         dr = ImageDraw.Draw(cv)
-        dr.text((48, 22), "Signed Distance & Signed Heat Source Placement — Course Topology & Seam Sensitivity", fill=RGB_TEXT_BLUE, font=f_title)
+        dr.text((48, 22), "Where the courses start: distance fields from different sources on MADA", fill=RGB_TEXT_BLUE, font=f_title)
         draw_progress_pill(dr, 48, 82, 480, f, len(GIF2_SPECS), meta["label"], f_sub)
         dr.line([(48, 142), (W - 48, 142)], fill=RGB_RULE_BLUE, width=3)
 
         cw = (W - 96 - 36) // 2
         headers = [
-            "a) Scalar Field φ, Source Curves (Red) & Medial Seams",
-            f"b) 3D Masonry Tiling ({meta['total']} tiles: {meta['whole']} whole, {meta['cut']} cut, {meta['collisions']} clashes)",
+            "a) Distance field from the source (red), with its seams",
+            f"b) Flat 140 × 65 × 20 mm tiles: {meta['whole']:,} whole, {meta['cut']:,} cut at the outline",
         ]
         pngs = [
             os.path.join(WORK_DIR, f"g2_f{f}_field.png"),
@@ -1124,11 +1174,11 @@ def build_gif_2(compose_only: bool = False) -> None:
         draw_legend_row(
             dr,
             [
-                ((230, 30, 30), "Active Dirichlet / Signed-Heat Source"),
-                ((33, 145, 140), "Distance Field φ & Iso-Contours"),
-                (RGB_A, "Even Whole Course"),
-                (RGB_B, "Odd Staggered Course"),
-                (RGB_CUT, "Flush Arch / Seam Cut"),
+                ((230, 30, 30), "Source"),
+                ((33, 145, 140), "Distance field and courses"),
+                (RGB_A, "Whole tile, course A"),
+                (RGB_B, "Whole tile, course B"),
+                (RGB_CUT, "Tile cut at the outline, a seam or the floor"),
             ],
             48,
             200 + img_h + 62,
