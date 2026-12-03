@@ -159,6 +159,171 @@ def _tile_patch_layers(
 
 
 # ============================================================================
+# Flat tiles: 140 x 65 x 20 mm, laid past the outline along the course field, cut exactly at it
+# ============================================================================
+FLAT_L, FLAT_W, FLAT_T, FLAT_J, FLAT_BED = 0.140, 0.065, 0.020, 0.006, 0.010
+
+
+def _flat_h(lid):
+    """Height of layer lid's bottom face above the surface."""
+    return (lid - 1) * (FLAT_T + FLAT_BED)
+
+
+def _flat_planes(clip_planes):
+    """Rows (nx, ny, nz, d) keeping n . p >= d, as flat_tiles (origin, normal) half-spaces keeping normal . (p - origin) <= 0."""
+    out = []
+    for row in np.atleast_2d(np.asarray(clip_planes, dtype=np.float64)):
+        n = row[:3] / np.linalg.norm(row[:3])
+        out.append((n * row[3] / np.linalg.norm(row[:3]), -n))
+    return out
+
+
+def _flat_trim(surf, outer_uv, holes_uv, h):
+    """The trim outline of a patch at height h above the surface: its loops in uv, densified, with their points on the
+    offset surface, and a grid of the offset surface to start projections from."""
+    from shapely.geometry import Polygon
+
+    loops = []
+    for uv in [outer_uv] + list(holes_uv):
+        uv = np.asarray(uv, dtype=np.float64)
+        closed = np.vstack([uv, uv[:1]])
+        t = np.concatenate([[0.0], np.cumsum(np.linalg.norm(np.diff(closed, axis=0), axis=1))])
+        ts = np.linspace(0.0, t[-1], max(600, len(uv) * 4), endpoint=False)
+        dense = np.ascontiguousarray(np.column_stack([np.interp(ts, t, closed[:, 0]), np.interp(ts, t, closed[:, 1])]))
+        loops.append((dense, np.asarray(surf.eval_offset_points(dense, float(h)))))
+    ku, kv = np.asarray(surf.ku), np.asarray(surf.kv)
+    lo, hi = np.array([ku[surf.p], kv[surf.q]]), np.array([ku[-surf.p - 1], kv[-surf.q - 1]])
+    gu, gv = np.meshgrid(np.linspace(lo[0], hi[0], 160), np.linspace(lo[1], hi[1], 160))
+    grid_uv = np.ascontiguousarray(np.column_stack([gu.ravel(), gv.ravel()]))
+    grid = np.asarray(surf.eval_offset_points(grid_uv, float(h)))
+    return dict(surf=surf, h=float(h), loops=loops, poly_uv=Polygon(loops[0][0], [lp[0] for lp in loops[1:]]).buffer(0),
+                tree=cKDTree(np.vstack([lp[1] for lp in loops])), grid_uv=grid_uv, grid=cKDTree(grid), lo=lo, hi=hi)
+
+
+def _flat_solids(tiles, trim, planes, lid, near=0.35):
+    """Every tile cut at the trim outline and the planes, one solid per kept piece. The outline is carried into the
+    tile's plane along its normal: exactly for the trim points within ``near`` of the tile, by the surface's tangent
+    map at the tile beyond, so a tile on a steep leg is cut square through its thickness, never plumb."""
+    from shapely.geometry import Point, Polygon
+    from stereotomy.flat_tiles import cut_tile, solid
+
+    if not tiles:
+        return []
+    surf, h = trim["surf"], trim["h"]
+    mids = np.array([t.centre + (t.lift + 0.5 * t.thickness) * t.ez for t in tiles])
+
+    # each tile's middle point on the offset surface: its uv and the surface's tangents there
+    uv = trim["grid_uv"][trim["grid"].query(mids)[1]].copy()
+    eps = 1e-6
+    for _ in range(6):
+        S = np.asarray(surf.eval_offset_points(np.ascontiguousarray(uv), h))
+        Su = (np.asarray(surf.eval_offset_points(np.ascontiguousarray(uv + [eps, 0.0]), h)) - S) / eps
+        Sv = (np.asarray(surf.eval_offset_points(np.ascontiguousarray(uv + [0.0, eps]), h)) - S) / eps
+        Jm = np.stack([Su, Sv], axis=2)
+        r = mids - S
+        A = np.einsum("nki,nkj->nij", Jm, Jm) + 1e-12 * np.eye(2)
+        uv = np.clip(uv + np.linalg.solve(A, np.einsum("nki,nk->ni", Jm, r)[..., None])[..., 0], trim["lo"], trim["hi"] - eps)
+
+    dist = trim["tree"].query(mids)[0]
+    out = []
+    for i, tile in enumerate(tiles):
+        local = None
+        if dist[i] > near - 0.1:
+            if not trim["poly_uv"].contains(Point(uv[i])):
+                continue
+        else:
+            J = np.array([[tile.ex @ Su[i], tile.ex @ Sv[i]], [tile.ey @ Su[i], tile.ey @ Sv[i]]])
+            rings = []
+            for duv_loop, pts in trim["loops"]:
+                xy = (duv_loop - uv[i]) @ J.T
+                d = pts - mids[i]
+                close = np.linalg.norm(d, axis=1) < near
+                xy[close] = np.column_stack([d[close] @ tile.ex, d[close] @ tile.ey])
+                rings.append(xy)
+            local = Polygon(rings[0], rings[1:]).buffer(0)
+        pieces, was_cut = cut_tile(tile, None, planes, local=local)
+        for piece in pieces:
+            sd = solid(tile, piece)
+            out.append(dict(verts=np.asarray(sd["vertices"]), faces=sd["faces"], is_cut=bool(was_cut), course=int(tile.course), layer=int(lid)))
+    return out
+
+
+def _flat_course_layer(surf, UV, F, phi, trim, planes, lid, shift=0.0):
+    """Layer lid of flat tiles along the iso-courses of phi (one course every W + J) on the mesh (UV, F) of the
+    surface, cut at the plan outline and the planes."""
+    from stereotomy.flat_tiles import along_courses
+
+    h = _flat_h(lid)
+    UV = np.ascontiguousarray(UV, dtype=np.float64)
+    V = np.ascontiguousarray(surf.eval_offset_points(UV, float(h)), dtype=np.float64)
+    N = np.asarray(surf.eval_offset_normals(UV, float(h)))
+    N = N * np.sign(np.sum(N[:, 2]) + 1e-12)
+    F = np.ascontiguousarray(F, dtype=np.int32)
+    phi = np.ascontiguousarray(phi, dtype=np.float64)
+    fld = _mada_cpp.evaluate_scalar_field_gradients(V, F, phi)
+    pitch = FLAT_W + FLAT_J
+    off = 0.5 if lid % 2 == 0 else 0.0
+    courses = [
+        (k, br)
+        for k in range(int(np.floor(phi.min() / pitch)) - 1, int(np.ceil(phi.max() / pitch)) + 1)
+        for br in _mada_cpp.extract_course_curves_cpp(V, F, phi, float((k + 0.5 + off) * pitch), np.asarray(fld.G), np.asarray(fld.N_f))
+    ]
+    tree = cKDTree(V)
+    anchor = np.asarray(surf.eval_offset_points(np.asarray([trim["poly_uv"].representative_point().coords[0]]), float(h)))[0]
+    tiles = along_courses(courses, lambda c: N[tree.query(c)[1]], FLAT_L, FLAT_W, FLAT_J, FLAT_T, anchor, shift=shift + 0.5 * off, layer=lid)
+    return _flat_solids(tiles, trim, planes, lid)
+
+
+def _flat_spine_layer(surf, spine_uv, trim, planes, lid, shift=0.0):
+    """Layer lid of flat tiles in one course along a spine (a rib, a band, a border ring), cut at the outline and planes."""
+    from stereotomy.flat_tiles import along_courses
+
+    h = _flat_h(lid)
+    spine_uv = np.ascontiguousarray(spine_uv, dtype=np.float64)
+    P = np.asarray(surf.eval_offset_points(spine_uv, float(h)))
+    N = np.asarray(surf.eval_offset_normals(spine_uv, float(h)))
+    N = N * np.sign(np.sum(N[:, 2]) + 1e-12)
+    tree = cKDTree(P)
+    tiles = along_courses([(0, P)], lambda c: N[tree.query(c)[1]], FLAT_L, FLAT_W, FLAT_J, FLAT_T, P[len(P) // 2], shift=shift, layer=lid)
+    return _flat_solids(tiles, trim, planes, lid)
+
+
+def _flat_patch_layers(surf, outer_uv, holes_uv, source_fn, clip_planes, n_layers=2, h_uv=0.03, h_edge_uv=0.02, grow=0.30):
+    """A trimmed patch tiled in n_layers of flat tiles: the course field is solved on the patch and on the patch grown
+    ``grow`` m past its outer trim (its sources must lie on the patch), the courses laid over the grown patch and every tile cut
+    at the trim outline (square through its thickness) and the clip planes. Layer 2 is laid half a course and half a tile across layer 1."""
+    from shapely.geometry import Polygon, box
+
+    outer_uv = np.ascontiguousarray(outer_uv, dtype=np.float64)
+    holes_uv = [np.ascontiguousarray(hh, dtype=np.float64) for hh in holes_uv]
+    md0 = _mada_cpp.mesh_nurbs_uv_cgal(surf, outer_uv, holes_uv, 0.0, float(h_uv), float(h_edge_uv))
+    V0, UV0, F0 = np.asarray(md0.V), np.asarray(md0.UV), np.asarray(md0.F, dtype=np.int32)
+    field = source_fn(surf, V0, UV0, F0)
+
+    # the grown patch: the outer trim pushed out by `grow` metres (in uv by the mesh's own scale), inside the knots
+    e = np.vstack([F0[:, [0, 1]], F0[:, [1, 2]], F0[:, [2, 0]]])
+    scale = float(np.median(np.linalg.norm(V0[e[:, 0]] - V0[e[:, 1]], axis=1) / np.maximum(np.linalg.norm(UV0[e[:, 0]] - UV0[e[:, 1]], axis=1), 1e-12)))
+    ku, kv = np.asarray(surf.ku), np.asarray(surf.kv)
+    knots = box(ku[surf.p], kv[surf.q], ku[-surf.p - 1], kv[-surf.q - 1]).buffer(-1e-4)
+    grown = Polygon(outer_uv).buffer(grow / scale, join_style=2).intersection(knots)
+    if grown.geom_type != "Polygon":
+        grown = max(grown.geoms, key=lambda g: g.area)
+    mdx = _mada_cpp.mesh_nurbs_uv_cgal(surf, np.asarray(grown.exterior.coords[:-1]), holes_uv, 0.0, float(h_uv), float(h_edge_uv))
+    UVx, Fx = np.asarray(mdx.UV), np.asarray(mdx.F, dtype=np.int32)
+
+    # the field solved again on the grown patch: its sources are on the patch, so the courses run on past the trim
+    Vx = np.asarray(mdx.V)
+    phix = np.asarray(source_fn(surf, Vx, UVx, Fx).phi, dtype=np.float64)
+
+    planes = _flat_planes(clip_planes)
+    layers = []
+    for lid in range(1, n_layers + 1):
+        trim = _flat_trim(surf, outer_uv, holes_uv, _flat_h(lid) + 0.5 * FLAT_T)
+        layers.append(_flat_course_layer(surf, UVx, Fx, phix, trim, planes, lid))
+    return dict(mesh=md0, field=field, layers=layers)
+
+
+# ============================================================================
 # 9 Historical & Contemporary Catalan / Guastavino NURBS Vault Builders
 # ============================================================================
 
@@ -847,23 +1012,6 @@ def build_funicular_pavilion():
             np.ascontiguousarray(F, dtype=np.int32),
             oc_vs,
         ), dtype=np.float64)
-        # Light boundary-pinned vertex smoothing eliminates discrete 72-gon scallop ripples so the innermost oculus
-        # compression ring extracts as a single closed integer-brick hoop (zero ring-closure gaps!)
-        adj_oc: list[list[int]] = [[] for _ in range(len(V))]
-        for tri in F:
-            a_t, b_t, c_t = int(tri[0]), int(tri[1]), int(tri[2])
-            adj_oc[a_t].extend((b_t, c_t))
-            adj_oc[b_t].extend((a_t, c_t))
-            adj_oc[c_t].extend((a_t, b_t))
-        adj_oc = [sorted(set(nb)) for nb in adj_oc]
-        oc_mask = np.zeros(len(V), dtype=bool)
-        oc_mask[oc_vs] = True
-        for _ in range(4):
-            nxt_oc = d_oc.copy()
-            for vi in range(len(V)):
-                if not oc_mask[vi] and adj_oc[vi]:
-                    nxt_oc[vi] = 0.50 * d_oc[vi] + 0.50 * float(np.mean(d_oc[adj_oc[vi]]))
-            d_oc = nxt_oc
         return _mada_cpp.evaluate_scalar_field_gradients(
             np.ascontiguousarray(V, dtype=np.float64),
             np.ascontiguousarray(F, dtype=np.int32),
@@ -871,16 +1019,12 @@ def build_funicular_pavilion():
         )
 
     planes = np.array([[0.0, 0.0, 1.0, 0.0]])
-    out = _tile_patch_layers(
-        surf, outer_uv, [hole_uv], src_fn,
-        tile_L=0.280, tile_W=0.140, tile_T=0.015, joint_nom=0.008, bed=0.012,
-        n_layers=2, l2_cross=False, clip_planes=planes, h_uv=0.028, h_edge_uv=0.018, name="funicular_tripod",
-    )
+    out = _flat_patch_layers(surf, outer_uv, [hole_uv], src_fn, planes, h_uv=0.028, h_edge_uv=0.018)
     return _pack_vault_result(
         "09_funicular_pavilion",
         "Free-Form 3-Leg Funicular Pavilion (Map13 Brick-topia 2013)",
         "Span 5.60 m, crown 2.05 m, 3 floor feet + oculus | Smooth level compression courses (2 layers)",
-        [surf], [out["mesh"]], [out["field"]], out["layers_cpp"],
+        [surf], [out["mesh"]], [out["field"]], out["layers"],
     )
 
 
@@ -1740,8 +1884,18 @@ def build_uturn_stair():
 def _pack_vault_result(key, title, subtitle, surfs, meshes, fields, layers_cpp):
     layers_py = {}
     audit = {}
+    flat = any(isinstance(t, dict) for cts in layers_cpp for t in cts)
     for idx, cts in enumerate(layers_cpp):
         lid = idx + 1
+        if flat:
+            # flat tiles: whole and cut counts, and the pairs of tiles that touch (GJK distance under 0.1 mm)
+            layers_py[lid] = [t if isinstance(t, dict) else cpp_tile_to_dict(t) for t in cts]
+            n_cut = sum(bool(t["is_cut"]) for t in layers_py[lid])
+            verts = [np.ascontiguousarray(np.asarray(t["verts"], dtype=np.float64)) for t in layers_py[lid]]
+            centres = np.array([v.mean(axis=0) for v in verts]) if verts else np.zeros((0, 3))
+            touching = sum(1 for i, j in cKDTree(centres).query_pairs(0.17) if _mada_cpp.gjk_distance_3d(verts[i], verts[j]) < 1e-4)
+            audit[lid] = dict(total=len(cts), whole=len(cts) - n_cut, cut=n_cut, collisions=touching)
+            continue
         layers_py[lid] = [cpp_tile_to_dict(ct) for ct in cts]
         st = _mada_cpp.evaluate_tile_set_cpp(cts, 0.0)
         audit[lid] = dict(
@@ -1754,7 +1908,7 @@ def _pack_vault_result(key, title, subtitle, surfs, meshes, fields, layers_cpp):
             p50_mm=float(st.p50_mm),
             p90_mm=float(st.p90_mm),
         )
-    inter = _mada_cpp.audit_multi_layers_cpp(layers_cpp)
+    inter = [] if flat else _mada_cpp.audit_multi_layers_cpp(layers_cpp)
     audit["inter_layer"] = [
         dict(pair=(k + 1, k + 2), min_bed_mm=float(d_mm), collisions=int(cols))
         for k, (d_mm, cols) in enumerate(inter)
