@@ -6,7 +6,10 @@ adjacency list, `optimal_bricks` edge matching with a stacking penalty, trim), a
 Instant Meshes (Jakob et al. 2015, `pip install pynanoinstantmeshes`): it keeps the quad size within about 1 % and
 leaves a few triangles and pentagons where it has to, which become closers. QuadriFlow (Huang et al. 2018,
 `pip install pyQuadriFlow`, no macOS wheel) gives pure quads by letting their size drift by about 6 %, more than
-140 mm bricks with 6 mm joints can follow.
+fixed-size tiles with 6 mm joints can follow.
+
+The tile is the MADA top layer's, 240 x 115 x 20 mm: the prototype's top layer is laid in tiles of about 24 x 12 cm
+(FABRICATE 2014 Fig. 6), larger than the 140 x 65 mm tiles of its ribs and fills.
 """
 import time
 
@@ -30,8 +33,9 @@ from shapely.geometry import Polygon
 from cpp_ext import _mada_cpp
 from masonry_tiling import shapely_to_cpp_polys
 
-CELL = 0.073                                   # half a brick cell: (140 + 6) / 2 along the course, 65 + 8 across
-TILE_L, TILE_W, TILE_T, HALF_L = 0.140, 0.065, 0.020, 0.067
+TILE_L, TILE_W, TILE_T = 0.240, 0.115, 0.020    # the top layer's tile
+HALF_L = 0.5 * (TILE_L - 0.006)                 # a half bat: half a tile less half a 6 mm head joint
+CELL = 0.5 * (TILE_L + 0.006)                   # half a brick cell: (240 + 6) / 2 along the course, 115 + 8 across
 RANK = {"closer": 0, "half": 1, "brick": 2}     # which tile gives way when two are too close
 
 
@@ -786,17 +790,17 @@ def lay_tiles(X, groups, region, surf, lower, gap=0.005, iters=400):
 # measures
 # ----------------------------------------------------------------------------------------------------------------------
 
-def stacked_joints(tiles, tol=0.015):
-    """Head joints running on across a bed joint, among whole 140 mm tiles: two near-parallel tiles in neighbouring
-    courses (centres 40 to 110 mm apart across the course, overlapping along it) with a head end of one within `tol`
-    of a head end of the other. Returns (stacked, neighbouring pairs)."""
-    whole = [t for t in tiles if not t.is_cut and np.ptp(np.asarray(t.verts) @ np.asarray(t.ex)) > 0.13]
+def stacked_joints(tiles, length=TILE_L, width=TILE_W, tol=0.015):
+    """Head joints running on across a bed joint, among whole tiles `length` long and `width` wide: two near-parallel
+    tiles in neighbouring courses (centres 25 mm less to 45 mm more than a width apart across the course, overlapping
+    along it) with a head end of one within `tol` of a head end of the other. Returns (stacked, neighbouring pairs)."""
+    whole = [t for t in tiles if not t.is_cut and np.ptp(np.asarray(t.verts) @ np.asarray(t.ex)) > length - 0.010]
     C = np.array([t.c for t in whole])
     stacked = checked = 0
-    for i, j in cKDTree(C).query_pairs(0.2):
+    for i, j in cKDTree(C).query_pairs(length + 0.060):
         a, b = whole[i], whole[j]
         ex, ey = np.asarray(a.ex), np.asarray(a.ey)
-        if abs(ex @ np.asarray(b.ex)) < 0.866 or not 0.04 < abs((C[j] - C[i]) @ ey) < 0.11:
+        if abs(ex @ np.asarray(b.ex)) < 0.866 or not width - 0.025 < abs((C[j] - C[i]) @ ey) < width + 0.045:
             continue
         u = (np.asarray(a.verts) - C[i]) @ ex
         v = (np.asarray(b.verts) - C[i]) @ ex

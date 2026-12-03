@@ -3,13 +3,14 @@
 The quad-mesh brick matching of Du, Van Mele & Block (IASS 2023) as a colleague runs it in Grasshopper, automated:
 the surface grown past its outline and remeshed at half a brick cell, the adjacency of the quads, `optimal_bricks`
 pairing them into bricks with a penalty on head joints in line, and the cells past the outline trimmed. Here on step
-4's top layer surface, with the same 140 x 65 x 20 mm tiles:
+4's top layer surface, in the top layer's 240 x 115 x 20 mm tiles (step 4 lays 140 x 65 mm):
   - the layer 3 surface, cleared above layer 2 as step 4 makes it, grown 25 cm past the plan outline and remeshed at
-    73 mm (140 + 6 mm head joint, 65 + 8 mm bed joint) by Instant Meshes: quads, a few triangles and pentagons
+    123 mm (240 + 6 mm head joint, 115 + 8 mm bed joint) by Instant Meshes: quads, a few triangles and pentagons
   - quads paired into bricks by an integer program (HiGHS, windows of 300 quads): bricks along step 4's courses
     preferred, head joints in line penalised; unpaired quads become half bats, triangles and pentagons closers
   - the cells relaxed toward their templates on the surface, one tile laid on each, pushed apart to >= 5 mm joints,
-    closers cut to their cell, everything cut exactly at the outline, seated above layer 2, fit-cut where still tight
+    closers cut to their cell, everything cut exactly at the outline and at step 4's seams on the valley creases, each
+    piece resting on its own bed above layer 2, fit-cut where still tight
   - measured as step 4 is (collisions, joints, layer 2 bed) and by the head joints stacked over the course below
 
     pip install pynanoinstantmeshes
@@ -54,9 +55,10 @@ QV, QP = quad_bricks.instant_meshes(V, T)
 sides = np.bincount([len(q) for q in QP])
 print(f"8. quad mesh: {sides[4]} quads, {sides[3]} triangles, {sides[5:].sum()} pentagons and more")
 
-# weights: 1 on the layer, 0.25 in a 16 cm band past the outline (partners of the bricks cut there), 0 beyond
+# weights: 1 on the layer, 0.25 in a band of two cells past the outline (partners of the bricks cut there), 0 beyond
 outlines = [Polygon(QV[q][:, :2]) for q in QP]
-weight = np.where(shapely.intersects(outlines, region), 1.0, np.where(shapely.intersects(outlines, region.buffer(0.16)), 0.25, 0.0))
+band = region.buffer(2.2 * quad_bricks.CELL)
+weight = np.where(shapely.intersects(outlines, region), 1.0, np.where(shapely.intersects(outlines, band), 0.25, 0.0))
 
 # courses: along the level lines of step 4's top course field, at every quad
 top = fields["top_field"]
@@ -74,14 +76,16 @@ print(f"   {count['brick']} bricks, {count['half']} half bats, {count['closer']}
 # cells relaxed toward their templates on the surface
 X = quad_bricks.relax(QV, groups, surf)
 
-# tiles: laid on the cells, pushed apart, cut at the outline, seated above layer 2, fit-cut where still tight
-tiles, kinds = quad_bricks.lay_tiles(X, groups, region, surf, step4_tiles[2])
+# tiles: laid on the cells, pushed apart, cut at the outline and at step 4's seams on the valley creases, rested on
+# their bed above layer 2, fit-cut where still tight
+tiles, kinds = quad_bricks.lay_tiles(X, groups, fields["Omega_l3"], surf, step4_tiles[2])
 
 # measured as step 4 is, beside step 4's own layer 3
-for name, layer in (("step 4 courses", step4_tiles[3]), ("matched bricks", tiles)):
+for name, layer, size in (("step 4 courses", step4_tiles[3], (masonry_tiling.TILE_L, masonry_tiling.TILE_W)),
+                          ("matched bricks", tiles, (quad_bricks.TILE_L, quad_bricks.TILE_W))):
     st = _mada_cpp.evaluate_tile_set_cpp(layer, 0.0)
     bed = _mada_cpp.audit_inter_layer_cpp(step4_tiles[1], step4_tiles[2], layer)
-    n_stacked, n_pairs = quad_bricks.stacked_joints(layer)
+    n_stacked, n_pairs = quad_bricks.stacked_joints(layer, *size)
     print(f"   {name}: {st.total} tiles ({st.whole} whole) | joints p10/p50/p90 {st.p10_mm:.1f}/{st.p50_mm:.1f}/"
           f"{st.p90_mm:.1f} mm, min gap {st.min_mm:.2f} mm, collisions {st.collisions} | layer 2 bed "
           f"{bed.min_bed_23_mm:.2f} mm ({bed.collisions_23} collisions) | head joints stacked {100 * n_stacked / n_pairs:.1f}%")

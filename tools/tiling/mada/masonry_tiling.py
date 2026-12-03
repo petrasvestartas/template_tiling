@@ -844,5 +844,6 @@ def build_three_layer_tiling(M, log=print, top_mode="smooth_arch"):
         patch_fields=patch_fields_vis,
         patch_fields_tiling=patch_fields,
         Omega_tiling=Omega_tiling,
+        Omega_l3=Omega_l3,
         audit=audit,
     )
