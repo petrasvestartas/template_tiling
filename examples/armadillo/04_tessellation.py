@@ -46,13 +46,14 @@ stripes of DETAIL 2016, Fig. 10b. The lines were read from the stones (the line 
 course line, the one that ends there a head joint); rules do not give them: with the course lines as built, head
 joints set evenly along each course, with the number of stones as built, come within 10 cm of the built ones for 58 %.
 FIELD = "patches" takes the course lines from a rough global subdivision instead (PATCHES, a JSON file): 30 smooth lines
-(B-splines, 170 control points in all), 15 that bound 11 strips of the vault (one from each support, the leg in two,
+(B-splines, 145 control points in all), 15 that bound 11 strips of the vault (one from each support, the leg in two,
 and two along each arm between an opening and the edge) and 15 short ones at the centre, round the three singular
 points. Inside a strip a course line is a blend of the strip's two ends: where the distance on the surface to the first
 (a support or a line, by the heat method) is a given share of the sum of the distances to both, so it is an offset of
-the support next to a support and of the line next to a line. That generates 39 of the 69 course lines, 2.3 cm from
-the built ones on average and 99 % of their length within 10 cm; with the head joints of LINES ending on them, the 399
-voussoirs have their joints 1.5 cm from the stones' on average (measured on the thrust surface), 96 % within 5 cm.
+the support next to a support and of the line next to a line. That generates 39 of the 69 course lines, 2.6 cm from
+the built ones on average and all of their length within 10 cm; with the head joints of LINES ending on them, the 399
+voussoirs have their joints 2.0 cm from the stones' on average (measured on the thrust surface), 94 % within 5 cm.
+Every course line is a smooth cubic spline (a knot every KNOTS), as in the course drawing of AAG 2016, Fig. 6b.
 The courses of the vault were drawn by hand from geodesic curves, guided by the force-aligned mesh of the thrust
 surface (AAG 2016, section 3.2); the lines and shares here were read from the stones as built.
 FIELD = "built" gives every triangle of the thrust surface the stone above it (along the surface normal) instead; phi
@@ -75,6 +76,7 @@ import potpourri3d as pp3d
 from compas.colors import Color
 from compas.datastructures import Mesh
 from scipy.interpolate import BSpline
+from scipy.interpolate import make_lsq_spline
 from scipy.sparse import coo_matrix
 from scipy.sparse import diags
 from scipy.sparse import vstack as sparse_vstack
@@ -90,6 +92,7 @@ MESH = 0.06                                           # m, longest edge of the t
 FIELD = "lines"                                       # "lines" (drawn joint lines), "patches" (strips between a few lines), "guides", "built" (the stones), "edges", "distance", "force" (rules)
 LINES = os.path.join(HERE, "..", "..", "data", "templates", "armadillo", "armadillo_joint_lines.json")  # FIELD = "lines"; the head joints of "patches"
 PATCHES = os.path.join(HERE, "..", "..", "data", "templates", "armadillo", "armadillo_course_patches.json")  # FIELD = "patches"
+KNOTS = 1.5                                           # m, FIELD = "patches": every course line is smoothed on the surface into a cubic spline with a knot this often
 SNAP = 0.15                                           # m, FIELD = "patches": a line that ends this close to a course line ends on it
 JOINTS = True                                         # False: the course lines alone, without the head joints (the course stripes)
 REACH = 0.25                                          # m, a drawn line that ends free is carried on this far, across the edge
@@ -569,7 +572,16 @@ if FIELD in ("lines", "patches"):
             control = np.array(control, float)
             degree = min(3, len(control) - 1)
             knots = np.concatenate([[0] * degree, np.linspace(0, 1, len(control) - degree + 1), [1] * degree])
-            return np.array([onto_surface(point)[1] for point in BSpline(knots, control, degree)(np.linspace(0, 1, 20 * len(control)))])
+            return smoothed(np.array([onto_surface(point)[1] for point in BSpline(knots, control, degree)(np.linspace(0, 1, 40 * len(control)))]))
+
+        def smoothed(points):
+            """a cubic spline through points on the surface (a knot every KNOTS, the ends held). The thrust surface is the
+            network in flat triangles, so the spline is left as it is, a centimetre off it, and not laid back on its folds."""
+            curve = Curve(points, False)
+            s_ = np.linspace(0, 1, max(8, int(curve.length / 0.02)))
+            knots = np.concatenate([[0] * 3, np.linspace(0, 1, max(2, int(round(curve.length / KNOTS)) + 1)), [1] * 3])
+            spline_ = make_lsq_spline(s_, curve.at(s_ * curve.length), knots, k=3, w=np.where((s_ == 0) | (s_ == 1), 100.0, 1.0))
+            return spline_(np.linspace(0, 1, max(2, int(curve.length / 0.05))))
 
         def distance_to(line):
             dense = np.vstack([a_ + np.linspace(0, 1, max(2, int(np.linalg.norm(b_ - a_) / 0.01)))[:, None] * (b_ - a_) for a_, b_ in zip(line[:-1], line[1:])])
@@ -591,7 +603,7 @@ if FIELD in ("lines", "patches"):
             for at in patch["at"]:
                 pieces = [Curve(points, False) for points, closed in isolines(at, share, between)]
                 piece = min([c for c in pieces if c.length > 0.3], key=lambda c: (to_first + to_last)[vertex_tree.query(c.points)[1]].mean())
-                course_lines.append(piece.at(np.linspace(0, piece.length, max(2, int(piece.length / 0.05)))))
+                course_lines.append(smoothed(piece.points))   # the level set follows the triangles and the corners of the support
 
         # a course line or head joint that ends within SNAP of another course line ends on it, at a point of that line
         def closest_on(line, point):
