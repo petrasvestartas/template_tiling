@@ -270,8 +270,23 @@ def closest_points(P, V, F):
 # every vertex goes onto the smooth surface of the network's Loop subdivision, the supports stay where they are
 if LOOP:
     smooth_V, smooth_F = loop_subdivision(network_V, network_F, network_support.copy(), LOOP)
-    moved = ~support
-    V[moved] = closest_points(V[moved], smooth_V, smooth_F)
+    E = np.sort(np.vstack([smooth_F[:, [0, 1]], smooth_F[:, [1, 2]], smooth_F[:, [2, 0]]]), axis=1)
+    E, count = np.unique(E, axis=0, return_counts=True)
+    smooth_rim = E[count == 1]                         # the rim of the smooth surface: the B-splines of the free edges
+    E = np.sort(np.vstack([F[:, [0, 1]], F[:, [1, 2]], F[:, [2, 0]]]), axis=1)
+    E, count = np.unique(E, axis=0, return_counts=True)
+    rim = np.zeros(len(V), bool)
+    rim[E[count == 1].ravel()] = True
+    inner = ~support & ~rim
+    V[inner] = closest_points(V[inner], smooth_V, smooth_F)
+    # a vertex on a free edge goes onto the rim of the smooth surface (along an opening the polygon of the network lies
+    # on the smooth surface, which reaches past it into the opening, so its closest point would stay on the polygon)
+    free = rim & ~support
+    a, b = smooth_V[smooth_rim[:, 0]], smooth_V[smooth_rim[:, 1]]
+    near = cKDTree(0.5 * (a + b)).query(V[free], k=16)[1]
+    s_ = np.clip(np.einsum("ijk,ijk->ij", V[free][:, None] - a[near], b[near] - a[near]) / np.maximum(np.einsum("ijk,ijk->ij", b[near] - a[near], b[near] - a[near]), 1e-15), 0, 1)
+    on = a[near] + s_[..., None] * (b[near] - a[near])
+    V[free] = on[np.arange(len(near)), np.argmin(np.linalg.norm(on - V[free][:, None], axis=-1), axis=1)]
 A, B, C = V[F[:, 0]], V[F[:, 1]], V[F[:, 2]]
 normal = np.cross(B - A, C - A)
 area = np.linalg.norm(normal, axis=1) / 2
