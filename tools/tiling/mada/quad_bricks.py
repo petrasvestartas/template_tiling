@@ -898,24 +898,29 @@ def stacked_joints(tiles, length=TILE_L, width=TILE_W, tol=0.015):
     return stacked, checked
 
 
-def lying_over(tiles, min_area=5e-4):
-    """Pairs of tiles lying over each other: their outlines, seen along the mean of their two normals, overlap by more
-    than `min_area` (m2), so one shows an edge above the other even where the two do not touch, which a clash test
-    does not see. Returns the pairs (i, j)."""
+def lying_over(tiles, min_area=5e-4, fold=30.0):
+    """Pairs of tiles lying over each other: two tiles less than `fold` degrees apart (not the two sides of a valley)
+    whose top faces, seen along the mean of their two normals, overlap by more than `min_area` (m2), so one shows an
+    edge above the other even where the two do not touch, which a clash test does not see. Returns the pairs (i, j)."""
     C = np.array([t.center for t in tiles])
     R = np.array([t.radius for t in tiles])
     N = np.array([np.asarray(t.ez) for t in tiles])
     P = cKDTree(C).query_pairs(2 * R.max(), output_type="ndarray")
     P = P[np.linalg.norm(C[P[:, 0]] - C[P[:, 1]], axis=1) < R[P[:, 0]] + R[P[:, 1]]]
+    P = P[np.abs((N[P[:, 0]] * N[P[:, 1]]).sum(1)) > np.cos(np.radians(fold))]
     pairs = []
     for i, j in P:
         n = N[i] + np.sign(N[i] @ N[j]) * N[j]
         n /= np.linalg.norm(n)
         e1 = np.cross(n, [0.3, 0.5, 0.8])
         e1 /= np.linalg.norm(e1)
-        e2 = np.cross(n, e1)
-        a, b = (shapely.union_all([shapely.MultiPoint(np.column_stack([np.asarray(p) @ e1, np.asarray(p) @ e2])).convex_hull
-                                   for p in tiles[k].parts]) for k in (i, j))
-        if a.intersection(b).area > min_area:
+        flat = np.column_stack([e1, np.cross(n, e1)])
+        tops = []
+        for k in (i, j):
+            c, ez = np.asarray(tiles[k].c), N[k]
+            parts = [np.asarray(p) for p in tiles[k].parts]
+            tops.append(shapely.union_all([shapely.MultiPoint(p[(p - c) @ ez > 0.0] @ flat).convex_hull for p in parts
+                                           if ((p - c) @ ez > 0.0).sum() >= 3]))
+        if tops[0].intersection(tops[1]).area > min_area:
             pairs.append((int(i), int(j)))
     return pairs
