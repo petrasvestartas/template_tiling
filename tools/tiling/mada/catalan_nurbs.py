@@ -1507,7 +1507,8 @@ def build_eth_2011_prototype():
     outer_uv = np.column_stack([r_sc * np.cos(th), r_sc * np.sin(th)])
 
     def src_fn(s, V, UV, F):
-        a_sw = np.linspace(ang_sups[0] - 0.30, ang_sups[0] + 0.30, 32)
+        # the west open arch, from the south-west foot round to the north-west foot: courses run along it
+        a_sw = np.linspace(ang_sups[0], ang_sups[1] - 2.0 * np.pi, 64)
         uv_sw = np.column_stack([0.96 * np.interp(a_sw % (2 * np.pi), th, r_sc) * np.cos(a_sw),
                                  0.96 * np.interp(a_sw % (2 * np.pi), th, r_sc) * np.sin(a_sw)])
         return solve_boundary_chain_field(V, F, [(s.eval_points(uv_sw), 1.0)], t_coef=8.0, eikonal_iters=2)
