@@ -28,7 +28,7 @@ sys.path.insert(0, os.path.join(HERE, "..", "..", "tools", "tiling"))
 import generate_parameter_gifs as G  # noqa: E402
 
 # every tile in the one pale terracotta sampled from photos of Catalan tile vaults, whole or cut, in every layer,
-# flat-shaded by one light with no outline (as slides 18, 19 and the MADA movie); which tile is which stays in the code
+# flat-shaded by one light (as slides 18, 19 and the MADA movie), every tile outlined; which tile is which stays in the code
 G.RGB_A = G.RGB_B = G.RGB_CUT = G.RGB_MONO = (206, 150, 118)
 LIGHT = np.array([-0.45, 0.35, 0.82]) / np.linalg.norm([-0.45, 0.35, 0.82])
 
@@ -665,7 +665,7 @@ def render_panel(job: str, w: int = 2380, h: int = 1860) -> None:
     vw = G.make_ortho_viewer(pos, tgt)
     for meshes, rgb in groups:
         # seen from below, the soffit is lit from below
-        G.add_sharp_bricks(vw, meshes, rgb, light=LIGHT if el >= 0.0 else LIGHT * np.array([1.0, 1.0, -1.0]))
+        G.add_sharp_bricks(vw, meshes, rgb, linewidth=1.2, light=LIGHT if el >= 0.0 else LIGHT * np.array([1.0, 1.0, -1.0]))
     png = os.path.join(WORK, f"{name}.png")
     with open(os.path.join(WORK, f"{name}.json"), "w") as fh:
         json.dump({"png": png, "n": n}, fh)

@@ -238,7 +238,7 @@ def _earclip_face(va: np.ndarray, f: list[int], nrm: np.ndarray) -> list[list[in
 
 
 def add_sharp_bricks(vw, meshes, rgb: tuple[int, int, int], linewidth: float = 1.15, light=None) -> None:
-    """light: a direction; each face then takes rgb x (0.60 + 0.40 max(0, n.light)) and no outline is drawn."""
+    """light: a direction; each face then takes rgb x (0.60 + 0.40 max(0, n.light)) instead of one flat colour."""
     if not meshes:
         return
     from compas.colors import Color
@@ -281,9 +281,7 @@ def add_sharp_bricks(vw, meshes, rgb: tuple[int, int, int], linewidth: float = 1
     fc = Color(rgb[0] / 255.0, rgb[1] / 255.0, rgb[2] / 255.0)
     ec = Color(RGB_EDGE[0] / 255.0, RGB_EDGE[1] / 255.0, RGB_EDGE[2] / 255.0)
     if light is not None:
-        shaded = {fk: Color(rgb[0] * k / 255.0, rgb[1] * k / 255.0, rgb[2] * k / 255.0) for fk, k in zip(merged.faces(), shade)}
-        vw.scene.add(merged, facecolor=shaded, show_lines=False, show_points=False)
-        return
+        fc = {fk: Color(rgb[0] * k / 255.0, rgb[1] * k / 255.0, rgb[2] * k / 255.0) for fk, k in zip(merged.faces(), shade)}
     obj = vw.scene.add(merged, facecolor=fc, linecolor=ec, linewidth=linewidth, show_lines=True, show_points=False)
     n_seg = len(seg_a)
     p0_arr = np.asarray(seg_a, dtype=np.float64) if n_seg else np.zeros((0, 3))
