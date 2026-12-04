@@ -1140,7 +1140,9 @@ def build_gothic_ribbed_catalan():
     Z_m = np.sqrt(np.clip(R ** 2 - rho ** 2, 0.05, R ** 2)) - (R - rise)
     rib_surf = fit_bicubic_nurbs_3d(ug_r, ug_r, X_m, Y_m, Z_m, nu=22, nv=22)
 
-    # flat tiles: a rib is one course of stretchers (a tile width wide), a web its courses along the arch, both cut plumb
+    # flat tiles: a rib is one course of stretchers (a tile width wide), a web its courses along the arch, both cut plumb;
+    # the webs of layer 1 meet at each groin and the diagonal rib runs under the groin: a flat tile laid in the groin's
+    # valley would leave its edges below the rising webs and open a slot between rib and web
     rib_half = 0.5 * FLAT_W
     floor = ((0.0, 0.0, 0.0), (0.0, 0.0, -1.0))
     walls = [((half, 0.0, 0.0), (1.0, 0.0, 0.0)), ((-half, 0.0, 0.0), (-1.0, 0.0, 0.0)),
@@ -1152,7 +1154,7 @@ def build_gothic_ribbed_catalan():
         n = np.array([sign_x, sign_y, 0.0]) * inv_s2
         return (gap * n, -n)
 
-    def rib(spine_xy, planes, lid=1):
+    def rib(spine_xy, planes, lid=1, drop=0.0):
         # stretchers on the true groined surface (the fitted rib surface rounds the groin): the larger barrel height, and
         # on a groin the mean of the two barrels' normals
         from stereotomy.flat_tiles import along_courses
@@ -1166,6 +1168,7 @@ def build_gothic_ribbed_catalan():
         N = np.where((np.abs(x) < np.abs(y))[:, None], n_x, n_y)
         N[on_groin] = n_x[on_groin] + n_y[on_groin]
         N /= np.linalg.norm(N, axis=1, keepdims=True)
+        P = P - drop * N
         tree = cKDTree(P)
         tiles = along_courses([(0, P)], lambda c: N[tree.query(c)[1]], FLAT_L, FLAT_W, FLAT_J, FLAT_T, P[len(P) // 2], layer=lid)
         return _flat_solids(tiles, None, planes, lid)
@@ -1173,10 +1176,11 @@ def build_gothic_ribbed_catalan():
     t_s = np.linspace(-1.12, 1.12, 120) * half
     gap = rib_half + FLAT_J
     ribs_l1 = []
-    ribs_l1 += rib(np.column_stack([t_s, t_s]), [floor] + walls)
+    under = FLAT_T + FLAT_J
+    ribs_l1 += rib(np.column_stack([t_s, t_s]), [floor] + walls, drop=under)
     for s_side in (-1.0, 1.0):
         part = t_s[t_s * s_side > -0.2]
-        ribs_l1 += rib(np.column_stack([part, -part]), [floor] + walls + [off_diagonal(s_side, -s_side, gap)])
+        ribs_l1 += rib(np.column_stack([part, -part]), [floor] + walls + [off_diagonal(s_side, -s_side, gap)], drop=under)
     wall_c = half - rib_half
     for wx, wy in ((0.0, -1.0), (0.0, 1.0), (-1.0, 0.0), (1.0, 0.0)):
         spine = np.array([wx, wy]) * wall_c + t_s[:, None] * np.array([abs(wy), abs(wx)])
@@ -1207,10 +1211,9 @@ def build_gothic_ribbed_catalan():
         wall_dir = np.array([-sa, ca])  # this web's wall is at y_local = +half
         e1 = (np.array([ca, sa]) + wall_dir)
         e2 = (-np.array([ca, sa]) + wall_dir)
-        web_side = [off_diagonal(e1[0], e1[1], gap), off_diagonal(e2[0], e2[1], gap)]
-        wall_in = ((half - 2.0 * rib_half - FLAT_J) * np.array([wall_dir[0], wall_dir[1], 0.0]), np.array([wall_dir[0], wall_dir[1], 0.0]))
-        web_l1 += _flat_course_layer(surf, UVx, Fx, phi_x, None, [floor] + walls + web_side + [wall_in], 1)
         mitre = [off_diagonal(e1[0], e1[1], 0.5 * FLAT_J), off_diagonal(e2[0], e2[1], 0.5 * FLAT_J)]
+        wall_in = ((half - 2.0 * rib_half - FLAT_J) * np.array([wall_dir[0], wall_dir[1], 0.0]), np.array([wall_dir[0], wall_dir[1], 0.0]))
+        web_l1 += _flat_course_layer(surf, UVx, Fx, phi_x, None, [floor] + walls + mitre + [wall_in], 1)
         web_l2 += _flat_course_layer(surf, UVx, Fx, phi_x, None, [floor] + walls + mitre, 2)
 
         surfs.append(surf)
