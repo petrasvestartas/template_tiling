@@ -45,17 +45,19 @@ all within 5 cm (the stones stand 1 - 3 cm apart). JOINTS = False cuts along the
 stripes of DETAIL 2016, Fig. 10b. The lines were read from the stones (the line that runs through a T-junction is a
 course line, the one that ends there a head joint); rules do not give them: with the course lines as built, head
 joints set evenly along each course, with the number of stones as built, come within 10 cm of the built ones for 58 %.
-FIELD = "patches" takes the course lines from a rough global subdivision instead (PATCHES, a JSON file): 15 smooth lines
-(B-splines, 78 control points in all) that bound 11 strips of the vault (one from each support, the leg in two, and
-two along each arm between an opening and the edge) and 15 lines at the centre, round the three singular points, as
-polylines with their corners (130 points). Inside a strip a course line is a blend of the strip's two ends: where the distance on the surface to the first
-(a support or a line, by the heat method) is a given share of the sum of the distances to both, so it is an offset of
-the support next to a support and of the line next to a line. That generates 39 of the 69 course lines, 2.6 cm from
-the built ones on average and all of their length within 10 cm; with the head joints of LINES ending on them, the 399
-voussoirs have their joints 2.0 cm from the stones' on average (measured on the thrust surface), 94 % within 5 cm.
-Outside the centre every course line is a smooth cubic spline (a knot every KNOTS), as in the course drawing of AAG 2016, Fig. 6b.
-The courses of the vault were drawn by hand from geodesic curves, guided by the force-aligned mesh of the thrust
-surface (AAG 2016, section 3.2); the lines and shares here were read from the stones as built.
+FIELD = "patches" takes the course lines from a rough global subdivision instead (PATCHES, a JSON file): 30 lines, each
+given by a few points (132 in all) and drawn as the geodesics on the thrust surface from point to point. 15 of them
+bound 11 strips of the vault (one from each support, the leg in two, and two along each arm between an opening and
+the edge) and are smoothed (a cubic spline, a knot every KNOTS); 15 lie at the centre, round the three singular
+points, and keep their corners. Many are one geodesic between their two end points: the lines across the arms and the
+leg are geodesics to 1 - 2 cm. Inside a strip a course line is a blend of the strip's two ends: where the distance on
+the surface to the first (a support or a line, by the heat method) is a given share of the sum of the distances to
+both, so it is an offset of the support next to a support and of the line next to a line. That generates 39 of the 69
+course lines, 2.2 cm from the built ones on average and all of their length within 10 cm; with the head joints of
+LINES ending on them, the 399 voussoirs have their joints 1.8 cm from the stones' on average (measured on the thrust
+surface), 96 % within 5 cm. The courses of the vault were drawn by hand from geodesic curves, guided by the
+force-aligned mesh of the thrust surface (AAG 2016, section 3.2); the points and shares here were read from the
+stones as built (the fewest points whose geodesics stay within 5 cm of the built line).
 FIELD = "built" gives every triangle of the thrust surface the stone above it (along the surface normal) instead; phi
 is then fitted to the stones' courses (numbered automatically from the shared joints) for the stripes.
 FIELD = "guides" takes a few course lines as input instead of drawn patches: polylines in plan with their course
@@ -75,7 +77,6 @@ import numpy as np
 import potpourri3d as pp3d
 from compas.colors import Color
 from compas.datastructures import Mesh
-from scipy.interpolate import BSpline
 from scipy.interpolate import make_lsq_spline
 from scipy.sparse import coo_matrix
 from scipy.sparse import diags
@@ -559,20 +560,23 @@ if FIELD in ("lines", "patches"):
         return near[best], on[best]
 
     if FIELD == "patches":
-        # the course lines from the rough global subdivision of the vault (PATCHES): a few smooth lines (B-splines, laid on
-        # the thrust surface) bound strips, one from each support and one along each arm between the openings and the
-        # edge. Inside a strip a course line is a blend of its two ends: the points where the distance on the surface to
-        # the first curve (a support or a line; the heat method) is a given share of the sum of the distances to both.
-        # Next to a support such a line is an offset of the support, next to a line an offset of that line.
+        # the course lines from the rough global subdivision of the vault (PATCHES): a few lines, each the geodesics on the
+        # thrust surface through a few given points, bound strips, one from each support and one along each arm between
+        # the openings and the edge. Inside a strip a course line is a blend of its two ends: the points where the distance
+        # on the surface to the first curve (a support or a line; the heat method) is a given share of the sum of the
+        # distances to both. Next to a support such a line is an offset of the support, next to a line an offset of that line.
         given = json.load(open(PATCHES))
         heat = pp3d.MeshHeatMethodDistanceSolver(V, F)
         vertex_tree = cKDTree(V)
 
-        def spline(control):
-            control = np.array(control, float)
-            degree = min(3, len(control) - 1)
-            knots = np.concatenate([[0] * degree, np.linspace(0, 1, len(control) - degree + 1), [1] * degree])
-            return smoothed(np.array([onto_surface(point)[1] for point in BSpline(knots, control, degree)(np.linspace(0, 1, 40 * len(control)))]))
+        geodesics = pp3d.EdgeFlipGeodesicSolver(V, F)
+
+        def geodesic(points):
+            """the line through the given points: from each to the next the shortest way on the thrust surface"""
+            points = [onto_surface(np.array(point, float))[1] for point in points]
+            at = [int(vertex_tree.query(point)[1]) for point in points]
+            pieces = [geodesics.find_geodesic_path(a_, b_)[1:-1] if a_ != b_ else np.zeros((0, 3)) for a_, b_ in zip(at[:-1], at[1:])]
+            return np.vstack([points[0]] + [row for piece, point in zip(pieces, points[1:]) for row in (piece, point)])
 
         def smoothed(points):
             """a cubic spline through points on the surface (a knot every KNOTS, the ends held). The thrust surface is the
@@ -587,8 +591,8 @@ if FIELD in ("lines", "patches"):
             dense = np.vstack([a_ + np.linspace(0, 1, max(2, int(np.linalg.norm(b_ - a_) / 0.01)))[:, None] * (b_ - a_) for a_, b_ in zip(line[:-1], line[1:])])
             return heat.compute_distance_multisource(np.unique(vertex_tree.query(dense)[1]).tolist())
 
-        given_lines = {name: spline(control) for name, control in given["lines"].items()}
-        given_lines.update({name: np.array(line, float) for name, line in given["centre"].items()})   # with their corners
+        given_lines = {name: smoothed(geodesic(points)) for name, points in given["lines"].items()}
+        given_lines.update({name: geodesic(points) for name, points in given["centre"].items()})   # with their corners
         pairs = np.array(list(edge_count))
         pairs = pairs[support[pairs].all(1)]              # the supports one by one: the support vertices that hang together
         group = connected_components(coo_matrix((np.ones(len(pairs)), pairs.T), shape=(len(V), len(V))), directed=False)[1]
