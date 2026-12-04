@@ -3,9 +3,10 @@
 The quad-mesh brick matching of Du, Van Mele & Block (IASS 2023) as a colleague runs it in Grasshopper, automated:
 the surface grown past its outline and remeshed at half a brick cell, the adjacency of the quads, `optimal_bricks`
 pairing them into bricks with a penalty on head joints in line, and the cells past the outline trimmed. Here on step
-4's top layer surface, in the top layer's 240 x 115 x 20 mm tiles (step 4 lays 140 x 65 mm):
+4's top layer surface, with the same 140 x 65 x 20 mm tiles (a flat 240 x 115 tile, the size of the prototype's top
+layer, does not lie on the small right shell):
   - the layer 3 surface, cleared above layer 2 as step 4 makes it, grown 25 cm past the plan outline and remeshed at
-    123 mm (240 + 6 mm head joint, 115 + 8 mm bed joint) by Instant Meshes: quads, a few triangles and pentagons
+    73 mm (140 + 6 mm head joint, 65 + 8 mm bed joint) by Instant Meshes: quads, a few triangles and pentagons
   - quads paired into bricks by an integer program (HiGHS, windows of 300 quads): bricks along step 4's courses
     preferred, head joints in line penalised; unpaired quads become half bats, triangles and pentagons closers
   - the cells relaxed toward their templates on the surface, one tile laid on each, pushed apart to >= 5 mm joints, a

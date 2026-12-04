@@ -8,8 +8,9 @@ leaves a few triangles and pentagons where it has to, which become closers. Quad
 `pip install pyQuadriFlow`, no macOS wheel) gives pure quads by letting their size drift by about 6 %, more than
 fixed-size tiles with 6 mm joints can follow.
 
-The tile is the MADA top layer's, 240 x 115 x 20 mm: the prototype's top layer is laid in tiles of about 24 x 12 cm
-(FABRICATE 2014 Fig. 6), larger than the 140 x 65 mm tiles of its ribs and fills.
+The tile is the MADA ribs' 140 x 65 x 20 mm. The prototype's top layer is laid in tiles of about 24 x 12 cm
+(FABRICATE 2014 Fig. 6), but a flat tile that size leaves the surface of the small right shell by more than 10 mm at
+42 % of its places (140 x 65: 3 %); set TILE_L, TILE_W, HALF_L and CELL together to lay another tile.
 """
 import time
 from types import SimpleNamespace
@@ -34,9 +35,9 @@ from shapely.geometry import Polygon
 from cpp_ext import _mada_cpp
 from masonry_tiling import shapely_to_cpp_polys
 
-TILE_L, TILE_W, TILE_T = 0.240, 0.115, 0.020    # the top layer's tile
+TILE_L, TILE_W, TILE_T = 0.140, 0.065, 0.020    # the tile
 HALF_L = 0.5 * (TILE_L - 0.006)                 # a half bat: half a tile less half a 6 mm head joint
-CELL = 0.5 * (TILE_L + 0.006)                   # half a brick cell: (240 + 6) / 2 along the course, 115 + 8 across
+CELL = 0.5 * (TILE_L + 0.006)                   # half a brick cell: (140 + 6) / 2 along the course, 65 + 8 across
 RANK = {"closer": 0, "half": 1, "brick": 2}     # which tile gives way when two are too close
 ROCK = 0.012                                    # a brick whose flat tile leaves the surface by more is laid as two halves
 LIE_TILT, LIE_LIFT = 10.0, 0.012                # a tile turned more (degrees) or lifted more (m) to rest is left out
