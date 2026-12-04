@@ -9,15 +9,19 @@ REPO_ROOT = os.path.abspath(os.path.join(HERE, "..", "..", ".."))
 
 
 def load_mada_cpp():
-    """Import `_mada_cpp`, compiling the C++20 nanobind extension via CMake on first run if needed."""
+    """Import `_mada_cpp`, compiling the C++20 nanobind extension via CMake on first run, and again when a source in
+    `cpp/` is newer than the built module (after a pull)."""
     if HERE not in sys.path:
         sys.path.insert(0, HERE)
-    try:
-        return importlib.import_module("_mada_cpp")
-    except ImportError:
-        pass
-
     cpp_dir = os.path.join(HERE, "cpp")
+    built = [os.path.join(HERE, f) for f in os.listdir(HERE) if f.startswith("_mada_cpp.")]
+    sources = [os.path.join(cpp_dir, f) for f in os.listdir(cpp_dir) if os.path.isfile(os.path.join(cpp_dir, f))]
+    if built and max(map(os.path.getmtime, sources)) <= min(map(os.path.getmtime, built)):
+        try:
+            return importlib.import_module("_mada_cpp")
+        except ImportError:
+            pass
+
     build_dir = os.path.join(REPO_ROOT, "build", "mada_cpp")
     os.makedirs(build_dir, exist_ok=True)
 

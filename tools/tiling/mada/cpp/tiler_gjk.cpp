@@ -8,7 +8,11 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <limits>
+#include <list>
+#include <memory>
+#include <mutex>
 #include <map>
 #include <numeric>
 #include <optional>
@@ -1846,6 +1850,35 @@ double SmoothOffsetGridCpp::h_at(double x, double y) const {
 void SmoothOffsetGridCpp::eval_point_and_normal(double x, double y, Eigen::Vector3d& pt, Eigen::Vector3d& nrm) const {
     double h = h_at(x, y);
     shell->offset_single(x, y, h, pt, nrm);
+    if (sink_grid.size() == 0) return;
+
+    // the sink: bilinear in its grid, the normal tilted by its slope (central differences half a step apart)
+    const auto sink_at = [&](double px, double py) {
+        const double fx = (px - sx0) / sdx, fy = (py - sy0) / sdy;
+        if (fx < 0.0 || fy < 0.0 || fx > sink_grid.rows() - 1.0 || fy > sink_grid.cols() - 1.0) return 0.0;
+        const int ix = std::min(static_cast<int>(fx), static_cast<int>(sink_grid.rows()) - 2);
+        const int iy = std::min(static_cast<int>(fy), static_cast<int>(sink_grid.cols()) - 2);
+        const double wx = fx - ix, wy = fy - iy;
+        return (1.0 - wx) * ((1.0 - wy) * sink_grid(ix, iy) + wy * sink_grid(ix, iy + 1)) +
+               wx * ((1.0 - wy) * sink_grid(ix + 1, iy) + wy * sink_grid(ix + 1, iy + 1));
+    };
+    pt.z() -= sink_at(x, y);
+    const double gx = (sink_at(x + 0.5 * sdx, y) - sink_at(x - 0.5 * sdx, y)) / sdx;
+    const double gy = (sink_at(x, y + 0.5 * sdy) - sink_at(x, y - 0.5 * sdy)) / sdy;
+    if (std::abs(gx) + std::abs(gy) > 0.0 && nrm.z() > 0.02) {
+        nrm = Eigen::Vector3d(nrm.x() / nrm.z() + gx, nrm.y() / nrm.z() + gy, 1.0).normalized();
+    }
+}
+
+SmoothOffsetGridCpp SmoothOffsetGridCpp::with_sink(double x0, double y0, double dx, double dy,
+                                                   const Eigen::MatrixXd& sink) const {
+    SmoothOffsetGridCpp g = *this;
+    g.sx0 = x0;
+    g.sy0 = y0;
+    g.sdx = dx;
+    g.sdy = dy;
+    g.sink_grid = sink;
+    return g;
 }
 
 Eigen::MatrixXd SmoothOffsetGridCpp::offset_point(const Eigen::MatrixXd& xy) const {
@@ -1988,6 +2021,45 @@ SmoothOffsetGridCpp SmoothOffsetGridCpp::build_cleared(
     return g;
 }
 
+// The triangulated domain of `polys`, kept for the next calls with the same polygons: make_tile_cpp is called once per
+// tile with the whole tiling domain, whose triangulation costs far more than cutting the tile. Small domains (a closer's
+// own plan) are triangulated each time.
+static std::shared_ptr<const TriangulatedDomain2D> shared_domain(const std::vector<PolyWithHoles2D>& polys) {
+    uint64_t key = 1469598103934665603ULL;
+    int64_t count = 0;
+    auto mix = [&](double v) {
+        uint64_t bits;
+        std::memcpy(&bits, &v, sizeof(bits));
+        key = (key ^ bits) * 1099511628211ULL;
+    };
+    auto mix_ring = [&](const Eigen::MatrixXd& ring) {
+        mix(static_cast<double>(ring.rows()));
+        count += ring.rows();
+        for (int i = 0; i < ring.rows(); ++i) {
+            mix(ring(i, 0));
+            mix(ring(i, 1));
+        }
+    };
+    for (const auto& ph : polys) {
+        mix_ring(ph.first);
+        for (const auto& hole : ph.second) mix_ring(hole);
+    }
+    if (count < 64) return std::make_shared<const TriangulatedDomain2D>(polys);
+
+    static std::mutex mutex;
+    static std::list<std::pair<uint64_t, std::shared_ptr<const TriangulatedDomain2D>>> recent;
+    std::lock_guard<std::mutex> lock(mutex);
+    for (auto it = recent.begin(); it != recent.end(); ++it) {
+        if (it->first == key) {
+            recent.splice(recent.begin(), recent, it);
+            return recent.front().second;
+        }
+    }
+    recent.emplace_front(key, std::make_shared<const TriangulatedDomain2D>(polys));
+    if (recent.size() > 4) recent.pop_back();
+    return recent.front().second;
+}
+
 std::vector<TileCpp> make_tile_cpp(
     const Eigen::Vector3d& c,
     const Eigen::Vector3d& ex,
@@ -1999,8 +2071,8 @@ std::vector<TileCpp> make_tile_cpp(
     if (domain_polys.empty()) {
         return make_tile_with_domain(c, ex, ey, ez, nullptr, L, W, T, min_area_frac, clip_wall);
     }
-    TriangulatedDomain2D dom(domain_polys);
-    return make_tile_with_domain(c, ex, ey, ez, &dom, L, W, T, min_area_frac, clip_wall);
+    const std::shared_ptr<const TriangulatedDomain2D> dom = shared_domain(domain_polys);
+    return make_tile_with_domain(c, ex, ey, ez, dom.get(), L, W, T, min_area_frac, clip_wall);
 }
 
 std::vector<TileCpp> tile_rib_chain_layer1_cpp(

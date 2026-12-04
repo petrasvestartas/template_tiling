@@ -6,14 +6,16 @@ pairing them into bricks with a penalty on head joints in line, and the cells pa
 4's top layer surface, with the same 140 x 65 x 20 mm tiles (a flat 240 x 115 tile, the size of the prototype's top
 layer, does not lie on the small right shell):
   - the layer 3 surface, cleared above layer 2 as step 4 makes it, grown 25 cm past the plan outline and remeshed at
-    73 mm (140 + 6 mm head joint, 65 + 8 mm bed joint) by Instant Meshes: quads, a few triangles and pentagons
+    73 mm (140 + 6 mm head joint, 65 + 8 mm bed joint) by Instant Meshes, its field smoothed on the surface: pure
+    quads, a singular point a vertex where three or five quads meet, never a triangle or a pentagon
   - quads paired into bricks by an integer program (HiGHS, windows of 300 quads): bricks along step 4's courses
-    preferred, head joints in line penalised; unpaired quads become half bats, triangles and pentagons closers
+    preferred, head joints in line penalised, no brick bent round a singular vertex; unpaired quads become half bats
   - the cells relaxed toward their templates on the surface; at the foot on the right opening, where the layer runs
     down into the floor as a cone too tight for any quad mesh, the cells replaced by level rings of tiles round the
     foot, as a mason lays the foot of a column (halves where a whole tile would rock, head joints off those below)
   - one tile laid on each cell, settled into even joints with the tiles beside it turned parallel (the rings held), a
-    brick that would rock more than 12 mm on its bed laid as two halves, closers cut to their cell, everything cut
+    brick that would rock more than 12 mm on its bed laid as two halves, the tiles round a singular point fitted to
+    their cells (laid whole and held where less than 4 % stands out of the cell, else cut to it), everything cut
     exactly at the outline and at step 4's seams on the valley creases, each piece resting on its own bed above layer
     2, a tile that cannot lie left out, fit-cut where still tight, and the pockets left closed by closers cut square
     to their face where a piece of a ninth of a tile fits, the smaller ones left to the mortar
@@ -59,8 +61,7 @@ surf = _mada_cpp.SmoothOffsetGridCpp.build_cleared(
 # quad mesh: the surface grown 25 cm past the outline, remeshed at half a brick cell
 V, T = quad_bricks.grown_mesh(region, surf)
 QV, QP = quad_bricks.instant_meshes(V, T)
-sides = np.bincount([len(q) for q in QP])
-print(f"8. quad mesh: {sides[4]} quads, {sides[3]} triangles, {sides[5:].sum()} pentagons and more")
+print(f"8. quad mesh: {len(QP)} quads, {quad_bricks.singular_vertices(QP, len(QV)).sum()} singular vertices")
 
 # weights: 1 on the layer, 0.25 in a band of two cells past the outline (partners of the bricks cut there), 0 beyond
 outlines = [Polygon(QV[q][:, :2]) for q in QP]
@@ -74,11 +75,11 @@ nearest = cKDTree(top["V_carrier"][top["T_carrier"]].mean(1)[:, :2]).query(centr
 course = np.cross(quad_bricks.normal(surf, centres), top["G"][nearest])
 course /= np.linalg.norm(course, axis=1, keepdims=True) + 1e-12
 
-# bricks: quads paired by the integer program, unpaired quads half bats, triangles and pentagons closers
+# bricks: quads paired by the integer program, unpaired quads half bats
 pairs, stacked = quad_bricks.brick_matching(QV, QP, weight, course=course)
 groups = quad_bricks.cells(QV, QP, pairs, weight, course)
-count = {kind: sum(len(cl) for k, cl, _ in groups if k == kind) for kind in ("brick", "half", "closer")}
-print(f"   {count['brick']} bricks, {count['half']} half bats, {count['closer']} closers, {stacked} vertices with head joints in line")
+count = {kind: sum(len(cl) for k, cl, _ in groups if k == kind) for kind in ("brick", "half")}
+print(f"   {count['brick']} bricks, {count['half']} half bats, {stacked} vertices with head joints in line")
 
 # cells relaxed toward their templates on the surface
 X = quad_bricks.relax(QV, groups, surf)
@@ -91,9 +92,10 @@ for foot in M["opening_feet"]:
     zones.append(zone)
 print(f"   level rings round the feet on openings: {len(zones)}, {shapely.union_all(zones).area:.2f} m2 of the layer")
 
-# tiles: laid on the cells, settled into even joints (the rings held), cut at the outline and at step 4's seams on the
-# valley creases, rested on their bed above layer 2, fit-cut where still tight
+# tiles, laid in C++: on the cells, settled into even joints (the rings held), cut at the outline and at step 4's seams
+# on the valley creases, rested on their bed above layer 2, fit-cut where still tight
 tiles, kinds = quad_bricks.lay_tiles(X, groups, fields["Omega_l3"], surf, step4_tiles[2], held=shapely.union_all(zones))
+print(f"   {kinds.count('fitted')} tiles cut to their cells at singular points, {kinds.count('closer')} closers")
 
 # measured as step 4 is, beside step 4's own layer 3
 for name, layer, size in (("step 4 courses", step4_tiles[3], (masonry_tiling.TILE_L, masonry_tiling.TILE_W)),
@@ -110,7 +112,7 @@ for name, layer, size in (("step 4 courses", step4_tiles[3], (masonry_tiling.TIL
 if SHOW:
     from compas_viewer import Viewer
 
-    COLORS = {"brick": "#b44632", "half": "#d9a441", "closer": "#3b6e8c"}
+    COLORS = {"brick": "#b44632", "half": "#d9a441", "fitted": "#6b8f5e", "closer": "#3b6e8c"}
     viewer = Viewer()
     viewer.renderer.camera.target = camera["target"]
     viewer.renderer.camera.position = camera["position"]

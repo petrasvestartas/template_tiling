@@ -67,9 +67,14 @@ public:
     double x0 = 0.0, y0 = 0.0, dx = 0.05, dy = 0.05;
     int nx = 0, ny = 0;
     Eigen::MatrixXd lift_grid;  // (nx, ny) smooth non-negative extra normal clearance
+    double sx0 = 0.0, sy0 = 0.0, sdx = 0.01, sdy = 0.01;
+    Eigen::MatrixXd sink_grid;  // (snx, sny) how far the surface is lowered in z, such as a foot carried into the floor
 
     SmoothOffsetGridCpp() = default;
     SmoothOffsetGridCpp(const SmoothShellCpp* s, double h) : shell(s), h_base(h) {}
+
+    /// This surface lowered in z by `sink` (m), sampled on the plan grid from (x0, y0) in steps dx, dy; zero outside.
+    SmoothOffsetGridCpp with_sink(double x0, double y0, double dx, double dy, const Eigen::MatrixXd& sink) const;
 
     static SmoothOffsetGridCpp build_cleared(
         const SmoothShellCpp& shell,

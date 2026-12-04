@@ -113,7 +113,20 @@ if(NOT MSVC)
     target_compile_options(bff_static PRIVATE -O3 -w -include cstdint)
 endif()
 
-# 6. _mada_cpp nanobind extension module
+# 6. Clipper2 (the plan polygons of the quad-brick layer: unions, cuts and offsets)
+FetchContent_Declare(
+    clipper2
+    GIT_REPOSITORY https://github.com/AngusJohnson/Clipper2.git
+    GIT_TAG Clipper2_1.5.4
+    GIT_SHALLOW TRUE
+)
+FetchContent_GetProperties(clipper2)
+if(NOT clipper2_POPULATED)
+    FetchContent_Populate(clipper2)
+endif()
+set(CLIPPER2_DIR "${clipper2_SOURCE_DIR}/CPP/Clipper2Lib")
+
+# 7. _mada_cpp nanobind extension module
 nanobind_add_module(
     _mada_cpp
     NOMINSIZE
@@ -121,6 +134,10 @@ nanobind_add_module(
     shm_bff_bridge.cpp
     tiler_gjk.cpp
     nurbs_catalan.cpp
+    quad_brick_layer.cpp
+    "${CLIPPER2_DIR}/src/clipper.engine.cpp"
+    "${CLIPPER2_DIR}/src/clipper.offset.cpp"
+    "${CLIPPER2_DIR}/src/clipper.rectclip.cpp"
     bindings.cpp
 )
 target_compile_definitions(_mada_cpp PRIVATE
@@ -138,11 +155,16 @@ target_include_directories(_mada_cpp PRIVATE
     "${geometry_central_SOURCE_DIR}/include"
     "${EIGEN3_INCLUDE_DIR}"
     "${CGAL_INCLUDE_DIR}"
+    "${CLIPPER2_DIR}/include"
 )
 if(BOOST_INCLUDE_DIR)
     target_include_directories(_mada_cpp PRIVATE "${BOOST_INCLUDE_DIR}")
 endif()
 target_link_libraries(_mada_cpp PRIVATE gc_static bff_static)
+find_package(OpenMP)
+if(OpenMP_CXX_FOUND)
+    target_link_libraries(_mada_cpp PRIVATE OpenMP::OpenMP_CXX)
+endif()
 if(NOT MSVC)
     target_compile_options(_mada_cpp PRIVATE -O3)
 endif()

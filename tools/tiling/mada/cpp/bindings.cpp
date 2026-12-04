@@ -8,6 +8,7 @@
 #include "shm_bff_bridge.hpp"
 #include "tiler_gjk.hpp"
 #include "nurbs_catalan.hpp"
+#include "quad_brick_layer.hpp"
 
 namespace nb = nanobind;
 using namespace nb::literals;
@@ -155,7 +156,9 @@ NB_MODULE(_mada_cpp, m) {
         .def_ro("lift_grid", &mada::SmoothOffsetGridCpp::lift_grid)
         .def("h_at", &mada::SmoothOffsetGridCpp::h_at, "x"_a, "y"_a)
         .def("offset_point", &mada::SmoothOffsetGridCpp::offset_point, "xy"_a)
-        .def("offset_normal", &mada::SmoothOffsetGridCpp::offset_normal, "xy"_a);
+        .def("offset_normal", &mada::SmoothOffsetGridCpp::offset_normal, "xy"_a)
+        .def("with_sink", &mada::SmoothOffsetGridCpp::with_sink, "x0"_a, "y0"_a, "dx"_a, "dy"_a, "sink"_a,
+             nb::keep_alive<0, 1>());
 
     m.def("gjk_distance_3d", &mada::gjk_distance_3d, "P"_a, "Q"_a);
     m.def("tile_distance_3d", &mada::tile_distance_3d, "a"_a, "b"_a);
@@ -265,4 +268,33 @@ NB_MODULE(_mada_cpp, m) {
           "layer_id"_a = 3, "group_name"_a = "stair_masonry");
 
     m.def("audit_multi_layers_cpp", &mada::audit_multi_layers_cpp, "layers"_a);
+
+    // 5. Flat tiles laid on a quad mesh paired into bricks (quad_bricks.lay_tiles)
+    nb::class_<mada::QuadBrickSizes>(m, "QuadBrickSizes")
+        .def(nb::init<>())
+        .def_rw("tile_l", &mada::QuadBrickSizes::tile_l)
+        .def_rw("tile_w", &mada::QuadBrickSizes::tile_w)
+        .def_rw("tile_t", &mada::QuadBrickSizes::tile_t)
+        .def_rw("half_l", &mada::QuadBrickSizes::half_l)
+        .def_rw("cell", &mada::QuadBrickSizes::cell)
+        .def_rw("rock", &mada::QuadBrickSizes::rock)
+        .def_rw("fit_cut", &mada::QuadBrickSizes::fit_cut)
+        .def_rw("closer_width", &mada::QuadBrickSizes::closer_width)
+        .def_rw("edge_width", &mada::QuadBrickSizes::edge_width)
+        .def_rw("lie_tilt", &mada::QuadBrickSizes::lie_tilt)
+        .def_rw("lie_lift", &mada::QuadBrickSizes::lie_lift);
+
+    nb::class_<mada::QuadBrickCells>(m, "QuadBrickCells")
+        .def("__init__", [](mada::QuadBrickCells* t, const std::string& kind, const Eigen::MatrixXi& cells,
+                            const Eigen::MatrixXd& tmpl) {
+            new (t) mada::QuadBrickCells{kind, cells, tmpl};
+        }, "kind"_a, "cells"_a, "tmpl"_a)
+        .def_ro("kind", &mada::QuadBrickCells::kind)
+        .def_ro("cells", &mada::QuadBrickCells::cells)
+        .def_ro("tmpl", &mada::QuadBrickCells::tmpl);
+
+    m.def("lay_quad_bricks_cpp", &mada::lay_quad_bricks_cpp,
+          "X"_a, "groups"_a, "region"_a, "surf"_a, "lower"_a, "gap"_a = 0.005, "iters"_a = 400,
+          "held"_a = std::vector<mada::PolyWithHoles2D>{}, "sizes"_a = mada::QuadBrickSizes(),
+          nb::call_guard<nb::gil_scoped_release>());
 }
