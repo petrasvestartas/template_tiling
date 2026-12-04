@@ -591,9 +591,10 @@ def lay_tiles(X, groups, region, surf, lower, gap=0.005, iters=400, held=None):
     on its own side; every tile turned onto the plane that rests on its bed, seated 5.5 mm above the layer below and
     cut exactly at the outline and the floor where it ends up; a tile that cannot lie left out; cut back in 3D where
     still tighter than step 4 accepts (1.4 mm whole, 3.4 mm cut), any clash left (under 1 mm) cut back or dropped, the
-    pockets left closed by closers cut square to their face where a piece worth cutting fits (at the outline down to a
-    thirtieth of a tile, EDGE_WIDTH wide) and left to the mortar where none does, and closers that cannot lie in their
-    pocket left out. Laid in C++ (QuadBrickLayer in cpp/quad_brick_layer.cpp) on the C++ layer surface `surf`;
+    pockets left closed piece by piece, pass after pass, by pieces cut square to their face from a tile on the pocket's
+    middle turned the way that covers more of it (a half where a whole tile's piece would not lie flat), down to a 2 cm
+    slip and a thirtieth of a tile (at the outline EDGE_WIDTH wide), none lying over a tile, the rest left to the
+    mortar, and closers that cannot lie in their pocket left out. Laid in C++ (QuadBrickLayer in cpp/quad_brick_layer.cpp) on the C++ layer surface `surf`;
     sizes and limits follow the module's constants (CELL, TILE_L, TILE_W, HALF_L, ROCK, FIT_CUT, CLOSER_WIDTH,
     EDGE_WIDTH, LIE_TILT, LIE_LIFT). Returns the tiles and their kinds."""
     sizes = _mada_cpp.QuadBrickSizes()

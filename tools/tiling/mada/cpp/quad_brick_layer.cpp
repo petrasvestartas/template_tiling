@@ -27,6 +27,7 @@ using Vec3 = Eigen::Vector3d;
 
 constexpr int kPrecision = 7;                       // Clipper's decimal places: a tenth of a micrometre
 constexpr double kMitreLimit = 5.0;                 // as shapely's buffer
+constexpr double kSlip = 0.020;                     // the narrowest piece cut to close a pocket inside: a 2 cm slip
 const std::map<std::string, int> kRank = {{"closer", 0}, {"fitted", 1}, {"half", 1}, {"brick", 2}};
 
 // ======================================================================================================================
@@ -630,6 +631,32 @@ bool rest_plane(const std::vector<Vec2>& uv, const std::vector<double>& h, doubl
     t = inner(a, sb);
     b = sb;
     return std::isfinite(t);
+}
+
+/// Whether two tiles lie over each other, as quad_bricks.lying_over: less than 30 degrees apart, their top faces seen
+/// along the mean of their normals overlapping by more than 5 cm2, so one shows an edge above the other even where the
+/// two do not touch, which a clash test does not see.
+bool lies_over(const TileCpp& a, const TileCpp& b) {
+    const double turn = a.ez.dot(b.ez);
+    if (std::abs(turn) <= 0.8660254037844386) return false;
+    const Vec3 n = (a.ez + (turn > 0.0 ? 1.0 : -1.0) * b.ez).normalized();
+    const Vec3 e1 = n.cross(Vec3(0.3, 0.5, 0.8)).normalized();
+    const Vec3 e2 = n.cross(e1);
+    auto top = [&](const TileCpp& t) {
+        PathsD hulls;
+        for (const Eigen::MatrixXd& p : t.parts) {
+            std::vector<Vec2> pts;
+            for (int k = 0; k < p.rows(); ++k) {
+                const Vec3 q = p.row(k).transpose();
+                if ((q - t.c).dot(t.ez) > 0.0) pts.emplace_back(q.dot(e1), q.dot(e2));
+            }
+            if (pts.size() < 3) continue;
+            const Ring h = convex_hull(pts);
+            if (h.size() >= 3) hulls.push_back(path_of(oriented(h, true)));
+        }
+        return unite(hulls);
+    };
+    return std::abs(area(intersect(top(a), top(b)))) > 5e-4;
 }
 
 }  // namespace
@@ -1424,150 +1451,201 @@ void QuadBrickLayer::compute_unclashed(std::vector<TileCpp>& tiles, std::vector<
 
 void QuadBrickLayer::compute_pockets(std::vector<TileCpp>& tiles, std::vector<std::string>& kinds) const {
     const PathsD domain = paths_of(region);
-    const double closer_area = sizes.tile_l * sizes.tile_w / 9.0;
-    PathsD footprints;
-    for (const TileCpp& t : tiles) {
-        std::vector<Vec2> pts;
-        for (int k = 0; k < t.verts.rows(); ++k) pts.emplace_back(t.verts(k, 0), t.verts(k, 1));
-        const Ring h = convex_hull(pts);
-        if (h.size() >= 3) footprints.push_back(path_of(oriented(h, true)));
-    }
-    const PathsD covered = unite(buffer(footprints, 0.004));
-    const std::vector<Part> holes = parts_of(subtract(domain, covered));
-    const int n_laid = static_cast<int>(tiles.size());
-    std::vector<Vec3> centres;
-    for (const TileCpp& t : tiles) centres.push_back(t.center);
-    const PointGrid tree(centres, 0.25);
+    const double slip_area = sizes.tile_l * sizes.tile_w / 30.0;
     const PathsD boundary_band = subtract(buffer(domain, 0.05), buffer(domain, -0.02, true));
 
-    // every pocket on its own: a closer per pocket at most, checked against the laid tiles; the new closers checked
-    // against each other afterwards
-    const long nh = static_cast<long>(holes.size());
-    std::vector<std::vector<TileCpp>> found(nh);
+    // pass after pass until one closes nothing, as a mason fills a pocket: in every pocket left a piece of at most a
+    // tile, on the pocket's middle and turned the way that covers more of it, checked against the laid tiles; the new
+    // pieces checked against each other afterwards, so a pocket larger than a tile is closed piece by piece; a piece
+    // that would lie over a tile is left out and its plan kept from later passes, which close the rest of its pocket
+    PathsD blocked;
+    for (int pass = 0; pass < 12; ++pass) {
+        PathsD footprints;
+        for (const TileCpp& t : tiles) {
+            std::vector<Vec2> pts;
+            for (int k = 0; k < t.verts.rows(); ++k) pts.emplace_back(t.verts(k, 0), t.verts(k, 1));
+            const Ring h = convex_hull(pts);
+            if (h.size() >= 3) footprints.push_back(path_of(oriented(h, true)));
+        }
+        const PathsD covered = unite(buffer(footprints, 0.004));
+        const std::vector<Part> holes = parts_of(subtract(subtract(domain, covered), blocked));
+        const int n_laid = static_cast<int>(tiles.size());
+        std::vector<Vec3> centres;
+        for (const TileCpp& t : tiles) centres.push_back(t.center);
+        const PointGrid tree(centres, 0.25);
+
+        const long nh = static_cast<long>(holes.size());
+        std::vector<std::vector<TileCpp>> found(nh);
 #pragma omp parallel for schedule(dynamic, 4)
-    for (long hi = 0; hi < nh; ++hi) {
-        const Part& hole = holes[hi];
-        if (hole.area < 2e-4) continue;
-        const PathsD hole_paths = hole.paths();
-        const PathsD shrunk = buffer(hole_paths, -0.004);
-        if (std::abs(area(shrunk)) <= 0.0) continue;
-        const Part core = largest(shrunk);
-        if (core.empty()) continue;
-        const Vec2 xy = inner_point(core);
-        const Vec3 p3(xy.x(), xy.y(), 0.0);
-        const Vec3 c = lift(surf, p3), ez = normal(surf, p3);
-        if (c.z() < 0.002) continue;
-        int nearest = 0;
-        double best = std::numeric_limits<double>::max();
-        for (int j : tree.ball(c, 0.6)) {
-            if ((centres[j] - c).norm() < best) {
-                best = (centres[j] - c).norm();
-                nearest = j;
-            }
-        }
-        Vec3 ex = tiles[nearest].ex;
-        ex = (ex - ex.dot(ez) * ez).normalized();
-        const Vec3 ey = ez.cross(ex);
-        std::vector<TileCpp> made;
-        const bool at_outline = std::abs(area(intersect(hole_paths, boundary_band))) > 0.0;
-        if (at_outline) {
-            const Part piece = largest(buffer(hole_paths, -0.0025));
-            const double slope = std::max(ez.z(), 0.2);
-            if (!piece.empty() && piece.area / slope >= sizes.tile_l * sizes.tile_w / 30.0 &&
-                std::abs(area(buffer(piece.paths(), -0.5 * sizes.edge_width * slope))) > 0.0) {
-                Blank blank;
-                std::vector<Vec2> pts;
-                for (const PointD& p : piece.outer) pts.emplace_back(p.x, p.y);
-                const Vec2 at = inner_point(piece);
-                double size = 0.0;
-                for (const Vec2& p : convex_hull(pts)) size = std::max(size, (p - at).norm());
-                blank.plan = polys_of({piece});
-                blank.length = blank.width = 2.0 * size + 0.05;
-                for (TileCpp tile : make_tile_cpp(c, ex, ey, ez, blank.plan, blank.length, blank.width, sizes.tile_t, 0.0,
-                                                  true)) {
-                    tile.layer = 3;
-                    tile.group = "closer";
-                    TileCpp rested = rest_on_bed(tile, blank);
-                    if (seat(rested, blank)) made.push_back(rested);
+        for (long hi = 0; hi < nh; ++hi) {
+            const Part& hole = holes[hi];
+            if (hole.area < 2e-4) continue;
+            const PathsD hole_paths = hole.paths();
+            const PathsD shrunk = buffer(hole_paths, -0.004);
+            if (std::abs(area(shrunk)) <= 0.0) continue;
+            const Part core = largest(shrunk);
+            if (core.empty()) continue;
+            const Vec2 xy = inner_point(core);
+            const Vec3 p3(xy.x(), xy.y(), 0.0);
+            const Vec3 c = lift(surf, p3), ez = normal(surf, p3);
+            if (c.z() < 0.002) continue;
+            int nearest = 0;
+            double best = std::numeric_limits<double>::max();
+            for (int j : tree.ball(c, 0.6)) {
+                if ((centres[j] - c).norm() < best) {
+                    best = (centres[j] - c).norm();
+                    nearest = j;
                 }
             }
-        } else {
-            std::vector<int> near;
-            for (int j : tree.ball(c, 0.45)) {
-                if (j < n_laid) near.push_back(j);
-            }
-            Ring ring;
-            const Ring outer = ring_of(hole.outer);
-            for (size_t k = 0; k < outer.size(); ++k) {
-                const Vec2& a = outer[k];
-                const Vec2& b = outer[(k + 1) % outer.size()];
-                const int steps = std::max(1, static_cast<int>(std::ceil((b - a).norm() / 0.01)));
-                for (int s = 0; s < steps; ++s) ring.push_back(a + (b - a) * (static_cast<double>(s) / steps));
-            }
-            Ring local;
-            for (const Vec2& p : ring) {
-                const Vec3 q = lift(surf, Vec3(p.x(), p.y(), 0.0)) - c;
-                local.emplace_back(q.dot(ex), q.dot(ey));
-            }
-            const PathsD pocket = buffer(valid(local), 0.025);
-            PathsD neighbours;
-            for (int j : near) {
-                for (const Eigen::MatrixXd& p : tiles[j].parts) {
-                    std::vector<Vec2> pts;
-                    for (int k = 0; k < p.rows(); ++k) {
-                        const Vec3 d = p.row(k).transpose() - c;
-                        pts.emplace_back(d.dot(ex), d.dot(ey));
+            Vec3 ex = tiles[nearest].ex;
+            ex = (ex - ex.dot(ez) * ez).normalized();
+            const Vec3 ey = ez.cross(ex);
+            std::vector<TileCpp> made;
+            const bool at_outline = std::abs(area(intersect(hole_paths, boundary_band))) > 0.0;
+            if (at_outline) {
+                const Part piece = largest(buffer(hole_paths, -0.0025));
+                const double slope = std::max(ez.z(), 0.2);
+                if (!piece.empty() && piece.area / slope >= sizes.tile_l * sizes.tile_w / 30.0 &&
+                    std::abs(area(buffer(piece.paths(), -0.5 * sizes.edge_width * slope))) > 0.0) {
+                    // a tile on the pocket's middle, cut at the outline: along the nearest tile or turned, the way
+                    // its plan covers more of the pocket
+                    Vec3 bx = ex, by = ey;
+                    double covered_most = -1.0;
+                    for (int turn = 0; turn < 2; ++turn) {
+                        const Vec3 ux = turn ? ey : ex, uy = turn ? Vec3(-ex) : ey;
+                        Ring plan;
+                        for (const Vec2& s : {Vec2(-1, -1), Vec2(1, -1), Vec2(1, 1), Vec2(-1, 1)}) {
+                            const Vec3 q = c + 0.5 * s.x() * sizes.tile_l * ux + 0.5 * s.y() * sizes.tile_w * uy;
+                            plan.emplace_back(q.x(), q.y());
+                        }
+                        const double a = std::abs(area(intersect(PathsD{path_of(oriented(plan, true))}, piece.paths())));
+                        if (a > covered_most) {
+                            covered_most = a;
+                            bx = ux;
+                            by = uy;
+                        }
                     }
-                    const Ring h = convex_hull(pts);
-                    if (h.size() >= 3) neighbours.push_back(path_of(oriented(h, true)));
+                    Blank blank;
+                    blank.plan = polys_of({piece});
+                    blank.length = sizes.tile_l;
+                    blank.width = sizes.tile_w;
+                    for (TileCpp tile : make_tile_cpp(c, bx, by, ez, blank.plan, blank.length, blank.width,
+                                                      sizes.tile_t, 0.0, true)) {
+                        tile.layer = 3;
+                        tile.group = "closer";
+                        TileCpp rested = rest_on_bed(tile, blank);
+                        if (seat(rested, blank)) made.push_back(rested);
+                    }
+                }
+            } else {
+                std::vector<int> near;
+                for (int j : tree.ball(c, 0.45)) {
+                    if (j < n_laid) near.push_back(j);
+                }
+                Ring ring;
+                const Ring outer = ring_of(hole.outer);
+                for (size_t k = 0; k < outer.size(); ++k) {
+                    const Vec2& a = outer[k];
+                    const Vec2& b = outer[(k + 1) % outer.size()];
+                    const int steps = std::max(1, static_cast<int>(std::ceil((b - a).norm() / 0.01)));
+                    for (int s = 0; s < steps; ++s) ring.push_back(a + (b - a) * (static_cast<double>(s) / steps));
+                }
+                Ring local;
+                for (const Vec2& p : ring) {
+                    const Vec3 q = lift(surf, Vec3(p.x(), p.y(), 0.0)) - c;
+                    local.emplace_back(q.dot(ex), q.dot(ey));
+                }
+                const PathsD pocket = buffer(valid(local), 0.025);
+                PathsD neighbours;
+                for (int j : near) {
+                    for (const Eigen::MatrixXd& p : tiles[j].parts) {
+                        std::vector<Vec2> pts;
+                        for (int k = 0; k < p.rows(); ++k) {
+                            const Vec3 d = p.row(k).transpose() - c;
+                            pts.emplace_back(d.dot(ex), d.dot(ey));
+                        }
+                        const Ring h = convex_hull(pts);
+                        if (h.size() >= 3) neighbours.push_back(path_of(oriented(h, true)));
+                    }
+                }
+                PathsD piece = subtract(pocket, buffer(unite(neighbours), 0.006));
+                for (int attempt = 0; attempt < 3; ++attempt) {
+                    // the open part of the pocket within a tile on the frame's middle, along the nearest tile or turned,
+                    // the way that covers more; within a half where no whole tile's piece lies flat on the surface
+                    Part open_part;
+                    Ring outline;
+                    double rise = 0.0;
+                    for (const double length : {sizes.tile_l, sizes.half_l}) {
+                        for (int turn = 0; turn < 2; ++turn) {
+                            const double hu = 0.5 * (turn ? sizes.tile_w : length);
+                            const double hv = 0.5 * (turn ? length : sizes.tile_w);
+                            const PathsD tile_rect{
+                                path_of(Ring{Vec2(-hu, -hv), Vec2(hu, -hv), Vec2(hu, hv), Vec2(-hu, hv)})};
+                            const PathsD cut = intersect(piece, tile_rect);
+                            const PathsD opened = buffer(buffer(cut, -0.5 * kSlip), 0.5 * kSlip - 0.0005);
+                            const Part part = largest(intersect(opened, cut));
+                            if (part.empty() || part.area <= open_part.area) continue;
+                            const Ring part_outline = ring_of(Clipper2Lib::SimplifyPath(part.outer, 0.001, true));
+                            if (part_outline.size() < 3) continue;
+                            double part_rise = 0.0;
+                            for (const Vec2& q : part_outline) {
+                                const Vec3 P = c + q.x() * ex + q.y() * ey;
+                                part_rise = std::max(part_rise, (lift(surf, P) - P).dot(ez));
+                            }
+                            if (part_rise > sizes.lie_lift) continue;
+                            open_part = part;
+                            outline = part_outline;
+                            rise = part_rise;
+                        }
+                        if (!open_part.empty()) break;
+                    }
+                    if (open_part.empty() || open_part.area < slip_area) break;
+                    if (std::abs(ring_area(outline)) < slip_area) break;
+                    Blank blank;
+                    blank.outline = true;
+                    blank.ring = outline;
+                    std::vector<TileCpp> made_piece = remake(blank, c + rise * ez, ex, ey, ez);
+                    if (made_piece.empty()) break;
+                    TileCpp tile = made_piece[0];
+                    const double low = lower_distance(tile);
+                    if (low < 0.0055) tile = remake(blank, c + (rise + 0.006 - low) * ez, ex, ey, ez)[0];
+                    double clear = 1.0;
+                    for (int j : tree.ball(c, 0.45)) clear = std::min(clear, tile_distance_3d(tile, tiles[j]));
+                    if (clear >= 0.003) {
+                        made.push_back(tile);
+                        break;
+                    }
+                    piece = buffer(PathsD{open_part.outer}, -(0.0045 - clear));
                 }
             }
-            PathsD piece = subtract(pocket, buffer(unite(neighbours), 0.006));
-            for (int attempt = 0; attempt < 3; ++attempt) {
-                PathsD opened = buffer(buffer(piece, -0.5 * sizes.closer_width), 0.5 * sizes.closer_width - 0.0005);
-                const Part open_part = largest(intersect(opened, piece));
-                if (open_part.empty() || open_part.area < closer_area) break;
-                PathD simple = Clipper2Lib::SimplifyPath(open_part.outer, 0.001, true);
-                const Ring outline = ring_of(simple);
-                if (outline.size() < 3 || std::abs(ring_area(outline)) < closer_area) break;
-                double rise = 0.0;
-                for (const Vec2& q : outline) {
-                    const Vec3 P = c + q.x() * ex + q.y() * ey;
-                    rise = std::max(rise, (lift(surf, P) - P).dot(ez));
-                }
-                if (rise > sizes.lie_lift) break;
-                Blank blank;
-                blank.outline = true;
-                blank.ring = outline;
-                std::vector<TileCpp> made_piece = remake(blank, c + rise * ez, ex, ey, ez);
-                if (made_piece.empty()) break;
-                TileCpp tile = made_piece[0];
-                const double low = lower_distance(tile);
-                if (low < 0.0055) tile = remake(blank, c + (rise + 0.006 - low) * ez, ex, ey, ez)[0];
+            found[hi] = made;
+        }
+        int added = 0, blocked_now = 0;
+        for (long hi = 0; hi < nh; ++hi) {
+            for (const TileCpp& tile : found[hi]) {
                 double clear = 1.0;
-                for (int j : tree.ball(c, 0.45)) clear = std::min(clear, tile_distance_3d(tile, tiles[j]));
-                if (clear >= 0.003) {
-                    made.push_back(tile);
-                    break;
+                bool over = false;
+                for (size_t j = 0; j < tiles.size(); ++j) {
+                    const double apart = (tiles[j].center - tile.center).norm();
+                    if (apart < 0.45 + tile.radius) clear = std::min(clear, tile_distance_3d(tile, tiles[j]));
+                    if (apart < tiles[j].radius + tile.radius && !over) over = lies_over(tile, tiles[j]);
                 }
-                piece = buffer(PathsD{open_part.outer}, -(0.0045 - clear));
+                if (clear >= 0.003 && !over) {
+                    tiles.push_back(tile);
+                    kinds.push_back("closer");
+                    ++added;
+                } else if (over) {
+                    std::vector<Vec2> pts;
+                    for (int k = 0; k < tile.verts.rows(); ++k) pts.emplace_back(tile.verts(k, 0), tile.verts(k, 1));
+                    const Ring h = convex_hull(pts);
+                    if (h.size() >= 3) {
+                        blocked.push_back(path_of(oriented(h, true)));
+                        ++blocked_now;
+                    }
+                }
             }
         }
-        found[hi] = made;
-    }
-    for (long hi = 0; hi < nh; ++hi) {
-        for (const TileCpp& tile : found[hi]) {
-            double clear = 1.0;
-            for (size_t j = 0; j < tiles.size(); ++j) {
-                if ((tiles[j].center - tile.center).norm() < 0.45 + tile.radius) {
-                    clear = std::min(clear, tile_distance_3d(tile, tiles[j]));
-                }
-            }
-            if (clear >= 0.003) {
-                tiles.push_back(tile);
-                kinds.push_back("closer");
-            }
-        }
+        if (added == 0 && blocked_now == 0) break;
     }
 }
 

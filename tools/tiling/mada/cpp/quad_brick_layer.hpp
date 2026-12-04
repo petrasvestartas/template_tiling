@@ -37,7 +37,8 @@ struct QuadBrickCells {
 /// settled into even joints of `gap` with the tiles beside them turned parallel (those whose middle is in `held`
 /// kept where they are), closers cut to their cell less every neighbour and a joint, every tile cut exactly at the
 /// outline, rested on its bed, seated 5.5 mm above the layer below, left out where it cannot lie, cut back in 3D where
-/// still tight, the pockets left closed by closers where a piece worth cutting fits, and loose closers left out.
+/// still tight, the pockets left closed piece by piece (each piece at most a tile, a half where a whole one would not
+/// lie flat, down to a 2 cm slip inside, none lying over a tile), and loose closers left out.
 class QuadBrickLayer {
 public:
     QuadBrickLayer(const Eigen::MatrixXd& X, const std::vector<QuadBrickCells>& groups,
