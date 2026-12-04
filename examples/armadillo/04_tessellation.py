@@ -45,6 +45,16 @@ all within 5 cm (the stones stand 1 - 3 cm apart). JOINTS = False cuts along the
 stripes of DETAIL 2016, Fig. 10b. The lines were read from the stones (the line that runs through a T-junction is a
 course line, the one that ends there a head joint); rules do not give them: with the course lines as built, head
 joints set evenly along each course, with the number of stones as built, come within 10 cm of the built ones for 58 %.
+FIELD = "patches" takes the course lines from a rough global subdivision instead (PATCHES, a JSON file): 30 smooth lines
+(B-splines, 170 control points in all), 15 that bound 11 strips of the vault (one from each support, the leg in two,
+and two along each arm between an opening and the edge) and 15 short ones at the centre, round the three singular
+points. Inside a strip a course line is a blend of the strip's two ends: where the distance on the surface to the first
+(a support or a line, by the heat method) is a given share of the sum of the distances to both, so it is an offset of
+the support next to a support and of the line next to a line. That generates 39 of the 69 course lines, 2.3 cm from
+the built ones on average and 99 % of their length within 10 cm; with the head joints of LINES ending on them, the 399
+voussoirs have their joints 1.5 cm from the stones' on average (measured on the thrust surface), 96 % within 5 cm.
+The courses of the vault were drawn by hand from geodesic curves, guided by the force-aligned mesh of the thrust
+surface (AAG 2016, section 3.2); the lines and shares here were read from the stones as built.
 FIELD = "built" gives every triangle of the thrust surface the stone above it (along the surface normal) instead; phi
 is then fitted to the stones' courses (numbered automatically from the shared joints) for the stripes.
 FIELD = "guides" takes a few course lines as input instead of drawn patches: polylines in plan with their course
@@ -64,6 +74,7 @@ import numpy as np
 import potpourri3d as pp3d
 from compas.colors import Color
 from compas.datastructures import Mesh
+from scipy.interpolate import BSpline
 from scipy.sparse import coo_matrix
 from scipy.sparse import diags
 from scipy.sparse import vstack as sparse_vstack
@@ -76,8 +87,10 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 HEIGHT = 0.70, 0.40                                   # course height at the supports and at the top, m
 WIDTH = 0.50                                          # voussoir length along a course, m
 MESH = 0.06                                           # m, longest edge of the triangles the thrust surface is refined into
-FIELD = "lines"                                       # "lines" (drawn joint lines), "guides", "built" (the stones), "edges", "distance", "force" (rules)
-LINES = os.path.join(HERE, "..", "..", "data", "templates", "armadillo", "armadillo_joint_lines.json")  # FIELD = "lines"
+FIELD = "lines"                                       # "lines" (drawn joint lines), "patches" (strips between a few lines), "guides", "built" (the stones), "edges", "distance", "force" (rules)
+LINES = os.path.join(HERE, "..", "..", "data", "templates", "armadillo", "armadillo_joint_lines.json")  # FIELD = "lines"; the head joints of "patches"
+PATCHES = os.path.join(HERE, "..", "..", "data", "templates", "armadillo", "armadillo_course_patches.json")  # FIELD = "patches"
+SNAP = 0.15                                           # m, FIELD = "patches": a line that ends this close to a course line ends on it
 JOINTS = True                                         # False: the course lines alone, without the head joints (the course stripes)
 REACH = 0.25                                          # m, a drawn line that ends free is carried on this far, across the edge
 GUIDES = os.path.join(HERE, "..", "..", "data", "templates", "armadillo", "armadillo_guide_curves.json")  # FIELD = "guides"
@@ -252,7 +265,7 @@ if FIELD == "force":
 else:
     direction = (1 - edge_weight[:, None]) * away + edge_weight[:, None] * along_edge
 direction /= np.linalg.norm(direction, axis=1)[:, None] + 1e-12
-if FIELD in ("force", "edges", "built", "guides", "lines"):
+if FIELD in ("force", "edges", "built", "guides", "lines", "patches"):
     level = np.clip(geodesic[F].mean(1) / farthest, 0, 1)
     height = HEIGHT[0] + (HEIGHT[1] - HEIGHT[0]) * level
     zb_, zt_ = stone(((A + B + C) / 3)[:, :2])
@@ -358,13 +371,13 @@ print(f"   phi: 0 - {phi.max():.2f}, course lines off the force flow by {np.aver
 
 
 # 4. the course curves phi = k + 1/2: marching triangles, chained into polylines
-def isolines(c):
-    """the curves phi = c, as a list of (points, closed)."""
-    g_ = phi - c
+def isolines(c, field=None, where=True):
+    """the curves phi = c (or field = c, in the triangles where), as a list of (points, closed)."""
+    g_ = (phi if field is None else field) - c
     g_[g_ == 0] = 1e-12                              # a vertex exactly on the curve (on a guide) counts as above it
     f = g_[F]
     points, links = {}, {}
-    for t in np.flatnonzero((f.min(1) < 0) & (f.max(1) > 0)):
+    for t in np.flatnonzero((f.min(1) < 0) & (f.max(1) > 0) & where):
         keys = []
         for k in range(3):
             i, j = F[t, k], F[t, (k + 1) % 3]
@@ -517,20 +530,16 @@ for t in range(len(F)):
 inner_edges = np.array([key for key, t in edge_triangles.items() if len(t) == 2])
 inner_pairs = np.array([t for t in edge_triangles.values() if len(t) == 2])
 
-if FIELD == "lines":
+if FIELD in ("lines", "patches"):
     # the voussoirs from drawn lines (LINES: course lines and head joints, polylines on the middle surface of the vault):
     # every point goes onto the thrust surface, every segment is walked from triangle to triangle straight to its end, a
     # line that ends free is carried on to the edge of the surface (REACH at most); the edges of the surface crossed on
     # the way are joints, and the triangles that hang together without crossing a joint are one voussoir
     drawn = json.load(open(LINES))
-    courses_drawn = len(drawn["courses"])
-    drawn = [np.array(line, float) for line in drawn["courses"] + (drawn["joints"] if JOINTS else [])]
-    times, passing = {}, set()
-    for line in drawn:
-        passing.update(tuple(point) for point in line[1:-1])
-        for point in line:
-            times[tuple(point)] = times.get(tuple(point), 0) + 1
-    nodes = np.array(list(times))
+    course_lines = [np.array(line, float) for line in drawn["courses"]]
+    head_joints = [np.array(line, float) for line in drawn["joints"]] if JOINTS else []
+    triangle_tree = cKDTree(centroid)
+
     # every drawn point onto the thrust surface: the closest of the triangles around it
     def onto_surface(point):
         _, near = triangle_tree.query(point, k=64)
@@ -545,6 +554,74 @@ if FIELD == "lines":
             on[closer] = side[closer]
         best = np.argmin(np.linalg.norm(on - point, axis=1))
         return near[best], on[best]
+
+    if FIELD == "patches":
+        # the course lines from the rough global subdivision of the vault (PATCHES): a few smooth lines (B-splines, laid on
+        # the thrust surface) bound strips, one from each support and one along each arm between the openings and the
+        # edge. Inside a strip a course line is a blend of its two ends: the points where the distance on the surface to
+        # the first curve (a support or a line; the heat method) is a given share of the sum of the distances to both.
+        # Next to a support such a line is an offset of the support, next to a line an offset of that line.
+        given = json.load(open(PATCHES))
+        heat = pp3d.MeshHeatMethodDistanceSolver(V, F)
+        vertex_tree = cKDTree(V)
+
+        def spline(control):
+            control = np.array(control, float)
+            degree = min(3, len(control) - 1)
+            knots = np.concatenate([[0] * degree, np.linspace(0, 1, len(control) - degree + 1), [1] * degree])
+            return np.array([onto_surface(point)[1] for point in BSpline(knots, control, degree)(np.linspace(0, 1, 20 * len(control)))])
+
+        def distance_to(line):
+            dense = np.vstack([a_ + np.linspace(0, 1, max(2, int(np.linalg.norm(b_ - a_) / 0.01)))[:, None] * (b_ - a_) for a_, b_ in zip(line[:-1], line[1:])])
+            return heat.compute_distance_multisource(np.unique(vertex_tree.query(dense)[1]).tolist())
+
+        given_lines = {name: spline(control) for name, control in given["lines"].items()}
+        pairs = np.array(list(edge_count))
+        pairs = pairs[support[pairs].all(1)]              # the supports one by one: the support vertices that hang together
+        group = connected_components(coo_matrix((np.ones(len(pairs)), pairs.T), shape=(len(V), len(V))), directed=False)[1]
+        to_support = [heat.compute_distance_multisource(np.flatnonzero(support & (group == g_)).tolist())
+                      for g_ in np.unique(group[support]) if (support & (group == g_)).sum() > 3]
+        course_lines = list(given_lines.values())
+        for patch in given["patches"]:
+            last = given_lines[patch["to"]]
+            to_last = distance_to(last)
+            to_first = min(to_support, key=lambda d_: d_[vertex_tree.query(last)[1]].mean()) if patch["from"] == "support" else distance_to(given_lines[patch["from"]])
+            share = to_first / np.maximum(to_first + to_last, 1e-9)
+            between = np.einsum("ij,ij->i", (G @ to_first).reshape(-1, 3), (G @ to_last).reshape(-1, 3)) < 0
+            for at in patch["at"]:
+                pieces = [Curve(points, False) for points, closed in isolines(at, share, between)]
+                piece = min([c for c in pieces if c.length > 0.3], key=lambda c: (to_first + to_last)[vertex_tree.query(c.points)[1]].mean())
+                course_lines.append(piece.at(np.linspace(0, piece.length, max(2, int(piece.length / 0.05)))))
+
+        # a course line or head joint that ends within SNAP of another course line ends on it, at a point of that line
+        def closest_on(line, point):
+            a_, b_ = line[:-1], line[1:]
+            s_ = np.clip(np.einsum("ij,ij->i", point - a_, b_ - a_) / np.einsum("ij,ij->i", b_ - a_, b_ - a_), 0, 1)
+            n = np.argmin(np.linalg.norm(a_ + s_[:, None] * (b_ - a_) - point, axis=1))
+            on = line[n] if s_[n] == 0 else line[n + 1] if s_[n] == 1 else a_[n] + s_[n] * (b_[n] - a_[n])
+            return np.linalg.norm(on - point), n + s_[n], on
+
+        added = [[] for _ in course_lines]
+        for n_, line in enumerate(course_lines + head_joints):
+            for end in (0, -1):
+                distance, place, point, m = min(closest_on(other, line[end]) + (m,) for m, other in enumerate(course_lines) if m != n_)
+                if distance < SNAP:
+                    line[end] = point
+                    if place % 1:
+                        added[m].append((place, point))
+        course_lines = [np.array([point for _, point in sorted([(float(n), point) for n, point in enumerate(line)] + extra, key=lambda x: x[0])])
+                        for line, extra in zip(course_lines, added)]
+        print(f"   patches: {len(given_lines)} lines given ({sum(len(c) for c in given['lines'].values())} control points), "
+              f"{len(course_lines) - len(given_lines)} course lines generated in {len(given['patches'])} strips")
+
+    courses_drawn = len(course_lines)
+    drawn = course_lines + head_joints
+    times, passing = {}, set()
+    for line in drawn:
+        passing.update(tuple(point) for point in line[1:-1])
+        for point in line:
+            times[tuple(point)] = times.get(tuple(point), 0) + 1
+    nodes = np.array(list(times) if FIELD == "lines" else [point for point, n in times.items() if n > 1])
 
     def walk(t, p, q, goal):
         """cut the edges of the surface from triangle t at p straight towards q, up to triangle goal; the triangle reached."""
@@ -574,7 +651,6 @@ if FIELD == "lines":
             t = [n for n in edge_triangles[came] if n != t][0]
         return t
 
-    triangle_tree = cKDTree(centroid)
     crossed, lost, as_drawn = set(), 0, []
     for n_, line in enumerate(drawn):
         as_drawn += list(zip(line[:-1], line[1:]))
@@ -588,7 +664,13 @@ if FIELD == "lines":
             if free[1] and n == len(line) - 2:
                 walk(t0, a_, b_ + REACH * (b_ - a_) / np.linalg.norm(b_ - a_), -2)
             else:
-                lost += walk(t0, a_, b_, t1) != t1
+                reached = walk(t0, a_, b_, t1)
+                if reached not in (t1, -1):           # stopped at the side of the last triangle: that side is crossed too
+                    sides = lambda t: {(min(F[t, k], F[t, (k + 1) % 3]), max(F[t, k], F[t, (k + 1) % 3])) for k in range(3)}
+                    shared = sides(reached) & sides(t1)
+                    crossed.update(shared)
+                    if not shared:                    # or at a corner: the same walk from the other end
+                        lost += walk(t1, b_, a_, reached) != reached
     cut = np.array([tuple(key) in crossed for key in inner_edges])
     label = connected_components(coo_matrix((np.ones((~cut).sum()), inner_pairs[~cut].T), shape=(len(F), len(F))), directed=False)[1]
     course_of_triangle = np.zeros(len(F), int)
@@ -597,7 +679,7 @@ if FIELD == "lines":
 
 # 8. clean up: a voussoir keeps only its largest connected piece, and pieces or voussoirs smaller than a quarter of
 # the target size go to the neighbour they share the longest joint with
-smallest = 0.0 if FIELD == "built" else 0.004 if FIELD == "lines" else 0.25 * WIDTH * HEIGHT[1]
+smallest = 0.0 if FIELD == "built" else 0.004 if FIELD in ("lines", "patches") else 0.25 * WIDTH * HEIGHT[1]
 for _ in range(10):
     same = label[inner_pairs[:, 0]] == label[inner_pairs[:, 1]]
     pieces = connected_components(coo_matrix((np.ones(same.sum()), inner_pairs[same].T), shape=(len(F), len(F))), directed=False)[1]
@@ -641,9 +723,9 @@ smooth = np.array([len(n) == 2 and not on_rim[i] for i, n in enumerate(links)])
 idx = np.flatnonzero(smooth)
 pair = np.array([links[i] for i in idx])
 X = V.copy()
-for _ in range(0 if FIELD == "lines" else 200):
+for _ in range(0 if FIELD in ("lines", "patches") else 200):
     X[idx] = 0.5 * X[idx] + 0.25 * (X[pair[:, 0]] + X[pair[:, 1]])
-if FIELD == "lines":
+if FIELD in ("lines", "patches"):
     # the joints run along edges of the surface next to the drawn lines: every vertex of a joint moves onto the closest
     # drawn line (a vertex where three voussoirs meet onto the closest drawn point)
     fine = np.vstack([a_ + np.linspace(0, 1, max(2, int(np.linalg.norm(b_ - a_) / 0.002)))[:, None] * (b_ - a_) for a_, b_ in as_drawn])
@@ -718,7 +800,7 @@ for s_ in stones:
     _, nearest = tree.query(centre)
     face = max(s_.faces(), key=lambda f: np.dot(s_.face_normal(f), vertex_normal[nearest]) * (s_.face_area(f) > 0.02))
     loop = np.array(s_.face_coordinates(face))
-    if FIELD == "lines":                              # drawn on the middle surface: every corner halfway to the intrados
+    if FIELD in ("lines", "patches"):                 # drawn on the middle surface: every corner halfway to the intrados
         below = {}
         for other in s_.faces():
             ring = s_.face_vertices(other)
@@ -726,9 +808,13 @@ for s_ in stones:
                 if (a_ in s_.face_vertices(face)) != (b_ in s_.face_vertices(face)):
                     below[a_ if a_ in s_.face_vertices(face) else b_] = b_ if a_ in s_.face_vertices(face) else a_
         loop = 0.5 * (loop + np.array([s_.vertex_coordinates(below[v]) for v in s_.face_vertices(face)]))
+    if FIELD == "patches":                            # the generated lines lie on the thrust surface: the outline is laid on it too
+        ring = np.vstack([loop, loop[:1]])
+        loop = np.array([onto_surface(a_ + s_ * (b_ - a_))[1] for a_, b_ in zip(ring[:-1], ring[1:])
+                         for s_ in np.linspace(0, 1, max(2, int(np.linalg.norm(b_ - a_) / 0.1)), endpoint=False)])
     built_edges += list(zip(loop, np.roll(loop, -1, 0)))
 for top, polygon in zip(tops, polygons):              # the extrados outlines, as for the stones (or the middle ones)
-    if FIELD == "lines":
+    if FIELD in ("lines", "patches"):
         top = np.vstack([polygon, polygon[:1]])
     new_edges += list(zip(top[:-1], top[1:]))
 
@@ -761,7 +847,7 @@ print(f"   the stones as built against the new courses: {100 * bed_:.0f} % of th
 # the pattern measured against the stones as built, in plan: both joint networks sampled every centimetre (as pixels of
 # 1 cm), every sample's distance to the closest joint of the other network, away from the outline (8 cm), for all joints
 # and for the bed joints (across the force) alone. Courses of 40 - 80 cm put at random give about a third within 10 cm.
-in_space = 3 if FIELD == "lines" else 2               # the drawn lines are measured where they are, not in plan
+in_space = 3 if FIELD in ("lines", "patches") else 2               # the drawn lines are measured where they are, not in plan
 rim_tree = cKDTree(V[rim, :in_space])
 
 
@@ -805,17 +891,16 @@ if SHOW:
     surface = Mesh.from_vertices_and_faces(V.tolist(), F.tolist())
     group = viewer.scene.add_group(name="course stripes")
     group.add(surface, facecolor=Color.grey().lightened(80), show_lines=False)
-    for k in range(1, K + 1) if FIELD != "lines" else []:
+    for k in range(1, K + 1) if FIELD not in ("lines", "patches") else []:
         for points, closed in isolines(k):
             points = np.vstack([points, points[:1]]) if closed else points
             group.add(Polyline(points.tolist()), linecolor=Color.black(), linewidth=1.5)
     for points in [V[[i, j]] for (i, j), c in edge_count.items() if c == 1]:
         group.add(Polyline(points.tolist()), linecolor=Color.black(), linewidth=1.5)
-    if FIELD == "lines":                             # the drawn course lines
-        for n_, line in enumerate(drawn):
-            course = n_ < courses_drawn
-            if course:
-                group.add(Polyline((line + [0.0, 0.0, 0.08]).tolist()), linecolor=Color.black(), linewidth=2.5)
+    if FIELD in ("lines", "patches"):                # the course lines: drawn in black, those generated in a strip thinner
+        for n_, line in enumerate(drawn[:courses_drawn]):
+            is_given = FIELD == "lines" or n_ < len(given_lines)
+            group.add(Polyline((line + [0.0, 0.0, 0.08]).tolist()), linecolor=Color.black(), linewidth=3.5 if is_given else 1.2)
     if FIELD == "guides":
         plan = cKDTree(V[:, :2])
         for guide in json.load(open(GUIDES))["guides"]:
@@ -826,7 +911,7 @@ if SHOW:
     light, dark = Color.grey().lightened(70), Color.grey().lightened(35)
     group = viewer.scene.add_group(name="new voussoirs")
     for block, k in zip(blocks, course_of):
-        group.add(block.transformed(to_left[1]), facecolor=light if k % 2 or FIELD in ("built", "lines") else dark, show_lines=False)
+        group.add(block.transformed(to_left[1]), facecolor=light if k % 2 or FIELD in ("built", "lines", "patches") else dark, show_lines=False)
     for top in tops:
         group.add(Polyline(top.tolist()).transformed(to_left[1]), linecolor=Color.black(), linewidth=1.5)
     group = viewer.scene.add_group(name="stones as built")
@@ -834,6 +919,6 @@ if SHOW:
         group.add(s_.transformed(to_left[2]), facecolor=Color.grey().lightened(55), linecolor=Color.black(), linewidth=1.5)
 
     tags = viewer.scene.add_group(name="labels")
-    for i, text in enumerate([f"{courses_drawn} drawn course lines" if FIELD == "lines" else f"{K + 1} courses", f"{len(blocks)} voussoirs", f"{len(stones)} stones as built"]):
+    for i, text in enumerate([f"{courses_drawn} drawn course lines" if FIELD == "lines" else f"{len(given_lines)} lines given, {courses_drawn - len(given_lines)} generated" if FIELD == "patches" else f"{K + 1} courses", f"{len(blocks)} voussoirs", f"{len(stones)} stones as built"]):
         tags.add(Tag(text, [box.xmin + box.xsize / 2 - i * step + 1.0, box.ymax + 1.2, 0.0]))
     viewer.show()

@@ -104,7 +104,7 @@ def run_offset_and_centering_study(M):
     """
     S = M["S"]
     Omega_tiling = mt.build_tiling_domain(M, foot_ext=0.14)
-    top_shm = sd.compute_top_course_field(M)
+    top_shm = sd.compute_top_course_field(M, mode="smooth_global")
     patch_shm = sd.compute_patch_course_fields(M)
 
     Vt = np.ascontiguousarray(M["top_surface"]["V"], dtype=np.float64)

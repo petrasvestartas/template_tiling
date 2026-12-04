@@ -3,7 +3,8 @@
 Built directly on the TNA thrust network of step 1:
   - One C2-smooth bicubic B-spline height field S(x, y) over the vault plan, fitted to the TNA equilibrium heights
     and support closing lines with thin-plate Hessian fairing and principal-curvature alignment along the main ribs
-    (minimising geodesic torsion d^T Hess(S) n so the main ribs follow lines of curvature of S).
+    (minimising geodesic torsion d^T Hess(S) n so the main ribs follow lines of curvature of S), and run on into the
+    floor at the support on the right opening (node 91), so the floor cuts the layers flat there as at the leg feet.
   - Continuous rib strips of exact 3D width RIB_WIDTH (140 mm) on S, mitred at chain bends and trimmed cleanly at
     crossings in rib-hierarchy order so rib strips meet without overlaps or gaps.
   - Sixteen infill patch surfaces between the ribs, lying flush on S (zero vertical lift) and trimmed vertically by
@@ -169,6 +170,34 @@ def fit_shell_surface(D, G, cls, segs, X, Z, h=0.14, w_sup=2e3, w_node=6e2, w_ri
     return S, stats
 
 
+def lower_opening_feet(S, D, X, Z, drop=0.40, radius=0.30, reach=0.15):
+    """The shell run on into the floor at a floor support on an opening of the form diagram.
+
+    Node 91, the tip of the right opening, is the one support between arches that all rise from it: the fit rises on
+    every side, so the three layers bowl over it and the top one stays 12 cm above the floor, while at the leg feet the
+    shell runs on down past the supports and the floor cuts every layer flat. Here the bowl's bottom, the lowest point
+    of the fit within `reach` of the support, is lowered `drop` under a smooth bump (1 - r^2/radius^2)^3 set on the
+    control points at their Greville abscissae: the floor then cuts all three layers at about 70 degrees, as at the leg
+    feet, the opening comes down to the floor, and the TNA nodes around move by about a millimetre.
+    """
+    on_openings = {int(v) for o in D["openings"] for v in o} & {int(v) for v in D["supports"]}
+    feet = [v for v in sorted(on_openings) if Z[v] < 0.02]
+    if not feet:
+        return S, feet
+    gu = (S.ku[1:-3] + S.ku[2:-2] + S.ku[3:-1]) / 3.0
+    gv = (S.kv[1:-3] + S.kv[2:-2] + S.kv[3:-1]) / 3.0
+    GU, GV = np.meshgrid(gu, gv, indexing="ij")
+    step = np.arange(-reach, reach + 1e-9, 0.0025)
+    disk = np.array([(a, b) for a in step for b in step if a * a + b * b <= reach * reach])
+    C = S.C.copy()
+    for v in feet:
+        around = X[v, :2] + disk
+        bottom = around[int(np.argmin(S.f(around)))]
+        r2 = ((GU - bottom[0]) ** 2 + (GV - bottom[1]) ** 2) / radius ** 2
+        C -= drop * np.where(r2 < 1.0, (1.0 - r2) ** 3, 0.0)
+    return SmoothShell(_mada_cpp.SmoothShellCpp(S.ku, S.kv, np.ascontiguousarray(C))), feet
+
+
 def _polyline_crossing(P, Q, near):
     inter = LineString(P).intersection(LineString(Q))
     if inter.is_empty:
@@ -299,6 +328,7 @@ def build_model(D, XY, Z, log=print):
     G, cls = dg.classify(D, XY)
     segs, X = dg.rib_segments(G, cls, XY)
     S, surf_stats = fit_shell_surface(D, G, cls, segs, X, Z)
+    S, feet = lower_opening_feet(S, D, X, Z)
     HALF = 0.5 * dg.RIB_WIDTH
 
     # 1. Raw rib segments on S (exact 3D width RIB_WIDTH = 140 mm along conjugate principal/tangent direction B)
@@ -533,14 +563,14 @@ def build_model(D, XY, Z, log=print):
         twist = [np.degrees(np.ptp(np.arctan(r["sigma"]))) for r in ribs]
         log(
             f"surface S: node fit rms {surf_stats['node_rms_mm']:.1f} mm (supports {surf_stats['sup_rms_mm']:.1f} mm), "
-            f"main-rib torsion p50 {surf_stats['torsion_p50']:.2f} /m; "
+            f"main-rib torsion p50 {surf_stats['torsion_p50']:.2f} /m, run into the floor at supports {feet}; "
             f"{len(rib_strips)} rib strip pieces (0 overlap), {len(patches)} flush infill patches, "
             f"rib twist median {np.median(twist):.1f} deg, max {np.max(twist):.1f} deg"
         )
 
     return dict(
         D=D, XY=XY, Z=Z, G=G, cls=cls, segs=segs, X=X, lines=lines,
-        S=S, surf_stats=surf_stats, Omega=Omega,
+        S=S, surf_stats=surf_stats, opening_feet=feet, Omega=Omega,
         outer_loop=(outer_loop, outer_kinds, outer_owners),
         opening_loops=opening_loops,
         ribs=ribs, rib_strips=rib_strips, patches=patches,
