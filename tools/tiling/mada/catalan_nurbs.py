@@ -284,8 +284,8 @@ def _flat_cpp_tile(piece):
 def _flat_course_layer(surf, UV, F, phi, trim, planes, lid, shift=0.0, plan=None, even=False, below=()):
     """Layer lid of flat tiles along the iso-courses of phi (one course every W + J) on the mesh (UV, F) of the
     surface, cut at the plan outline and the planes. With ``even`` phi need not be a distance: each course is put at
-    the first level that keeps it W + J from the course before it everywhere inside the trim, widened by how far a
-    flat tile strays from the sharper of the two courses where they bend inside the surface. A tile that comes
+    the first level that keeps it W + J from the course before it everywhere inside the trim, widened at each point by
+    how far a flat tile strays from the sharper of the two courses there, where they bend inside the surface. A tile that comes
     within a bed's half of a solid ``below`` (the layer under it, where the surface bends sharply) is lifted clear."""
     from stereotomy.flat_tiles import along_courses
 
@@ -310,45 +310,33 @@ def _flat_course_layer(surf, UV, F, phi, trim, planes, lid, shift=0.0, plan=None
         import shapely
 
         def dense(branches):
-            # the course's points every centimetre
-            pts = [np.asarray(br)[0:1] for br in branches]
+            # the course's points every centimetre, which of them lie inside the trim, and at each how far a flat tile
+            # strays sideways from the course where it bends inside the surface: the in-surface deviation of the
+            # course from the chord of one tile length centred there
+            k = int(round(0.5 * FLAT_L / 0.01))
+            pts, sag = [], []
             for br in branches:
                 br = np.asarray(br)
-                for a, b in zip(br[:-1], br[1:]):
-                    pts.append(a + np.outer(np.linspace(0.0, 1.0, max(int(np.linalg.norm(b - a) / 0.01), 1) + 1)[1:], b - a))
-            P = np.vstack(pts)
+                P = [br[0:1]] + [a + np.outer(np.linspace(0.0, 1.0, max(int(np.linalg.norm(b - a) / 0.01), 1) + 1)[1:], b - a) for a, b in zip(br[:-1], br[1:])]
+                P = np.vstack(P)
+                s = np.zeros(len(P))
+                if len(P) > 2 * k:
+                    dev = P[k:-k] - 0.5 * (P[:-2 * k] + P[2 * k:])
+                    n = N[tree.query(P[k:-k])[1]]
+                    s[k:-k] = np.linalg.norm(dev - np.sum(dev * n, axis=1)[:, None] * n, axis=1)
+                pts.append(P)
+                sag.append(s)
+            P, sag = np.vstack(pts), np.concatenate(sag)
             if trim is None:
-                return P, P
+                return P, sag, np.ones(len(P), dtype=bool)
             uv = UV[tree.query(P)[1]]
-            return P, P[shapely.contains_xy(trim["poly_uv"].buffer(0.02), uv[:, 0], uv[:, 1])]
-
-        def sagitta(branches):
-            # how far a flat tile strays sideways from a course that bends inside the surface: the in-surface deviation
-            # of the course's middle from the chord of one tile length, at its sharpest bend inside the trim
-            worst = 0.0
-            for br in branches:
-                P = dense([br])[0]
-                k = int(round(0.5 * FLAT_L / 0.01))
-                if len(P) <= 2 * k:
-                    continue
-                if trim is not None:
-                    uv = UV[tree.query(P)[1]]
-                    keep = shapely.contains_xy(trim["poly_uv"].buffer(0.02), uv[:, 0], uv[:, 1])[k:-k]
-                else:
-                    keep = np.ones(len(P) - 2 * k, dtype=bool)
-                d = P[k:-k] - 0.5 * (P[:-2 * k] + P[2 * k:])
-                n = N[tree.query(P[k:-k])[1]]
-                d = d - np.sum(d * n, axis=1)[:, None] * n
-                if keep.any():
-                    worst = max(worst, float(np.linalg.norm(d[keep], axis=1).max()))
-            return worst
+            return P, sag, shapely.contains_xy(trim["poly_uv"].buffer(0.02), uv[:, 0], uv[:, 1])
 
         k0 = max(0, int(np.floor(phi.min() / pitch)))
         l0 = (k0 + 0.5 + off) * pitch
         courses = [(k0, br) for br in traced(l0)]
         for d in (1, -1):
-            k, prev = k0, dense(traced(l0))[0]
-            prev_sag = sagitta(traced(l0))
+            k, (prev, prev_sag, _) = k0, dense(traced(l0))
             level = l0
             while phi.min() < level + d * pitch < phi.max():
                 step = d * pitch
@@ -356,8 +344,11 @@ def _flat_course_layer(surf, UV, F, phi, trim, planes, lid, shift=0.0, plan=None
                     branches = traced(level + step)
                     if not branches:
                         break
-                    inside = dense(branches)[1]
-                    if len(inside) == 0 or cKDTree(prev).query(inside)[0].min() >= pitch + max(prev_sag, sagitta(branches)) or abs(step) > 2.0 * pitch:
+                    P, sag, inside = dense(branches)
+                    if not inside.any() or abs(step) > 2.0 * pitch:
+                        break
+                    dist, near = cKDTree(prev).query(P[inside])
+                    if np.all(dist >= pitch + np.maximum(sag[inside], prev_sag[near])):
                         break
                     step += d * 0.002
                 if not branches:
@@ -365,8 +356,7 @@ def _flat_course_layer(surf, UV, F, phi, trim, planes, lid, shift=0.0, plan=None
                 level += step
                 k += d
                 courses += [(k, br) for br in branches]
-                prev = dense(branches)[0]
-                prev_sag = sagitta(branches)
+                prev, prev_sag, _ = dense(branches)
     anchor = V.mean(axis=0) if trim is None else np.asarray(surf.eval_offset_points(np.asarray([trim["poly_uv"].representative_point().coords[0]]), float(h)))[0]
     tiles = along_courses(courses, lambda c: N[tree.query(c)[1]], FLAT_L, FLAT_W, FLAT_J, FLAT_T, anchor, shift=shift + 0.5 * off, layer=lid)
     if below:

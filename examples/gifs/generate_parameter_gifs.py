@@ -282,7 +282,9 @@ def add_sharp_bricks(vw, meshes, rgb: tuple[int, int, int], linewidth: float = 1
     ec = Color(RGB_EDGE[0] / 255.0, RGB_EDGE[1] / 255.0, RGB_EDGE[2] / 255.0)
     if light is not None:
         fc = {fk: Color(rgb[0] * k / 255.0, rgb[1] * k / 255.0, rgb[2] * k / 255.0) for fk, k in zip(merged.faces(), shade)}
-    obj = vw.scene.add(merged, facecolor=fc, linecolor=ec, linewidth=linewidth, show_lines=True, show_points=False)
+    obj = vw.scene.add(merged, facecolor=fc, linecolor=ec, linewidth=linewidth, show_lines=linewidth > 0.0, show_points=False)
+    if linewidth <= 0.0:
+        return
     n_seg = len(seg_a)
     p0_arr = np.asarray(seg_a, dtype=np.float64) if n_seg else np.zeros((0, 3))
     p1_arr = np.asarray(seg_b, dtype=np.float64) if n_seg else np.zeros((0, 3))

@@ -30,6 +30,7 @@ import generate_parameter_gifs as G  # noqa: E402
 # every tile in the one pale terracotta sampled from photos of Catalan tile vaults, whole or cut, in every layer,
 # flat-shaded by one light (as slides 18, 19 and the MADA movie), every tile outlined; which tile is which stays in the code
 G.RGB_A = G.RGB_B = G.RGB_CUT = G.RGB_MONO = (206, 150, 118)
+MORTAR_RGB = (214, 214, 210)
 LIGHT = np.array([-0.45, 0.35, 0.82]) / np.linalg.norm([-0.45, 0.35, 0.82])
 
 WORK = G.WORK_DIR
@@ -500,7 +501,73 @@ def gallery_vault(builder: str):
     solids = [{"vertices": np.asarray(t["verts"]).tolist(), "faces": t["faces"], "cut": t["is_cut"], "course": t["course"]} for t in shown]
     allv = np.vstack([np.asarray(sd["vertices"]) for sd in solids])
     view = tuple(float(a) for a in at.split(",")) if at else {"build_funicular_pavilion": (-40.0, 40.0)}.get(builder, (-40.0, 35.0))
-    return groups_of(solids), len(solids), (allv.min(axis=0), allv.max(axis=0)), *view
+    groups = groups_of(solids)
+    if view[1] >= 0.0:
+        groups = [(mortar_shell(vault["meshes"], vault["layers"][1]), MORTAR_RGB)] + groups
+    return groups, len(solids), (allv.min(axis=0), allv.max(axis=0)), *view
+
+
+def mortar_shell(surface_meshes, tiles, reach=0.09):
+    """The mortar under a layer of tiles: the vault surface 3 mm under the tiles, split to 3 cm triangles, kept where it
+    lies within a joint of a tile or between tiles (open head joints on bent courses, wedges at an oculus) up to
+    ``reach`` from them; past the outline, where every tile lies on one side, it is dropped."""
+    from compas.datastructures import Mesh
+    from scipy.spatial import cKDTree
+    from shapely.geometry import MultiPoint, Point
+
+    # tile bottoms sampled every centimetre, each sample knowing its tile
+    samples, owner = [], []
+    for k, t in enumerate(tiles):
+        V = np.asarray(t["verts"], dtype=float)
+        c = V.mean(axis=0)
+        ex, ey, ez = np.linalg.svd(V - c)[2]
+        hull = MultiPoint((V - c) @ np.column_stack([ex, ey])).convex_hull
+        x0, y0, x1, y1 = hull.bounds
+        gx, gy = np.meshgrid(np.arange(x0, x1 + 0.01, 0.01), np.arange(y0, y1 + 0.01, 0.01))
+        xy = np.column_stack([gx.ravel(), gy.ravel()])
+        xy = xy[[hull.buffer(1e-4).contains(Point(q)) for q in xy]]
+        xy = np.vstack([xy, np.asarray(hull.exterior.coords) if hull.geom_type == "Polygon" else xy[:0]])
+        ez = ez * np.sign(ez[2] + 1e-12)
+        samples.append(c + float(((V - c) @ ez).min()) * ez + xy[:, :1] * ex + xy[:, 1:] * ey)
+        owner.append(np.full(len(xy), k))
+    samples, owner = np.vstack(samples), np.concatenate(owner)
+    tree = cKDTree(samples)
+
+    shell = []
+    for md in surface_meshes:
+        V, F = np.asarray(md.V, dtype=float), np.asarray(md.F, dtype=int)
+        # split every triangle in four until its edges are about 3 cm
+        while np.median(np.linalg.norm(V[F[:, 0]] - V[F[:, 1]], axis=1)) > 0.03:
+            e = np.sort(np.vstack([F[:, [0, 1]], F[:, [1, 2]], F[:, [2, 0]]]), axis=1)
+            edges, inv = np.unique(e, axis=0, return_inverse=True)
+            mid = len(V) + inv.reshape(3, -1)
+            V = np.vstack([V, 0.5 * (V[edges[:, 0]] + V[edges[:, 1]])])
+            a, b, c = F[:, 0], F[:, 1], F[:, 2]
+            F = np.vstack([np.column_stack([a, mid[0], mid[2]]), np.column_stack([mid[0], b, mid[1]]),
+                           np.column_stack([mid[2], mid[1], c]), np.column_stack([mid[0], mid[1], mid[2]])])
+        fn = np.cross(V[F[:, 1]] - V[F[:, 0]], V[F[:, 2]] - V[F[:, 0]])
+        vn = np.zeros_like(V)
+        for k in range(3):
+            np.add.at(vn, F[:, k], fn)
+        vn /= np.linalg.norm(vn, axis=1, keepdims=True) + 1e-12
+        vn *= np.sign(np.sum(vn[:, 2]) + 1e-12)
+        # keep a triangle within a joint of a tile, or with tiles around it on opposite sides within reach
+        C = V[F].mean(axis=1)
+        keep = np.zeros(len(F), dtype=bool)
+        for lo in range(0, len(F), 20000):
+            dist, idx = tree.query(C[lo:lo + 20000], k=64, distance_upper_bound=reach)
+            found = np.isfinite(dist)
+            idx = np.minimum(idx, len(samples) - 1)
+            d = np.where(found[..., None], samples[idx] - C[lo:lo + 20000, None, :], 0.0)
+            u = d / (np.linalg.norm(d, axis=2, keepdims=True) + 1e-12)
+            resultant = np.linalg.norm(u.sum(axis=1), axis=1) / np.maximum(found.sum(axis=1), 1)
+            own = np.where(found, owner[idx], -1)
+            two_tiles = (own.max(axis=1) != np.where(found, own, own.max(axis=1, keepdims=True)).min(axis=1))
+            keep[lo:lo + 20000] = (dist[:, 0] <= 0.5 * J + 0.006) | (two_tiles & (resultant < 0.5))
+        if keep.any():
+            used, Fk = np.unique(F[keep], return_inverse=True)
+            shell.append(Mesh.from_vertices_and_faces((V[used] - 0.003 * vn[used]).tolist(), Fk.reshape(-1, 3).tolist()))
+    return shell
 
 
 SLIDE08 = [(0, "gallery_vault:build_funicular_pavilion"), (1, "gallery_vault:build_herringbone_dome")]
@@ -665,7 +732,7 @@ def render_panel(job: str, w: int = 2380, h: int = 1860) -> None:
     vw = G.make_ortho_viewer(pos, tgt)
     for meshes, rgb in groups:
         # seen from below, the soffit is lit from below
-        G.add_sharp_bricks(vw, meshes, rgb, linewidth=1.2, light=LIGHT if el >= 0.0 else LIGHT * np.array([1.0, 1.0, -1.0]))
+        G.add_sharp_bricks(vw, meshes, rgb, linewidth=0.0 if rgb == MORTAR_RGB else 1.2, light=LIGHT if el >= 0.0 else LIGHT * np.array([1.0, 1.0, -1.0]))
     png = os.path.join(WORK, f"{name}.png")
     with open(os.path.join(WORK, f"{name}.json"), "w") as fh:
         json.dump({"png": png, "n": n}, fh)
