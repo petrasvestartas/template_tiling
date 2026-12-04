@@ -51,19 +51,20 @@ stripes of DETAIL 2016, Fig. 10b. The lines were read from the stones (the line 
 course line, the one that ends there a head joint); rules do not give them: with the course lines as built, head
 joints set evenly along each course, with the number of stones as built, come within 10 cm of the built ones for 58 %.
 FIELD = "patches" takes the course lines from a rough global subdivision instead (PATCHES, a JSON file): 28 lines, each
-given by a few points (121 in all) and drawn as the geodesics on the thrust surface from point to point. 15 of them
+given by a few points (93 in all) and drawn as the geodesics on the thrust surface from point to point. 15 of them
 bound 11 strips of the vault (one from each support, the leg in two, and two along each arm between an opening and
 the edge) and are smoothed (a cubic spline, a knot every KNOTS); 13 lie at the centre, round the three singular
 points, keep their corners and meet in one point at each, as in AAG 2016 Fig. 6b (the stones as built join
 there by short pieces). Many are one geodesic between their two end points: the lines across the arms and the
 leg are geodesics to 1 - 2 cm. Inside a strip a course line is a blend of the strip's two ends: where the distance on
 the surface to the first (a support or a line, by the heat method) is a given share of the sum of the distances to
-both, so it is an offset of the support next to a support and of the line next to a line. That generates 39 of the 69
-course lines, 2.2 cm from the built ones on average and all of their length within 10 cm; with the head joints of
-LINES ending on them, the 393 voussoirs have their joints 1.7 cm from the stones' on average (measured on the thrust
-surface), 96 % within 5 cm. The courses of the vault were drawn by hand from geodesic curves, guided by the
-force-aligned mesh of the thrust surface (AAG 2016, section 3.2); the points and shares here were read from the
-stones as built (the fewest points whose geodesics stay within 5 cm of the built line).
+both, so it is an offset of the support next to a support and of the line next to a line. Each strip gives only its
+number of course lines and one grading factor (the course height grows by it from the first end to the last; 1 =
+even). That generates 39 of the 69 course lines, 3.3 cm from the built ones on average and 97 % of their length
+within 10 cm; with the head joints of LINES ending on them, the 392 voussoirs have their joints 2.1 cm from the
+stones' on average (measured on the thrust surface), 91 % within 5 cm. The courses of the vault were drawn by hand from geodesic curves, guided by the
+force-aligned mesh of the thrust surface (AAG 2016, section 3.2); the points, counts and gradings here were read
+from the stones as built (the fewest points whose geodesics stay within 10 cm of the built line).
 FIELD = "built" gives every triangle of the thrust surface the stone above it (along the surface normal) instead; phi
 is then fitted to the stones' courses (numbered automatically from the shared joints) for the stripes.
 FIELD = "guides" takes a few course lines as input instead of drawn patches: polylines in plan with their course
@@ -698,7 +699,11 @@ if FIELD in ("lines", "patches"):
             to_first = min(to_support, key=lambda d_: d_[vertex_tree.query(last)[1]].mean()) if patch["from"] == "support" else distance_to(given_lines[patch["from"]])
             share = to_first / np.maximum(to_first + to_last, 1e-9)
             between = np.einsum("ij,ij->i", (G @ to_first).reshape(-1, 3), (G @ to_last).reshape(-1, 3)) < 0
-            for at in patch["at"]:
+            # the course lines of the strip: its count, spaced evenly or graded (the course height grows by the factor
+            # "grading" from the first end of the strip to the last; 1 = even)
+            n_, g_ = patch["count"], patch.get("grading", 1.0)
+            u_ = np.arange(1, n_ + 1) / (n_ + 1)
+            for at in (u_ if abs(g_ - 1) < 1e-9 else (g_ ** u_ - 1) / (g_ - 1)):
                 pieces = [Curve(points, False) for points, closed in isolines(at, share, between)]
                 piece = min([c for c in pieces if c.length > 0.3], key=lambda c: (to_first + to_last)[vertex_tree.query(c.points)[1]].mean())
                 course_lines.append(smoothed(piece.points))   # the level set follows the triangles and the corners of the support
