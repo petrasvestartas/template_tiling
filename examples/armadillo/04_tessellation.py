@@ -45,15 +45,15 @@ all within 5 cm (the stones stand 1 - 3 cm apart). JOINTS = False cuts along the
 stripes of DETAIL 2016, Fig. 10b. The lines were read from the stones (the line that runs through a T-junction is a
 course line, the one that ends there a head joint); rules do not give them: with the course lines as built, head
 joints set evenly along each course, with the number of stones as built, come within 10 cm of the built ones for 58 %.
-FIELD = "patches" takes the course lines from a rough global subdivision instead (PATCHES, a JSON file): 30 smooth lines
-(B-splines, 145 control points in all), 15 that bound 11 strips of the vault (one from each support, the leg in two,
-and two along each arm between an opening and the edge) and 15 short ones at the centre, round the three singular
-points. Inside a strip a course line is a blend of the strip's two ends: where the distance on the surface to the first
+FIELD = "patches" takes the course lines from a rough global subdivision instead (PATCHES, a JSON file): 15 smooth lines
+(B-splines, 78 control points in all) that bound 11 strips of the vault (one from each support, the leg in two, and
+two along each arm between an opening and the edge) and 15 lines at the centre, round the three singular points, as
+polylines with their corners (130 points). Inside a strip a course line is a blend of the strip's two ends: where the distance on the surface to the first
 (a support or a line, by the heat method) is a given share of the sum of the distances to both, so it is an offset of
 the support next to a support and of the line next to a line. That generates 39 of the 69 course lines, 2.6 cm from
 the built ones on average and all of their length within 10 cm; with the head joints of LINES ending on them, the 399
 voussoirs have their joints 2.0 cm from the stones' on average (measured on the thrust surface), 94 % within 5 cm.
-Every course line is a smooth cubic spline (a knot every KNOTS), as in the course drawing of AAG 2016, Fig. 6b.
+Outside the centre every course line is a smooth cubic spline (a knot every KNOTS), as in the course drawing of AAG 2016, Fig. 6b.
 The courses of the vault were drawn by hand from geodesic curves, guided by the force-aligned mesh of the thrust
 surface (AAG 2016, section 3.2); the lines and shares here were read from the stones as built.
 FIELD = "built" gives every triangle of the thrust surface the stone above it (along the surface normal) instead; phi
@@ -588,6 +588,7 @@ if FIELD in ("lines", "patches"):
             return heat.compute_distance_multisource(np.unique(vertex_tree.query(dense)[1]).tolist())
 
         given_lines = {name: spline(control) for name, control in given["lines"].items()}
+        given_lines.update({name: np.array(line, float) for name, line in given["centre"].items()})   # with their corners
         pairs = np.array(list(edge_count))
         pairs = pairs[support[pairs].all(1)]              # the supports one by one: the support vertices that hang together
         group = connected_components(coo_matrix((np.ones(len(pairs)), pairs.T), shape=(len(V), len(V))), directed=False)[1]
@@ -623,7 +624,7 @@ if FIELD in ("lines", "patches"):
                         added[m].append((place, point))
         course_lines = [np.array([point for _, point in sorted([(float(n), point) for n, point in enumerate(line)] + extra, key=lambda x: x[0])])
                         for line, extra in zip(course_lines, added)]
-        print(f"   patches: {len(given_lines)} lines given ({sum(len(c) for c in given['lines'].values())} control points), "
+        print(f"   patches: {len(given_lines)} lines given ({sum(len(c) for c in list(given['lines'].values()) + list(given['centre'].values()))} points), "
               f"{len(course_lines) - len(given_lines)} course lines generated in {len(given['patches'])} strips")
 
     courses_drawn = len(course_lines)
