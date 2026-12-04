@@ -785,7 +785,8 @@ def lay_tiles(X, groups, region, surf, lower, gap=0.005, iters=400):
     for hole in shapely.get_parts(region.difference(shapely.union_all(footprints))):
         if hole.geom_type != "Polygon" or hole.area < 2e-4 or hole.buffer(-0.004).is_empty:
             continue
-        xy = np.array([max(shapely.get_parts(hole.buffer(-0.004)), key=lambda g: g.area).representative_point().coords[0]])
+        core = max(shapely.get_parts(hole.buffer(-0.004)), key=lambda g: g.area)
+        xy = np.array([core.representative_point().coords[0]])
         c, ez = lift(surf, xy)[0], normal(surf, xy)[0]
         if c[2] < 0.002:
             continue
@@ -795,12 +796,13 @@ def lay_tiles(X, groups, region, surf, lower, gap=0.005, iters=400):
         ey = np.cross(ez, ex)
         made = []
         if hole.distance(region.boundary) < 0.02:
-            piece = max(shapely.get_parts(hole.buffer(-0.0025, join_style="mitre")), key=lambda g: g.area, default=Polygon())
+            piece = hole.buffer(-0.0025, join_style="mitre")
+            piece = max(shapely.get_parts(piece), key=lambda g: g.area, default=Polygon())
             slope = max(ez[2], 0.2)
             if piece.geom_type == "Polygon" and piece.area / slope >= closer_area \
                     and not piece.buffer(-0.5 * CLOSER_WIDTH * slope).is_empty:
                 blank = plan_blank(piece, np.array(piece.representative_point().coords[0]))
-                for tile in _mada_cpp.make_tile_cpp(c, ex, ey, ez, blank[0], blank[1], blank[2], TILE_T, blank[3], True):
+                for tile in _mada_cpp.make_tile_cpp(c, ex, ey, ez, *blank[:3], TILE_T, blank[3], True):
                     tile.layer, tile.group = 3, "closer"
                     made.append(seat(rest_on_bed(tile, blank), blank))
         else:
@@ -808,12 +810,15 @@ def lay_tiles(X, groups, region, surf, lower, gap=0.005, iters=400):
             ring = np.array(shapely.segmentize(hole.exterior, 0.01).coords)[:, :2]
             Q = lift(surf, ring)
             pocket = make_valid(Polygon(np.column_stack([(Q - c) @ ex, (Q - c) @ ey]))).buffer(0.025)
-            neighbours = shapely.union_all([shapely.MultiPoint(np.column_stack([(np.asarray(p) - c) @ ex, (np.asarray(p) - c) @ ey])).convex_hull
+            flat = np.column_stack([ex, ey])
+            neighbours = shapely.union_all([shapely.MultiPoint((np.asarray(p) - c) @ flat).convex_hull
                                             for j in near for p in tiles[j].parts])
             piece = pocket.difference(neighbours.buffer(0.006, join_style="mitre"))
             for _ in range(3):
-                opened = piece.buffer(-0.5 * CLOSER_WIDTH).buffer(0.5 * CLOSER_WIDTH - 0.0005).intersection(piece)
-                opened = max([g for g in shapely.get_parts(opened) if g.geom_type == "Polygon"], key=lambda g: g.area, default=Polygon())
+                opened = piece.buffer(-0.5 * CLOSER_WIDTH, join_style="mitre")
+                opened = opened.buffer(0.5 * CLOSER_WIDTH - 0.0005, join_style="mitre").intersection(piece)
+                opened = max([g for g in shapely.get_parts(opened) if g.geom_type == "Polygon"], key=lambda g: g.area,
+                             default=Polygon())
                 outline = Polygon(opened.exterior).simplify(0.001) if opened.area >= closer_area else Polygon()
                 if not outline.is_valid or outline.area < closer_area:
                     break
@@ -823,7 +828,10 @@ def lay_tiles(X, groups, region, surf, lower, gap=0.005, iters=400):
                 if rise > LIE_LIFT:
                     break
                 hull = outline.convex_hull
-                flats = [hull] if hull.area - outline.area < 1e-5 else shapely.get_parts(shapely.constrained_delaunay_triangles(outline))
+                if hull.area - outline.area < 1e-5:
+                    flats = [hull]
+                else:
+                    flats = shapely.get_parts(shapely.constrained_delaunay_triangles(outline))
                 parts = []
                 for g in flats:
                     q = np.array(g.exterior.coords)[:-1]
@@ -832,19 +840,25 @@ def lay_tiles(X, groups, region, surf, lower, gap=0.005, iters=400):
                         parts.append(np.vstack([F - 0.5 * TILE_T * ez, F + 0.5 * TILE_T * ez]))
                 if not parts:
                     break
-                frame = SimpleNamespace(c=c + rise * ez, ex=ex, ey=ey, ez=ez, outline_cut=False, floor_cut=False, layer=3, group="closer")
+                frame = SimpleNamespace(c=c + rise * ez, ex=ex, ey=ey, ez=ez, outline_cut=False, floor_cut=False,
+                                        layer=3, group="closer")
                 tile = tile_from_parts(frame, parts)
-                low = min([_mada_cpp.tile_distance_3d(tile, lower[j]) for j in lower_tree.query_ball_point(tile.center, tile.radius + 0.12)] or [1.0])
+                below = lower_tree.query_ball_point(tile.center, tile.radius + 0.12)
+                low = min([_mada_cpp.tile_distance_3d(tile, lower[j]) for j in below] or [1.0])
                 if low < 0.0055:
                     frame.c = frame.c + (0.006 - low) * ez
                     tile = tile_from_parts(frame, [p + (0.006 - low) * ez for p in parts])
-                clear = min([_mada_cpp.tile_distance_3d(tile, tiles[j]) for j in tree.query_ball_point(c, 0.45)] or [1.0])
+                around = tree.query_ball_point(c, 0.45)
+                clear = min([_mada_cpp.tile_distance_3d(tile, tiles[j]) for j in around] or [1.0])
                 if clear >= 0.003:
                     made.append(tile)
                     break
-                piece = opened.buffer(-(0.0045 - clear))
+                piece = opened.buffer(-(0.0045 - clear), join_style="mitre")
         for tile in made:
-            if tile is not None and min([_mada_cpp.tile_distance_3d(tile, tiles[j]) for j in tree.query_ball_point(tile.center, 0.45)] or [1.0]) >= 0.003:
+            if tile is None:
+                continue
+            around = tree.query_ball_point(tile.center, 0.45)
+            if min([_mada_cpp.tile_distance_3d(tile, tiles[j]) for j in around] or [1.0]) >= 0.003:
                 tiles.append(tile)
                 tile_kinds.append("closer")
                 centres = np.vstack([centres, np.asarray(tile.center)])
