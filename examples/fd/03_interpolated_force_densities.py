@@ -1,62 +1,70 @@
-"""Force density method, step 3: a few values steer the whole net, as in the HiLo roof (Veenendaal et al. 2017, Fig. 8).
+"""Force density method, step 3: the Wave of the COMPAS FormFinder manual, three sets of force densities.
 
-A quad net over a 17 x 8 m plan is held at ten anchors on its boundary, low and high in turn, like a roof that springs
-from five supports between raised edges. The edges between the anchors are boundary cables with a higher force density.
-In the HiLo roof the force densities of the whole net were interpolated from eleven values; here five values, at the
-four corners and the centre, are spread over the interior cables by inverse distance weighting. Left the net with one
-uniform force density, right with the interpolated ones: the same anchors, a different roof. Edges coloured by force on
-the scale of their own net (blue low, red high), anchors blue.
+The net is the Wave of the manual (https://blockresearchgroup.gitbook.io/compas-fofin, Examples, Wave): a 20 x 20 mesh
+grid over 10 x 10 m, five anchors with equal spacing on the sides x = 0 and x = 10, every second one raised 2.644 m. The
+same anchors with three sets of force densities: uniform (step 4 of the manual, no clear ridges and valleys), the five
+edge loops between opposite anchors q x 10 (step 5, the ridge and valley wave), and q interpolated from five values,
+as the force densities of the HiLo roof were interpolated from a few values (Veenendaal et al. 2017, Fig. 8). The same
+net is the BRG MCP example `mcp_brg_fd_compas_wave_interpolated`.
 
-    pip install compas compas_fd compas_viewer
+    pip install compas compas_fd compas_viewer numpy
     python 03_interpolated_force_densities.py
 """
 import numpy as np
 from compas.colors import Color
-from compas.geometry import Line
-from compas.geometry import Point
+from compas.datastructures import Mesh
+from compas.geometry import Translation
 from compas_fd.solvers import fd_numpy
 
-SHOW = globals().get("SHOW", True)
+SHOW = globals().get("SHOW", True)  # False when a later step runs this script for its result
 
-length, width = 17.0, 8.0
-nx, ny = 34, 16
-q_boundary = 12.0
-controls = np.array([[0.0, 0.0], [length, 0.0], [length, width], [0.0, width], [length / 2, width / 2]])
-values = np.array([0.5, 8.0, 0.5, 8.0, 0.3])               # q at the four corners and the centre
+# 1. create a mesh grid: 20 x 20 faces over 10 x 10, as in step 1 of the FormFinder Wave
+mesh = Mesh.from_meshgrid(dx=10, nx=20)
+index = mesh.vertex_index()
+edges = list(mesh.edges())
 
-# net: a quad grid over the plan, boundary nodes in order around it
-nodes = [(i, j) for j in range(ny + 1) for i in range(nx + 1)]
-index = {node: k for k, node in enumerate(nodes)}
-vertices = [[i * length / nx, j * width / ny, 0.0] for i, j in nodes]
-edges = [(index[(i, j)], index[(i + 1, j)]) for j in range(ny + 1) for i in range(nx)]
-edges += [(index[(i, j)], index[(i, j + 1)]) for j in range(ny) for i in range(nx + 1)]
-ring = [(i, 0) for i in range(nx)] + [(nx, j) for j in range(ny)] + [(i, ny) for i in range(nx, 0, -1)] + [(0, j) for j in range(ny, 0, -1)]
-on_boundary = [nodes[u] in ring and nodes[v] in ring and (nodes[u][1] == nodes[v][1] in (0, ny) or nodes[u][0] == nodes[v][0] in (0, nx)) for u, v in edges]
+# 2. identify anchors: five nodes with equal spacing on the two sides x = 0 and x = 10
+anchors = [
+    vertex
+    for vertex in mesh.vertices()
+    if mesh.is_vertex_on_boundary(vertex) and mesh.vertex_attribute(vertex, "x") in (0, 10) and mesh.vertex_attribute(vertex, "y") in (0, 2.5, 5, 7.5, 10)
+]
 
-# anchors: ten points around the boundary, low supports and high points in turn
-anchors = [ring[int(k * len(ring) / 10)] for k in range(10)]
-fixed = [index[node] for node in anchors]
-for k, node in enumerate(anchors):
-    vertices[index[node]][2] = 0.0 if k % 2 == 0 else 4.5
+# 3. move nodes: every second anchor up in Z, the height of the FormFinder session file
+for vertex in anchors:
+    if mesh.vertex_attribute(vertex, "y") in (2.5, 7.5):
+        mesh.vertex_attribute(vertex, "z", 2.644)
 
-# force densities: uniform, and interpolated from the five control values by inverse distance
-midpoints = np.array([[(vertices[u][0] + vertices[v][0]) / 2, (vertices[u][1] + vertices[v][1]) / 2] for u, v in edges])
+# force densities, three ways:
+# - uniform: q = 1 everywhere (step 4 of the Wave);
+# - edge loops: the five edge loops between opposite anchors q x 10 (step 5 of the Wave);
+# - interpolated: five values, at the four corners and the centre, spread over all edges by inverse distance weighting,
+#   as the force densities of the HiLo net were interpolated from a few values (Veenendaal et al. 2017, Fig. 8)
+controls = np.array([[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0], [5.0, 5.0]])
+values = np.array([10.0, 1.0, 10.0, 1.0, 0.3])
+midpoints = np.array([mesh.edge_midpoint(edge)[:2] for edge in edges])
 distance = np.linalg.norm(midpoints[:, None, :] - controls[None, :, :], axis=2) + 1e-9
-interpolated = (values[None, :] / distance**2).sum(axis=1) / (1.0 / distance**2).sum(axis=1)
+interpolated = (values / distance**2).sum(axis=1) / (1.0 / distance**2).sum(axis=1)
+on_loop = [mesh.vertex_attribute(u, "y") == mesh.vertex_attribute(v, "y") and mesh.vertex_attribute(u, "y") in (0, 2.5, 5, 7.5, 10) for u, v in edges]
 variants = {
-    "uniform q = 1": [q_boundary if boundary else 1.0 for boundary in on_boundary],
-    "q interpolated from five values": [q_boundary if boundary else q for boundary, q in zip(on_boundary, interpolated)],
+    "uniform q": [1.0] * len(edges),
+    "edge loops q x 10": [10.0 if loop else 1.0 for loop in on_loop],
+    "interpolated q": interpolated.tolist(),
 }
 
-# equilibrium: one linear solve per variant
+# 4. to 6. force density method, once per variant
 results = []
 for name, q in variants.items():
-    result = fd_numpy(vertices=vertices, fixed=fixed, edges=edges, forcedensities=q)
+    result = fd_numpy(
+        vertices=mesh.vertices_attributes("xyz"),
+        fixed=[index[vertex] for vertex in anchors],
+        edges=[(index[u], index[v]) for u, v in edges],
+        forcedensities=q,
+    )
     results.append(result)
     z = result.vertices[:, 2]
     print(f"{name}: z {z.min():.2f} to {z.max():.2f}, forces {result.forces.min():.2f} to {result.forces.max():.2f}")
 
-# viewer: the two nets side by side, edges coloured by force on the scale of their own net
 if SHOW:
     from compas_viewer import Viewer
 
@@ -64,20 +72,18 @@ if SHOW:
         """compas Color.from_i, blue low to red high, its bright yellow darkened a little so it reads on white."""
         return Color.from_i(i).darkened(30 * max(0.0, 1.0 - abs(i - 0.75) / 0.2))
 
-    gap = 1.25 * length
+    # viewer: the three nets side by side, opaque faces, each edge coloured by its force on the scale of its own net
     viewer = Viewer()
+    viewer.config.renderer.show_grid = False
     viewer.renderer.camera.fov = 14
-    viewer.renderer.camera.target = [gap / 2 + length / 2, width / 2, 1.5]
-    viewer.renderer.camera.position = [gap / 2 + length / 2 + 0.2 * length, -3.9 * length, 2.6 * length]
+    viewer.renderer.camera.target = [13.5 + 5.0, 5.0, 1.0]
+    viewer.renderer.camera.position = [13.5 + 9.0, -78.0, 52.0]
     for k, (name, result) in enumerate(zip(variants, results)):
-        group = viewer.scene.add_group(name=name)
-        xyz = [[x + k * gap, y, z] for x, y, z in result.vertices.tolist()]
+        net = mesh.copy()
+        for vertex in net.vertices():
+            net.vertex_attributes(vertex, "xyz", result.vertices[index[vertex]].tolist())
+        net.transform(Translation.from_vector([13.5 * k, 0, 0]))
         forces = result.forces.ravel()
-        for (u, v), force in zip(edges, forces):
-            group.add(Line(xyz[u], xyz[v]), linecolor=ramp((force - forces.min()) / (forces.max() - forces.min())), linewidth=3)
-        for u in fixed:
-            group.add(Point(*xyz[u]), pointcolor=Color.from_hex("#2a6fdb"), pointsize=18)
-        box = [[k * gap, 0, 0], [k * gap + length, 0, 0], [k * gap + length, width, 0], [k * gap, width, 0]]
-        for a, b in zip(box, box[1:] + box[:1]):
-            group.add(Line(a, b), linecolor=Color.grey().lightened(50), linewidth=1)
+        edgecolor = {edge: ramp((force - forces.min()) / (forces.max() - forces.min())) for edge, force in zip(edges, forces)}
+        viewer.scene.add(net, name=name, facecolor=Color.grey().lightened(80), edgecolor=edgecolor, linewidth=3, show_points=False)
     viewer.show()
