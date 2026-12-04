@@ -182,16 +182,25 @@ def instant_meshes(V, T, edge=CELL, pure=True, **options):
 
 def quadriflow(V, T, edge=CELL, seed=0, sharp=False):
     """QuadriFlow at `edge`: pure quads, coincident vertices welded and degenerate quads dropped. Its quads do not
-    come out at the size asked for (a median edge of 78 mm for 73 on the MADA layer, and 69 mm for a face count scaled
-    by the square of that), so it runs again, up to three times, with the face count found by the secant through the
-    last two runs, until the median edge is within 3 % of `edge`, and the run nearest it is kept. `sharp` aligns the quads to the sharp creases;
-    without it the quad mesh can stop short of the edge at a steep foot or a sharp valley."""
+    come out at the size asked for, and not smoothly with the face count either: on the MADA layer the count for 73 mm
+    gives 75 to 78 mm, and counts a few percent apart differ by up to 10 % in size. So it starts at a tenth more faces
+    and runs again, up to four times, with the count scaled by the square of how far the nearest run so far is off,
+    until the median edge is within 2 % of `edge`; the run nearest it is kept, and a run the solver gives up on is tried
+    again with a percent more faces. `sharp` aligns the quads to the sharp creases; without it the quad mesh can stop
+    short of the edge at a steep foot or a sharp valley."""
     from pyQuadriFlow.pyQuadriFlow import pyquadriflow
 
-    count, tried, runs = face_count(V, T, edge), [], []
-    for _ in range(3):
-        result = pyquadriflow(count, seed, V.tolist(), T.tolist(), sharp, False, False, False, False)
-        QV, QF = np.array(result["vertices"], dtype=float), np.array(result["faces"], dtype=int)
+    count, runs = int(round(1.10 * face_count(V, T, edge))), []
+    for _ in range(4):
+        try:
+            result = pyquadriflow(count, seed, V.tolist(), T.tolist(), sharp, False, False, False, False)
+        except Exception:       # "Equation has nan!" and the like
+            result = None
+        if result is not None:
+            QV, QF = np.array(result["vertices"], dtype=float), np.array(result["faces"], dtype=int)
+        if result is None or not np.isfinite(QV).all():
+            count = int(round(1.01 * count)) + 1    # the solver gives up at some counts; a percent more usually works
+            continue
         first = np.array([min(g) for g in cKDTree(QV).query_ball_point(QV, 1e-6)])
         QF = first[QF]
         QF = QF[np.array([len(set(q)) == 4 for q in QF])]
@@ -200,16 +209,14 @@ def quadriflow(V, T, edge=CELL, seed=0, sharp=False):
         remap[used] = np.arange(len(used))
         QF, QV = remap[QF], QV[used]
         median = float(np.median(np.linalg.norm(QV[np.roll(QF, -1, axis=1)] - QV[QF], axis=2)))
-        tried.append((count, median))
-        runs.append((abs(median - edge), QV, QF))
-        if abs(median / edge - 1.0) < 0.03:
+        runs.append((abs(median / edge - 1.0), count, median, QV, QF))
+        if runs[-1][0] < 0.02:
             break
-        if len(tried) == 1 or abs(tried[-1][1] - tried[-2][1]) < 1e-6:
-            count = int(round(count * (median / edge) ** 2))
-        else:
-            (n0, m0), (n1, m1) = tried[-2:]
-            count = int(round(n1 - (m1 - edge) * (n1 - n0) / (m1 - m0)))
-    _, QV, QF = min(runs, key=lambda run: run[0])
+        _, nearest, size, _, _ = min(runs, key=lambda run: run[0])
+        count = int(round(nearest * (size / edge) ** 2))
+    if not runs:
+        raise RuntimeError(f"QuadriFlow found no quad mesh for seed {seed} at any face count tried")
+    _, _, _, QV, QF = min(runs, key=lambda run: run[0])
     if np.median(np.cross(QV[QF[:, 1]] - QV[QF[:, 0]], QV[QF[:, 3]] - QV[QF[:, 0]])[:, 2]) < 0:
         QF = QF[:, ::-1]
     return QV, [list(q) for q in QF]
