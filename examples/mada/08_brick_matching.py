@@ -8,7 +8,8 @@ layer, does not lie on the small right shell):
   - the layer 3 surface, cleared above layer 2 as step 4 makes it, grown 25 cm past the plan outline and remeshed at
     73 mm (140 + 6 mm head joint, 65 + 8 mm bed joint) by Instant Meshes: quads, a few triangles and pentagons
   - quads paired into bricks by an integer program (HiGHS, windows of 300 quads): bricks along step 4's courses
-    preferred, head joints in line penalised; unpaired quads become half bats, triangles and pentagons closers
+    preferred (down the fall line into the floor at the foot on the right opening, as at the leg feet), head joints
+    in line penalised; unpaired quads become half bats, triangles and pentagons closers
   - the cells relaxed toward their templates on the surface, one tile laid on each, pushed apart to >= 5 mm joints, a
     brick that would rock more than 12 mm on its bed laid as two halves, closers cut to their cell, everything cut
     exactly at the outline and at step 4's seams on the valley creases, each piece resting on its own bed above layer
@@ -70,6 +71,13 @@ centres = np.array([QV[q].mean(0) for q in QP])
 nearest = cKDTree(top["V_carrier"][top["T_carrier"]].mean(1)[:, :2]).query(centres[:, :2])[1]
 course = np.cross(quad_bricks.normal(surf, centres), top["G"][nearest])
 course /= np.linalg.norm(course, axis=1, keepdims=True) + 1e-12
+
+# at the foot on the right opening (node 91) the bricks run down the fall line into the floor, as at the leg feet
+for foot in M["opening_feet"]:
+    near = np.linalg.norm(centres[:, :2] - M["X"][foot, :2], axis=1) < 0.35
+    normal = quad_bricks.normal(surf, centres[near])
+    fall = np.array([0.0, 0.0, 1.0]) - normal[:, 2:3] * normal
+    course[near] = fall / (np.linalg.norm(fall, axis=1, keepdims=True) + 1e-12)
 
 # bricks: quads paired by the integer program, unpaired quads half bats, triangles and pentagons closers
 pairs, stacked = quad_bricks.brick_matching(QV, QP, weight, course=course)

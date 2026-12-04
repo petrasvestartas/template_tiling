@@ -223,11 +223,6 @@ def build_tiling_domain(M, foot_ext=0.14):
         else:
             i += 1
 
-    X = M["X"]
-    if len(X) > 91 and M["cls"][91] == "S" and M["Z"][91] < 0.02:
-        from shapely.geometry import Point
-        tabs.append(Point(X[91, 0], X[91, 1]).buffer(0.085))
-
     if not tabs:
         return M["Omega"]
     merged = shapely.union_all([M["Omega"]] + tabs).buffer(0)
