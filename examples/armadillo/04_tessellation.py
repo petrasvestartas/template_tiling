@@ -1,5 +1,10 @@
 """Step 4 of the Armadillo vault: the thrust surface of step 3 cut into voussoirs, and compared with the 399 stones.
 
+The thrust surface is the network of step 3 made smooth, as the middle surface of the vault was (AAG 2016, section
+3.1: the thrust network "converted to a mesh that, after subdivision and smoothing, represents the middle surface"): its
+faces in triangles, refined to MESH and laid onto the Loop subdivision of the network (LOOP levels); the network in flat
+triangles keeps its folds and draws the openings as polygons.
+
 The tessellation follows the transverse-cutting-curve method used for the vault (Rippmann et al., AAG 2016, section 3.2;
 Rippmann and Block, Computational Tessellation of Freeform, Cut-Stone Vaults, Nexus Network Journal 2018):
 
@@ -45,16 +50,17 @@ all within 5 cm (the stones stand 1 - 3 cm apart). JOINTS = False cuts along the
 stripes of DETAIL 2016, Fig. 10b. The lines were read from the stones (the line that runs through a T-junction is a
 course line, the one that ends there a head joint); rules do not give them: with the course lines as built, head
 joints set evenly along each course, with the number of stones as built, come within 10 cm of the built ones for 58 %.
-FIELD = "patches" takes the course lines from a rough global subdivision instead (PATCHES, a JSON file): 30 lines, each
-given by a few points (132 in all) and drawn as the geodesics on the thrust surface from point to point. 15 of them
+FIELD = "patches" takes the course lines from a rough global subdivision instead (PATCHES, a JSON file): 28 lines, each
+given by a few points (121 in all) and drawn as the geodesics on the thrust surface from point to point. 15 of them
 bound 11 strips of the vault (one from each support, the leg in two, and two along each arm between an opening and
-the edge) and are smoothed (a cubic spline, a knot every KNOTS); 15 lie at the centre, round the three singular
-points, and keep their corners. Many are one geodesic between their two end points: the lines across the arms and the
+the edge) and are smoothed (a cubic spline, a knot every KNOTS); 13 lie at the centre, round the three singular
+points, keep their corners and meet in one point at each, as in AAG 2016 Fig. 6b (the stones as built join
+there by short pieces). Many are one geodesic between their two end points: the lines across the arms and the
 leg are geodesics to 1 - 2 cm. Inside a strip a course line is a blend of the strip's two ends: where the distance on
 the surface to the first (a support or a line, by the heat method) is a given share of the sum of the distances to
 both, so it is an offset of the support next to a support and of the line next to a line. That generates 39 of the 69
 course lines, 2.2 cm from the built ones on average and all of their length within 10 cm; with the head joints of
-LINES ending on them, the 399 voussoirs have their joints 1.8 cm from the stones' on average (measured on the thrust
+LINES ending on them, the 393 voussoirs have their joints 1.7 cm from the stones' on average (measured on the thrust
 surface), 96 % within 5 cm. The courses of the vault were drawn by hand from geodesic curves, guided by the
 force-aligned mesh of the thrust surface (AAG 2016, section 3.2); the points and shares here were read from the
 stones as built (the fewest points whose geodesics stay within 5 cm of the built line).
@@ -90,6 +96,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 HEIGHT = 0.70, 0.40                                   # course height at the supports and at the top, m
 WIDTH = 0.50                                          # voussoir length along a course, m
 MESH = 0.06                                           # m, longest edge of the triangles the thrust surface is refined into
+LOOP = 4                                              # Loop subdivisions of the network for the smooth middle surface (0: the network in flat triangles)
 FIELD = "lines"                                       # "lines" (drawn joint lines), "patches" (strips between a few lines), "guides", "built" (the stones), "edges", "distance", "force" (rules)
 LINES = os.path.join(HERE, "..", "..", "data", "templates", "armadillo", "armadillo_joint_lines.json")  # FIELD = "lines"; the head joints of "patches"
 PATCHES = os.path.join(HERE, "..", "..", "data", "templates", "armadillo", "armadillo_course_patches.json")  # FIELD = "patches"
@@ -187,6 +194,7 @@ def refine(V, F, N, support, longest):
     return V, np.vstack(out), N, support, split.sum()
 
 
+network_V, network_F, network_support = V.copy(), F.copy(), support.copy()
 # the longest edges first, so that the long thin triangles of the fans at the supports end up as well shaped as the rest
 longest = 2.0
 while True:
@@ -195,6 +203,91 @@ while True:
         if longest == MESH:
             break
         longest = max(MESH, longest / np.sqrt(2))
+
+
+def loop_subdivision(V, F, fixed, levels):
+    """Loop subdivision of a triangle mesh: a smooth surface through the network, as the 'subdivision and smoothing'
+    of the middle surface in AAG 2016 (section 3.1). The free edges follow the cubic B-spline of their polygon; the
+    support vertices, and the edges between two of them on the boundary, stay where they are."""
+    for _ in range(levels):
+        E = np.sort(np.vstack([F[:, [0, 1]], F[:, [1, 2]], F[:, [2, 0]]]), axis=1)
+        E, index, count = np.unique(E, axis=0, return_inverse=True, return_counts=True)
+        index = index.reshape(3, -1).T
+        free = count == 1
+        opposite = np.full((len(E), 2), -1)
+        for t, corner in enumerate(F):
+            for k in range(3):
+                slot = 0 if opposite[index[t, k], 0] < 0 else 1
+                opposite[index[t, k], slot] = corner[(k + 2) % 3]
+        edge_points = 0.5 * (V[E[:, 0]] + V[E[:, 1]])
+        inner = ~free & (opposite[:, 1] >= 0)
+        edge_points[inner] = 0.375 * (V[E[inner, 0]] + V[E[inner, 1]]) + 0.125 * (V[opposite[inner, 0]] + V[opposite[inner, 1]])
+        n = np.bincount(E.ravel(), minlength=len(V))
+        around = np.zeros_like(V)
+        np.add.at(around, E[:, 0], V[E[:, 1]])
+        np.add.at(around, E[:, 1], V[E[:, 0]])
+        beta = (0.625 - (0.375 + 0.25 * np.cos(2 * np.pi / np.maximum(n, 3))) ** 2) / np.maximum(n, 3)
+        points = (1 - n * beta)[:, None] * V + beta[:, None] * around
+        on_rim = np.zeros(len(V), bool)
+        on_rim[E[free].ravel()] = True
+        rim_n = np.bincount(E[free].ravel(), minlength=len(V))
+        rim_around = np.zeros_like(V)
+        np.add.at(rim_around, E[free, 0], V[E[free, 1]])
+        np.add.at(rim_around, E[free, 1], V[E[free, 0]])
+        points[on_rim] = np.where((rim_n[on_rim] == 2)[:, None], 0.75 * V[on_rim] + 0.125 * rim_around[on_rim], V[on_rim])
+        points[fixed] = V[fixed]
+        middle = len(V) + np.arange(len(E))
+        a, b, c = F.T
+        ab, bc, ca = middle[index[:, 0]], middle[index[:, 1]], middle[index[:, 2]]
+        F = np.vstack([np.column_stack(t) for t in ([a, ab, ca], [ab, b, bc], [ca, bc, c], [ab, bc, ca])])
+        fixed = np.concatenate([fixed, fixed[E].all(1) & free])
+        V = np.vstack([points, edge_points])
+    return V, F
+
+
+def closest_points(P, V, F):
+    """the closest point of the triangles V[F] to every point of P"""
+    near = cKDTree(V[F].mean(1)).query(P, k=12)[1]
+    a, b, c = V[F[near, 0]], V[F[near, 1]], V[F[near, 2]]
+    p = P[:, None, :]
+    ab, ac = b - a, c - a
+    normal = np.cross(ab, ac)
+    normal /= np.linalg.norm(normal, axis=-1)[..., None] + 1e-15
+    q = p - np.einsum("ijk,ijk->ij", p - a, normal)[..., None] * normal
+    inside = np.ones(near.shape, bool)
+    for u, v in ((a, b), (b, c), (c, a)):              # the plane point is inside if it lies left of all three sides
+        inside &= np.einsum("ijk,ijk->ij", np.cross(v - u, q - u), normal) >= 0
+    best = np.where(inside[..., None], q, np.inf)
+    for u, v in ((a, b), (b, c), (c, a)):              # or the closest point of a side
+        s_ = np.clip(np.einsum("ijk,ijk->ij", p - u, v - u) / np.maximum(np.einsum("ijk,ijk->ij", v - u, v - u), 1e-15), 0, 1)
+        side = u + s_[..., None] * (v - u)
+        closer = np.linalg.norm(side - p, axis=-1) < np.linalg.norm(best - p, axis=-1)
+        best[closer] = side[closer]
+    pick = np.argmin(np.linalg.norm(best - p, axis=-1), axis=1)
+    return best[np.arange(len(P)), pick]
+
+
+# the refined triangles are flat pieces of the network's faces (its folds stay sharp, 91 % of the edge length lies flat):
+# every vertex goes onto the smooth surface of the network's Loop subdivision, the supports stay where they are
+if LOOP:
+    smooth_V, smooth_F = loop_subdivision(network_V, network_F, network_support.copy(), LOOP)
+    E = np.sort(np.vstack([smooth_F[:, [0, 1]], smooth_F[:, [1, 2]], smooth_F[:, [2, 0]]]), axis=1)
+    E, count = np.unique(E, axis=0, return_counts=True)
+    smooth_rim = E[count == 1]                         # the rim of the smooth surface: the B-splines of the free edges
+    E = np.sort(np.vstack([F[:, [0, 1]], F[:, [1, 2]], F[:, [2, 0]]]), axis=1)
+    E, count = np.unique(E, axis=0, return_counts=True)
+    rim = np.zeros(len(V), bool)
+    rim[E[count == 1].ravel()] = True
+    inner = ~support & ~rim
+    V[inner] = closest_points(V[inner], smooth_V, smooth_F)
+    # a vertex on a free edge goes onto the rim of the smooth surface (along an opening the polygon of the network lies
+    # on the smooth surface, which reaches past it into the opening, so its closest point would stay on the polygon)
+    free = rim & ~support
+    a, b = smooth_V[smooth_rim[:, 0]], smooth_V[smooth_rim[:, 1]]
+    near = cKDTree(0.5 * (a + b)).query(V[free], k=16)[1]
+    s_ = np.clip(np.einsum("ijk,ijk->ij", V[free][:, None] - a[near], b[near] - a[near]) / np.maximum(np.einsum("ijk,ijk->ij", b[near] - a[near], b[near] - a[near]), 1e-15), 0, 1)
+    on = a[near] + s_[..., None] * (b[near] - a[near])
+    V[free] = on[np.arange(len(near)), np.argmin(np.linalg.norm(on - V[free][:, None], axis=-1), axis=1)]
 A, B, C = V[F[:, 0]], V[F[:, 1]], V[F[:, 2]]
 normal = np.cross(B - A, C - A)
 area = np.linalg.norm(normal, axis=1) / 2
