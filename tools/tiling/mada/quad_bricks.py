@@ -42,6 +42,7 @@ RANK = {"closer": 0, "half": 1, "brick": 2}     # which tile gives way when two 
 ROCK = 0.012                                    # a brick whose flat tile leaves the surface by more is laid as two halves
 LIE_TILT, LIE_LIFT = 10.0, 0.012                # a tile turned more (degrees) or lifted more (m) to rest is left out
 CLOSER_WIDTH = 0.030                            # the narrowest closer cut; it is also at least a ninth of a tile
+EDGE_WIDTH = 0.015                              # at the outline, where small pieces are kept: half that, a thirtieth
 
 
 # ----------------------------------------------------------------------------------------------------------------------
@@ -90,6 +91,18 @@ def grown_mesh(region, surf, distance=0.25, spacing=0.035):
 
 def face_count(V, T, edge):
     return int(round(0.5 * np.linalg.norm(np.cross(V[T[:, 1]] - V[T[:, 0]], V[T[:, 2]] - V[T[:, 0]]), axis=1).sum() / edge ** 2))
+
+
+def rocking(surf, c, ex, ez, length=TILE_L):
+    """How far flat tiles `length` long on the frames (c, ex, ez) would rock on the layer surface: the range of the
+    surface over each tile less its best plane."""
+    U, V = [a.ravel() for a in np.meshgrid(np.linspace(-0.5, 0.5, 7) * length, np.linspace(-0.5, 0.5, 3) * TILE_W)]
+    A = np.column_stack([np.ones(len(U)), U, V])
+    residual = np.eye(len(U)) - A @ np.linalg.pinv(A)
+    ey = np.cross(ez, ex)
+    P = c[:, None] + U[None, :, None] * ex[:, None] + V[None, :, None] * ey[:, None]
+    h = ((lift(surf, P.reshape(-1, 3)).reshape(P.shape) - P) * ez[:, None]).sum(2)
+    return np.ptp(h @ residual.T, axis=1)
 
 
 # ----------------------------------------------------------------------------------------------------------------------
@@ -391,22 +404,34 @@ def relax(QV, groups, surf, iters=300, anchor=0.005):
     return X
 
 
-def separate(c, ex, ez, shapes, surf, gap=0.005, iters=400, pull=0.002):
-    """Rigid tiles pushed apart on the surface until every joint is at least `gap`, plus what the tilt between two
-    tiles takes from it at their faces: a separating-axis test on every neighbouring pair in the plane between the
-    two, moves averaged per tile, each tile held weakly at its cell."""
+def settle(c, ex, ez, shapes, surf, hold, fixed=None, gap=0.005, reach=0.025, iters=600, anchor=0.01):
+    """Rigid tiles settled on the surface into even joints, as a mason closes them up: of two tiles side by side (their
+    sides facing over more than 20 mm) a joint wider than `gap` + 1 mm closes to `gap` + 0.5 mm if it is under `reach`,
+    and their sides turn parallel (modulo a right angle, when less than 12 degrees apart); a joint narrower than `gap`
+    plus what the tilt between the two takes at their faces opens (a separating-axis test on every neighbouring pair in
+    the plane between the two). Moves and turns are averaged per tile, every tile is held weakly at its cell, the tiles
+    in `hold` (cut at the outline) are only pushed, those in `fixed` (laid by hand, as the rings of a foot) not even
+    that: their neighbours give way. The last quarter of the iterations only push."""
     n = len(c)
+    fixed = np.zeros(n, bool) if fixed is None else np.asarray(fixed, bool)
+    hold = np.asarray(hold, bool) | fixed
     k = max(len(s) for s in shapes)
     S = np.array([np.vstack([s, np.repeat(s[-1:], k - len(s), 0)]) for s in shapes])
     valid = np.array([[i < len(s) for i in range(k)] for s in shapes])
     radius = np.linalg.norm(S, axis=2).max(1)
     c0 = c.copy()
-    pairs = np.array(sorted(cKDTree(c).query_pairs(2 * radius.max() + gap)), dtype=int).reshape(-1, 2)
-    pairs = pairs[np.linalg.norm(c[pairs[:, 0]] - c[pairs[:, 1]], axis=1) < radius[pairs[:, 0]] + radius[pairs[:, 1]] + gap]
-    I, J = pairs[:, 0], pairs[:, 1]
-    ey = np.cross(ez, ex)
-    rng = np.arange(len(I))
-    for _ in range(iters):
+    pull_until = int(0.75 * iters)
+
+    def neighbours(c):
+        P = cKDTree(c).query_pairs(2 * radius.max() + reach, output_type="ndarray")
+        return P[np.linalg.norm(c[P[:, 0]] - c[P[:, 1]], axis=1) < radius[P[:, 0]] + radius[P[:, 1]] + reach]
+
+    for it in range(iters):
+        if it % 25 == 0:
+            pairs = neighbours(c)
+        I, J = pairs[:, 0], pairs[:, 1]
+        rng = np.arange(len(I))
+        ey = np.cross(ez, ex)
         nrm = ez[I] + ez[J]
         nrm /= np.linalg.norm(nrm, axis=1, keepdims=True)
         e1 = ex[I] - (ex[I] * nrm).sum(1)[:, None] * nrm
@@ -432,22 +457,180 @@ def separate(c, ex, ez, shapes, surf, gap=0.005, iters=400, pull=0.002):
         sep = np.where(np.linalg.norm(AX, axis=2) > 0, np.maximum(sep_ab, sep_ba), -1e3)
         best = sep.argmax(1)
         s = sep[rng, best]
-        direction = AX[rng, best] * np.where(sep_ab[rng, best] >= sep_ba[rng, best], 1.0, -1.0)[:, None]
+        axis = AX[rng, best]
+        direction = axis * np.where(sep_ab[rng, best] >= sep_ba[rng, best], 1.0, -1.0)[:, None]
+
+        # side by side: the two outlines overlap along the side the joint runs on
+        side = np.stack([-axis[:, 1], axis[:, 0]], 1)
+        ta, tb = (A * side[:, None]).sum(2), (B * side[:, None]).sum(2)
+        overlap = np.minimum(np.where(valid[I], ta, -1e3).max(1), np.where(valid[J], tb, -1e3).max(1)) \
+            - np.maximum(np.where(valid[I], ta, 1e3).min(1), np.where(valid[J], tb, 1e3).min(1))
+        facing = overlap > 0.020
+
         tilt = np.sqrt(np.clip(0.5 * (1.0 - (ez[I] * ez[J]).sum(1)), 0.0, 1.0))
-        push = np.maximum(gap + TILE_T * tilt - s, 0.0)
-        if push.max() < 1e-5:
+        need = gap + TILE_T * tilt
+        push = np.maximum(need - s, 0.0)
+        pull = np.where(facing & (s > need + 0.001) & (s < reach) & (it < pull_until), s - need - 0.0005, 0.0)
+        if push.max() < 1e-5 and (it >= pull_until or pull.max() < 1e-4):
             break
-        d3 = (direction[:, :1] * e1 + direction[:, 1:] * e2) * (0.5 * push)[:, None]
+
+        # the move of each side: a push shared (taken by the other side against a fixed tile), a pull taken by the
+        # side that is not held
+        push_i = np.where(fixed[I] & ~fixed[J], 0.0, np.where(fixed[J] & ~fixed[I], 1.0, 0.5))
+        push_j = np.where(fixed[J] & ~fixed[I], 0.0, np.where(fixed[I] & ~fixed[J], 1.0, 0.5))
+        share_i = np.where(hold[I], 0.0, np.where(hold[J], 1.0, 0.5))
+        share_j = np.where(hold[J], 0.0, np.where(hold[I], 1.0, 0.5))
+        d3 = direction[:, :1] * e1 + direction[:, 1:] * e2
         move = np.zeros_like(c)
-        np.add.at(move, J, d3)
-        np.add.at(move, I, -d3)
-        count = np.bincount(np.concatenate([I[push > 0], J[push > 0]]), minlength=n)
-        c = project(surf, c + move / np.maximum(count, 1)[:, None] - pull * (c - c0))
+        np.add.at(move, J, d3 * (push_j * push - share_j * pull)[:, None])
+        np.add.at(move, I, -d3 * (push_i * push - share_i * pull)[:, None])
+        acting = (push > 0) | (pull > 0)
+        count = np.bincount(np.concatenate([I[acting], J[acting]]), minlength=n)
+
+        # the turn of each side: half the angle between the two, modulo a right angle, toward the other
+        theta = np.arctan2((ex[J] * e2).sum(1), (ex[J] * e1).sum(1))
+        delta = np.mod(theta + 0.25 * np.pi, 0.5 * np.pi) - 0.25 * np.pi
+        aligning = facing & (np.abs(delta) < np.radians(12.0)) & (s < reach) & (it < pull_until)
+        turn = np.zeros(n)
+        np.add.at(turn, I, np.where(aligning & ~hold[I], 0.5 * delta, 0.0))
+        np.add.at(turn, J, np.where(aligning & ~hold[J], -0.5 * delta, 0.0))
+        turns = np.bincount(np.concatenate([I[aligning], J[aligning]]), minlength=n)
+
+        c = project(surf, c + move / np.maximum(count, 1)[:, None] - anchor * (c - c0))
         ez = normal(surf, c)
+        a = 0.5 * turn / np.maximum(turns, 1)
+        ey = np.cross(ez, ex)
+        ex = np.cos(a)[:, None] * ex + np.sin(a)[:, None] * ey
         ex = ex - (ex * ez).sum(1)[:, None] * ez
         ex /= np.linalg.norm(ex, axis=1, keepdims=True)
-        ey = np.cross(ez, ex)
     return c, ex, ez
+
+
+# ----------------------------------------------------------------------------------------------------------------------
+# feet
+# ----------------------------------------------------------------------------------------------------------------------
+
+def foot_rings(X, groups, surf, region, foot, rings=9, seams=None, gap=0.005, sink=0.012, stagger=0.035, drop=0.5):
+    """The cells round a foot standing in an opening, where the layer surface runs down into the floor as a cone too
+    tight for the quad mesh, replaced by `rings` courses laid level round it, as a mason lays the foot of a column.
+    Each ring runs a whole number of cells up the cone from the floor (measured on rays from the foot in plan), the
+    first sunk `sink` into the floor, which cuts it flat. A ring is split where it leaves the region (the outline, a
+    slit) and laid from the end at the `seams` (plan geometry, such as the slits) in whole tiles, each the chord of the
+    ring, with a half where a whole one would rock (ROCK) or bring its head joint within `stagger` (or a third of the
+    piece below) of one in the ring below; the last runs past the outline, where the tile is cut. The next ring stands
+    as far up as the ends of the chords rise. The cells of the mesh with more than `drop` of their area in the ring
+    zone are dropped. Returns the points and groups with the rings' cells, and the ring zone (for lay_tiles' `held`)."""
+    # the foot on the floor: the middle of the layer surface under the floor round `foot`
+    g = np.arange(-0.25, 0.25, 0.004)
+    gx, gy = np.meshgrid(foot[0] + g, foot[1] + g)
+    P = np.column_stack([gx.ravel(), gy.ravel()])
+    centre = P[lift(surf, P)[:, 2] < 0.0].mean(0)
+
+    # rays in plan from the foot every quarter degree, lifted onto the surface and measured in 3D from the floor up
+    n = 1440
+    phi = 2.0 * np.pi * np.arange(n) / n
+    s = np.arange(0.0, 0.9, 0.002)
+    D = np.column_stack([np.cos(phi), np.sin(phi)])
+    rays = lift(surf, (centre + s[None, :, None] * D[:, None, :]).reshape(-1, 2)).reshape(n, len(s), 3)
+    step = np.linalg.norm(np.diff(rays, axis=1), axis=2)
+    arc = np.concatenate([np.zeros((n, 1)), np.cumsum(step, 1)], 1)
+    rows = np.arange(n)
+    k = np.argmax(rays[:, :, 2] >= 0.0, axis=1)
+    z0, z1 = rays[rows, k - 1, 2], rays[rows, k, 2]
+    arc -= (arc[rows, k - 1] + z0 / (z0 - z1) * step[rows, k - 1])[:, None]
+
+    def ring_at(a):
+        """The level ring `a` up the cone from the floor, a point on every ray."""
+        j = np.clip(np.argmax(arc >= a, axis=1), 1, len(s) - 1)
+        w = ((a - arc[rows, j - 1]) / (arc[rows, j] - arc[rows, j - 1]))[:, None]
+        return lift(surf, (1.0 - w) * rays[rows, j - 1, :2] + w * rays[rows, j, :2])
+
+    # the rings: every arc of a ring inside the region laid piece by piece from its start, each piece the chord of the
+    # ring, head joints a joint plus what the turn between two pieces takes at their faces, kept off those below
+    brick = CELL * np.array([[0, -0.5], [0, 0.5], [-1, 0.5], [-1, -0.5], [1, -0.5], [1, 0.5]])
+    half = 0.5 * CELL * np.array([[-1, -1], [1, -1], [1, 1], [-1, 1]])
+    points, ring_cells = [], {"brick": [], "half": []}
+    below = np.zeros(0)
+    a = 0.5 * CELL - sink
+    for _ in range(rings):
+        R = ring_at(a)
+        inside = contains_xy(region, R[:, 0], R[:, 1])
+        if inside.all():
+            arcs = [(0, n)]
+        else:
+            first = np.flatnonzero(inside & ~np.roll(inside, 1))
+            last = np.sort(np.flatnonzero(inside & ~np.roll(inside, -1)))
+            arcs = []
+            for b in first:
+                e = last[np.searchsorted(last, b) % len(last)]
+                arcs.append((b, (e - b) % n + 1))
+        joints, rise = [], 0.0
+        for b, count in arcs:
+            if count < 4:
+                continue
+            spacing = np.linalg.norm(np.diff(R, axis=0), axis=1).mean()
+            ext = int(np.ceil(0.16 / spacing))
+            u = np.arange(b - ext, b + count + ext)
+            Q = R[u % n]
+            t = np.concatenate([[0.0], np.cumsum(np.linalg.norm(np.diff(Q, axis=0), axis=1))])
+            ends = (t[ext], t[ext + count - 1])
+
+            def at(p):
+                return np.array([np.interp(p, t, Q[:, i]) for i in range(3)])
+
+            forward = seams is None or seams.distance(shapely.Point(Q[ext, :2])) <= \
+                seams.distance(shapely.Point(Q[ext + count - 1, :2]))
+            sign = 1.0 if forward else -1.0
+            pos = (ends[0] if forward else ends[1]) + 0.001 * sign
+            stop = ends[1] if forward else ends[0]
+            low = below + n * np.round((0.5 * (u[0] + u[-1]) - below) / n)
+            t_low = np.interp(low, u, t, left=np.nan, right=np.nan)
+            t_low = t_low[np.isfinite(t_low)]
+            req = min(stagger, 0.35 * float(np.median(np.diff(np.sort(t_low))))) if len(t_low) > 2 else stagger
+            last_n = None
+            while sign * (stop - pos) > 0.020:
+                options = []
+                for kind, length in (("brick", TILE_L), ("half", HALF_L)):
+                    end = pos + sign * length
+                    for _ in range(4):
+                        end += sign * (length - np.linalg.norm(at(end) - at(pos)))
+                    c = lift(surf, at(0.5 * (pos + end))[None])[0]
+                    ez = normal(surf, c[None])[0]
+                    ex = sign * (at(end) - at(pos))
+                    ex -= (ex @ ez) * ez
+                    ex /= np.linalg.norm(ex)
+                    if kind == "brick" and rocking(surf, c[None], ex[None], ez[None])[0] > ROCK:
+                        continue
+                    off = np.abs(t_low - (end + 0.5 * sign * gap)).min() if len(t_low) else 1.0
+                    options.append((kind, end, c, ex, ez, off))
+                choice = options[0]
+                if choice[0] == "brick" and choice[5] < req and options[1][5] > choice[5]:
+                    choice = options[1]
+                kind, end, c, ex, ez, off = choice
+                ey = np.cross(ez, ex)
+                template = brick if kind == "brick" else half
+                ring_cells[kind].append(np.arange(len(template)) + len(X) + sum(len(p) for p in points))
+                points.append(project(surf, c + template[:, :1] * ex + template[:, 1:] * ey))
+                rise = max(rise, abs((at(pos) - c) @ ey), abs((at(end) - c) @ ey))
+                tilt = 0.0 if last_n is None else np.sqrt(max(0.0, 0.5 * (1.0 - last_n @ ez)))
+                joint = gap + 0.0005 + TILE_T * tilt
+                joints.append(np.interp(end + 0.5 * sign * joint, t, u) % n)
+                pos = end + sign * joint
+                last_n = ez
+        below = np.array(joints)
+        a += CELL + rise
+
+    # the ring zone, up to a joint past the last ring, and the cells of the mesh more than half in it dropped
+    zone = Polygon(ring_at(a - CELL + 0.5 * TILE_W + gap)[:, :2]).buffer(0)
+    kept = []
+    for kind, cl, template in groups:
+        outlines = make_valid([Polygon(X[c][[3, 0, 4, 5, 1, 2]][:, :2] if kind == "brick" else X[c][:, :2])
+                               for c in cl])
+        inside = shapely.area(shapely.intersection(outlines, zone)) / np.maximum(shapely.area(outlines), 1e-12)
+        kept.append((kind, cl[inside <= drop], template))
+    for kind, template in (("brick", brick), ("half", half)):
+        kept.append((kind, np.array(ring_cells[kind], dtype=int).reshape(-1, len(template)), template))
+    return np.vstack([X] + points), [g for g in kept if len(g[1])], zone
 
 
 # ----------------------------------------------------------------------------------------------------------------------
@@ -512,22 +695,20 @@ def fit_cut(tile, obstacle, gap, bevel=False):
     return None if best is None else tile_from_parts(tile, best)
 
 
-def lay_tiles(X, groups, region, surf, lower, gap=0.005, iters=400):
+def lay_tiles(X, groups, region, surf, lower, gap=0.005, iters=400, held=None):
     """One tile per cell touching the region: a brick that would rock on its bed laid as two halves; bricks and halves
-    on their cell's best-fit frame, pushed apart to `gap`; closers cut to their cell less every neighbour and a joint;
-    the pieces of a tile cut in two by a slit in the region (a valley crease) each laid on its own side; every tile
-    turned onto the plane that rests on its bed, seated 5.5 mm above the layer below and cut exactly at the outline and
-    the floor where it ends up; a tile that cannot lie left out; cut back in 3D where still tighter than step 4 accepts
-    (1.4 mm whole, 3.4 mm cut), any clash left (under 1 mm) cut back or dropped, the pockets left closed by closers cut
-    square to their face where a piece worth cutting fits and left to the mortar where none does, and closers that
-    cannot lie in their pocket left out. Sizes follow CELL, TILE_L, TILE_W, HALF_L. Returns the tiles and their
-    kinds."""
+    on their cell's best-fit frame, settled into even joints of `gap` with the tiles beside them turned parallel (those
+    whose middle is in `held`, a plan region such as foot_rings' zone, kept where they are); closers cut to their cell
+    less every neighbour and a joint; the pieces of a tile cut in two by a slit in the region (a valley crease) each
+    laid on its own side; every tile turned onto the plane that rests on its bed, seated 5.5 mm above the layer below
+    and cut exactly at the outline and the floor where it ends up; a tile that cannot lie left out; cut back in 3D where
+    still tighter than step 4 accepts (1.4 mm whole, 3.4 mm cut), any clash left (under 1 mm) cut back or dropped, the
+    pockets left closed by closers cut square to their face where a piece worth cutting fits (at the outline down to a
+    thirtieth of a tile, EDGE_WIDTH wide) and left to the mortar where none does, and closers that cannot lie in their
+    pocket left out. Sizes follow CELL, TILE_L, TILE_W, HALF_L. Returns the tiles and their kinds."""
     # rocking bricks: a brick whose flat tile would leave the layer surface by more than ROCK (the range of the surface
     # over the tile less its best plane) is laid as two half bats on its own two quads, as a mason cuts a tile in two
     # where it rocks on its bed
-    U, V = [a.ravel() for a in np.meshgrid(np.linspace(-0.5, 0.5, 7) * TILE_L, np.linspace(-0.5, 0.5, 3) * TILE_W)]
-    A = np.column_stack([np.ones(len(U)), U, V])
-    residual = np.eye(len(U)) - A @ np.linalg.pinv(A)
     split, laid = [], []
     for kind, cl, template in groups:
         if kind == "brick":
@@ -536,11 +717,8 @@ def lay_tiles(X, groups, region, surf, lower, gap=0.005, iters=400):
             ez = normal(surf, c)
             ex = R[:, :, 0] - (R[:, :, 0] * ez).sum(1)[:, None] * ez
             ex /= np.linalg.norm(ex, axis=1)[:, None]
-            ey = np.cross(ez, ex)
-            P = c[:, None] + U[None, :, None] * ex[:, None] + V[None, :, None] * ey[:, None]
-            h = ((lift(surf, P.reshape(-1, 3)).reshape(P.shape) - P) * ez[:, None]).sum(2)
-            rocks = np.ptp(h @ residual.T, axis=1) > ROCK
-            split = [q for u, v, a, b, c_, d in cl[rocks] for q in ([b, u, v, a], [u, c_, d, v])]
+            rocks = rocking(surf, c, ex, ez) > ROCK
+            split += [q for u, v, a, b, c_, d in cl[rocks] for q in ([b, u, v, a], [u, c_, d, v])]
             cl = cl[~rocks]
         laid.append((kind, cl, template))
     if split:
@@ -553,13 +731,14 @@ def lay_tiles(X, groups, region, surf, lower, gap=0.005, iters=400):
             laid.append(("half", np.array(split, dtype=int), half))
     groups = [g for g in laid if len(g[1])]
 
-    kinds, cs, exs, ezs, shapes = [], [], [], [], []
+    kinds, cs, exs, ezs, shapes, edge, fixed = [], [], [], [], [], [], []
     for kind, cl, template in groups:
         R = best_frames(X[cl], template)
         centres = lift(surf, X[cl].mean(1))
         normals = normal(surf, centres)
-        outline = [X[c][[3, 0, 4, 5, 1, 2]] if kind == "brick" else X[c] for c in cl]
-        keep = shapely.intersects([Polygon(P[:, :2]) for P in outline], region)
+        outline = [Polygon(X[c][[3, 0, 4, 5, 1, 2]][:, :2] if kind == "brick" else X[c][:, :2]) for c in cl]
+        keep = shapely.intersects(outline, region)
+        inside = shapely.within(outline, region)
         for i in np.flatnonzero(keep):
             c, ez = centres[i], normals[i]
             ex = R[i][:, 0] - (R[i][:, 0] @ ez) * ez
@@ -575,11 +754,15 @@ def lay_tiles(X, groups, region, surf, lower, gap=0.005, iters=400):
             exs.append(ex)
             ezs.append(ez)
             shapes.append(shape)
+            edge.append(not inside[i])
+            fixed.append(held is not None and bool(contains_xy(held, c[0], c[1])))
     cs, exs, ezs, kinds = np.array(cs), np.array(exs), np.array(ezs), np.array(kinds)
+    edge, fixed = np.array(edge), np.array(fixed)
 
-    # bricks and halves pushed apart to a full joint
+    # bricks and halves settled into even joints, side by side ones turned parallel; those cut at the outline only pushed
     m = np.flatnonzero(kinds != "closer")
-    cs[m], exs[m], ezs[m] = separate(cs[m], exs[m], ezs[m], [shapes[i] for i in m], surf, gap=gap, iters=iters)
+    cs[m], exs[m], ezs[m] = settle(cs[m], exs[m], ezs[m], [shapes[i] for i in m], surf, edge[m], fixed[m], gap=gap,
+                                   iters=iters)
 
     # closers: their cell less every neighbouring tile grown by a joint, in the closer's own plane
     tree = cKDTree(cs)
@@ -800,8 +983,8 @@ def lay_tiles(X, groups, region, surf, lower, gap=0.005, iters=400):
             piece = hole.buffer(-0.0025, join_style="mitre")
             piece = max(shapely.get_parts(piece), key=lambda g: g.area, default=Polygon())
             slope = max(ez[2], 0.2)
-            if piece.geom_type == "Polygon" and piece.area / slope >= closer_area \
-                    and not piece.buffer(-0.5 * CLOSER_WIDTH * slope).is_empty:
+            if piece.geom_type == "Polygon" and piece.area / slope >= TILE_L * TILE_W / 30.0 \
+                    and not piece.buffer(-0.5 * EDGE_WIDTH * slope).is_empty:
                 blank = plan_blank(piece, np.array(piece.representative_point().coords[0]))
                 for tile in _mada_cpp.make_tile_cpp(c, ex, ey, ez, *blank[:3], TILE_T, blank[3], True):
                     tile.layer, tile.group = 3, "closer"

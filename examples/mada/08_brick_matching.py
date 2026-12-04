@@ -8,9 +8,11 @@ layer, does not lie on the small right shell):
   - the layer 3 surface, cleared above layer 2 as step 4 makes it, grown 25 cm past the plan outline and remeshed at
     73 mm (140 + 6 mm head joint, 65 + 8 mm bed joint) by Instant Meshes: quads, a few triangles and pentagons
   - quads paired into bricks by an integer program (HiGHS, windows of 300 quads): bricks along step 4's courses
-    preferred (down the fall line into the floor at the foot on the right opening, as at the leg feet), head joints
-    in line penalised; unpaired quads become half bats, triangles and pentagons closers
-  - the cells relaxed toward their templates on the surface, one tile laid on each, pushed apart to >= 5 mm joints, a
+    preferred, head joints in line penalised; unpaired quads become half bats, triangles and pentagons closers
+  - the cells relaxed toward their templates on the surface; at the foot on the right opening, where the layer runs
+    down into the floor as a cone too tight for any quad mesh, the cells replaced by level rings of tiles round the
+    foot, as a mason lays the foot of a column (halves where a whole tile would rock, head joints off those below)
+  - one tile laid on each cell, settled into even joints with the tiles beside it turned parallel (the rings held), a
     brick that would rock more than 12 mm on its bed laid as two halves, closers cut to their cell, everything cut
     exactly at the outline and at step 4's seams on the valley creases, each piece resting on its own bed above layer
     2, a tile that cannot lie left out, fit-cut where still tight, and the pockets left closed by closers cut square
@@ -72,13 +74,6 @@ nearest = cKDTree(top["V_carrier"][top["T_carrier"]].mean(1)[:, :2]).query(centr
 course = np.cross(quad_bricks.normal(surf, centres), top["G"][nearest])
 course /= np.linalg.norm(course, axis=1, keepdims=True) + 1e-12
 
-# at the foot on the right opening (node 91) the bricks run down the fall line into the floor, as at the leg feet
-for foot in M["opening_feet"]:
-    near = np.linalg.norm(centres[:, :2] - M["X"][foot, :2], axis=1) < 0.35
-    normal = quad_bricks.normal(surf, centres[near])
-    fall = np.array([0.0, 0.0, 1.0]) - normal[:, 2:3] * normal
-    course[near] = fall / (np.linalg.norm(fall, axis=1, keepdims=True) + 1e-12)
-
 # bricks: quads paired by the integer program, unpaired quads half bats, triangles and pentagons closers
 pairs, stacked = quad_bricks.brick_matching(QV, QP, weight, course=course)
 groups = quad_bricks.cells(QV, QP, pairs, weight, course)
@@ -88,9 +83,17 @@ print(f"   {count['brick']} bricks, {count['half']} half bats, {count['closer']}
 # cells relaxed toward their templates on the surface
 X = quad_bricks.relax(QV, groups, surf)
 
-# tiles: laid on the cells, pushed apart, cut at the outline and at step 4's seams on the valley creases, rested on
-# their bed above layer 2, fit-cut where still tight
-tiles, kinds = quad_bricks.lay_tiles(X, groups, fields["Omega_l3"], surf, step4_tiles[2])
+# the foot on the right opening (node 91): its cells replaced by level rings, laid from the valley crease
+seams = region.difference(fields["Omega_l3"])
+zones = []
+for foot in M["opening_feet"]:
+    X, groups, zone = quad_bricks.foot_rings(X, groups, surf, fields["Omega_l3"], M["X"][foot, :2], seams=seams)
+    zones.append(zone)
+print(f"   level rings round the feet on openings: {len(zones)}, {shapely.union_all(zones).area:.2f} m2 of the layer")
+
+# tiles: laid on the cells, settled into even joints (the rings held), cut at the outline and at step 4's seams on the
+# valley creases, rested on their bed above layer 2, fit-cut where still tight
+tiles, kinds = quad_bricks.lay_tiles(X, groups, fields["Omega_l3"], surf, step4_tiles[2], held=shapely.union_all(zones))
 
 # measured as step 4 is, beside step 4's own layer 3
 for name, layer, size in (("step 4 courses", step4_tiles[3], (masonry_tiling.TILE_L, masonry_tiling.TILE_W)),
