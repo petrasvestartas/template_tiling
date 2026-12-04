@@ -4,6 +4,11 @@ import os
 import subprocess
 import sys
 
+try:
+    import fcntl
+except ImportError:      # Windows: no lock, builds are not started from several processes there
+    fcntl = None
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO_ROOT = os.path.abspath(os.path.join(HERE, "..", "..", ".."))
 
@@ -14,9 +19,14 @@ def load_mada_cpp():
     if HERE not in sys.path:
         sys.path.insert(0, HERE)
     cpp_dir = os.path.join(HERE, "cpp")
-    built = [os.path.join(HERE, f) for f in os.listdir(HERE) if f.startswith("_mada_cpp.")]
-    sources = [os.path.join(cpp_dir, f) for f in os.listdir(cpp_dir) if os.path.isfile(os.path.join(cpp_dir, f))]
-    if built and max(map(os.path.getmtime, sources)) <= min(map(os.path.getmtime, built)):
+
+    def fresh():
+        built = [os.path.join(HERE, f) for f in os.listdir(HERE) if f.startswith("_mada_cpp.")]
+        sources = [os.path.join(cpp_dir, f) for f in os.listdir(cpp_dir) if os.path.isfile(os.path.join(cpp_dir, f))]
+        return bool(built) and max(map(os.path.getmtime, sources)) <= min(map(os.path.getmtime, built))
+
+    stale = not fresh()
+    if not stale:
         try:
             return importlib.import_module("_mada_cpp")
         except ImportError:
@@ -24,6 +34,13 @@ def load_mada_cpp():
 
     build_dir = os.path.join(REPO_ROOT, "build", "mada_cpp")
     os.makedirs(build_dir, exist_ok=True)
+    # one build at a time when several processes start together; the others import what it built
+    lock = open(os.path.join(build_dir, "build.lock"), "w")
+    if fcntl is not None:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+    if stale and fresh():
+        lock.close()
+        return importlib.import_module("_mada_cpp")
 
     cmd_cfg = [
         "cmake",
@@ -45,6 +62,7 @@ def load_mada_cpp():
 
     subprocess.check_call(cmd_cfg)
     subprocess.check_call(["cmake", "--build", build_dir, "--parallel", str(os.cpu_count() or 4)])
+    lock.close()
     return importlib.import_module("_mada_cpp")
 
 
