@@ -296,6 +296,14 @@ def _flat_fill_gaps(surf, trim, solids, planes, lid, plan=None, below=()):
                 if pieces and all(_mada_cpp.gjk_distance_3d(V, W) >= 0.5 * FLAT_J for V in pieces for W in near):
                     placed = _flat_solids([tile], trim_gap, planes, lid, plan)
                     break
+            # a piece under 2 cm wide is a sliver no mason would cut: the gap stays mortar
+            wide = []
+            for sd in placed:
+                P = np.asarray(sd["verts"], dtype=np.float64)
+                P = P - P.mean(axis=0)
+                if np.sort(np.ptp(P @ np.linalg.svd(P)[2].T, axis=0))[1] >= 0.02:
+                    wide.append(sd)
+            placed = wide
             for sd in placed:
                 sd["is_cut"] = True
                 filled.append(sd)
@@ -406,6 +414,9 @@ def _flat_course_layer(surf, UV, F, phi, trim, planes, lid, shift=0.0, plan=None
                     dev = P[k:-k] - 0.5 * (P[:-2 * k] + P[2 * k:])
                     n = N[tree.query(P[k:-k])[1]]
                     s[k:-k] = np.linalg.norm(dev - np.sum(dev * n, axis=1)[:, None] * n, axis=1)
+                    # where a stretcher strays past one and a half joints along_courses turns the course pair into
+                    # headers, whose chord along the course is a tile width: their sag is (W/L)^2 of it
+                    s = np.where(s > 1.5 * FLAT_J, s * (FLAT_W / FLAT_L) ** 2, s)
                 pts.append(P)
                 sag.append(s)
             P, sag = np.vstack(pts), np.concatenate(sag)
