@@ -12,6 +12,7 @@ The tile is the MADA top layer's, 240 x 115 x 20 mm: the prototype's top layer i
 (FABRICATE 2014 Fig. 6), larger than the 140 x 65 mm tiles of its ribs and fills.
 """
 import time
+from types import SimpleNamespace
 
 import numpy as np
 import shapely
@@ -37,6 +38,9 @@ TILE_L, TILE_W, TILE_T = 0.240, 0.115, 0.020    # the top layer's tile
 HALF_L = 0.5 * (TILE_L - 0.006)                 # a half bat: half a tile less half a 6 mm head joint
 CELL = 0.5 * (TILE_L + 0.006)                   # half a brick cell: (240 + 6) / 2 along the course, 115 + 8 across
 RANK = {"closer": 0, "half": 1, "brick": 2}     # which tile gives way when two are too close
+ROCK = 0.012                                    # a brick whose flat tile leaves the surface by more is laid as two halves
+LIE_TILT, LIE_LIFT = 10.0, 0.012                # a tile turned more (degrees) or lifted more (m) to rest is left out
+CLOSER_WIDTH = 0.030                            # the narrowest closer cut; it is also at least a ninth of a tile
 
 
 # ----------------------------------------------------------------------------------------------------------------------
@@ -508,14 +512,46 @@ def fit_cut(tile, obstacle, gap, bevel=False):
 
 
 def lay_tiles(X, groups, region, surf, lower, gap=0.005, iters=400):
-    """One tile per cell touching the region: bricks and halves on their cell's best-fit frame, pushed apart to
-    `gap`; closers cut to their cell less every neighbour and a joint; the pieces of a tile cut in two by a slit in
-    the region (a valley crease) each laid on its own side; every tile turned onto the plane that rests on its bed,
-    seated 5.5 mm above the layer below and cut exactly at the outline and the floor where it ends up; cut back in 3D
-    where still tighter than step 4 accepts (1.4 mm whole, 3.4 mm cut), the pockets left closed as step 4 closes its
-    own, any clash left (under 1 mm) cut back or dropped, the pockets still open closed by closers cut to them, and
-    closers that cannot lie in their pocket left out. Sizes follow CELL, TILE_L, TILE_W, HALF_L. Returns the tiles and
-    their kinds."""
+    """One tile per cell touching the region: a brick that would rock on its bed laid as two halves; bricks and halves
+    on their cell's best-fit frame, pushed apart to `gap`; closers cut to their cell less every neighbour and a joint;
+    the pieces of a tile cut in two by a slit in the region (a valley crease) each laid on its own side; every tile
+    turned onto the plane that rests on its bed, seated 5.5 mm above the layer below and cut exactly at the outline and
+    the floor where it ends up; a tile that cannot lie left out; cut back in 3D where still tighter than step 4 accepts
+    (1.4 mm whole, 3.4 mm cut), any clash left (under 1 mm) cut back or dropped, the pockets left closed by closers cut
+    square to their face where a piece worth cutting fits and left to the mortar where none does, and closers that
+    cannot lie in their pocket left out. Sizes follow CELL, TILE_L, TILE_W, HALF_L. Returns the tiles and their
+    kinds."""
+    # rocking bricks: a brick whose flat tile would leave the layer surface by more than ROCK (the range of the surface
+    # over the tile less its best plane) is laid as two half bats on its own two quads, as a mason cuts a tile in two
+    # where it rocks on its bed
+    U, V = [a.ravel() for a in np.meshgrid(np.linspace(-0.5, 0.5, 7) * TILE_L, np.linspace(-0.5, 0.5, 3) * TILE_W)]
+    A = np.column_stack([np.ones(len(U)), U, V])
+    residual = np.eye(len(U)) - A @ np.linalg.pinv(A)
+    split, laid = [], []
+    for kind, cl, template in groups:
+        if kind == "brick":
+            R = best_frames(X[cl], template)
+            c = lift(surf, X[cl].mean(1))
+            ez = normal(surf, c)
+            ex = R[:, :, 0] - (R[:, :, 0] * ez).sum(1)[:, None] * ez
+            ex /= np.linalg.norm(ex, axis=1)[:, None]
+            ey = np.cross(ez, ex)
+            P = c[:, None] + U[None, :, None] * ex[:, None] + V[None, :, None] * ey[:, None]
+            h = ((lift(surf, P.reshape(-1, 3)).reshape(P.shape) - P) * ez[:, None]).sum(2)
+            rocks = np.ptp(h @ residual.T, axis=1) > ROCK
+            split = [q for u, v, a, b, c_, d in cl[rocks] for q in ([b, u, v, a], [u, c_, d, v])]
+            cl = cl[~rocks]
+        laid.append((kind, cl, template))
+    if split:
+        half = 0.5 * CELL * np.array([[-1, -1], [1, -1], [1, 1], [-1, 1]])
+        halves = [k for k, g in enumerate(laid) if g[0] == "half"]
+        if halves:
+            kind, cl, template = laid[halves[0]]
+            laid[halves[0]] = (kind, np.vstack([cl, np.array(split, dtype=int)]), template)
+        else:
+            laid.append(("half", np.array(split, dtype=int), half))
+    groups = [g for g in laid if len(g[1])]
+
     kinds, cs, exs, ezs, shapes = [], [], [], [], []
     for kind, cl, template in groups:
         R = best_frames(X[cl], template)
@@ -642,6 +678,7 @@ def lay_tiles(X, groups, region, surf, lower, gap=0.005, iters=400):
         rested.layer, rested.group = tile.layer, tile.group
         return rested
 
+    laid_ez = [np.asarray(t.ez) for t in tiles]
     tiles = [rest_on_bed(tile, blank) for tile, blank in zip(tiles, blanks)]
 
     # bed: a tile closer than 5.5 mm to the layer below is lifted along its normal and cut again from its blank at the
@@ -666,8 +703,20 @@ def lay_tiles(X, groups, region, surf, lower, gap=0.005, iters=400):
         return tile
 
     seated = [seat(tile, blank) for tile, blank in zip(tiles, blanks)]
-    tile_kinds = [k for k, t in zip(tile_kinds, seated) if t is not None]
-    tiles = [t for t in seated if t is not None]
+
+    # tiles that cannot lie: a tile turned more than LIE_TILT to rest on its bed, or whose middle ends up more than
+    # LIE_LIFT off the layer surface once rested and seated, is left out; its place goes to a closer or to the mortar
+    C = np.array([np.asarray(t.c) for t in tiles])
+    rest_lift = ((C - lift(surf, C)) * normal(surf, C)).sum(1)
+    keep = []
+    for k, (rested, tile) in enumerate(zip(tiles, seated)):
+        if tile is None:
+            continue
+        tilt = np.degrees(np.arccos(np.clip(np.asarray(rested.ez) @ laid_ez[k], -1.0, 1.0)))
+        if tilt <= LIE_TILT and rest_lift[k] + np.linalg.norm(np.asarray(tile.c) - C[k]) <= LIE_LIFT:
+            keep.append(k)
+    tile_kinds = [tile_kinds[k] for k in keep]
+    tiles = [seated[k] for k in keep]
 
     # bed bevels: a tile still closer than 5.2 mm to the layer below is cut to 5.5 mm off it
     for k, tile in enumerate(tiles):
@@ -701,35 +750,6 @@ def lay_tiles(X, groups, region, surf, lower, gap=0.005, iters=400):
             if made is not None:
                 tiles[k] = made
 
-    # pockets: every hole left larger than 0.45 cm2 above the floor closed by a tile cut to it, as step 4 closes its own
-    for _ in range(3):
-        footprints = [Polygon(np.asarray(t.verts)[:, :2]).convex_hull.buffer(0.0065, join_style="mitre") for t in tiles]
-        rest = region.difference(shapely.union_all(footprints))
-        holes = [g for g in getattr(rest, "geoms", [rest]) if g.geom_type == "Polygon" and g.area > 4.5e-5]
-        tree = cKDTree(np.array([t.center for t in tiles]))
-        added = 0
-        for hole in sorted(holes, key=lambda g: -g.area):
-            # the hole's deepest point above the floor: a hole at a foot reaches below it
-            x0, y0, x1, y1 = hole.bounds
-            gx, gy = np.meshgrid(np.arange(x0, x1, 0.004), np.arange(y0, y1, 0.004))
-            xy = np.column_stack([gx.ravel(), gy.ravel()])
-            xy = np.vstack([xy[contains_xy(hole, xy[:, 0], xy[:, 1])], hole.representative_point().coords[0]])
-            xy = xy[lift(surf, xy)[:, 2] >= 0.005]
-            if len(xy) == 0:
-                continue
-            xy = xy[[int(np.argmax(shapely.distance(hole.exterior, shapely.points(xy))))]]
-            c, ez = lift(surf, xy)[0], normal(surf, xy)[0]
-            ex = np.asarray(tiles[tree.query(c)[1]].ex)
-            ex = ex - (ex @ ez) * ez
-            ex /= np.linalg.norm(ex)
-            for tile in _mada_cpp.close_residual_pocket_cpp(surf, c, ex, np.cross(ez, ex), ez, domain, tiles, lower, 3, "closer",
-                                                            TILE_L + 0.025, TILE_W + 0.017):
-                tiles.append(tile)
-                tile_kinds.append("closer")
-                added += 1
-        if added == 0:
-            break
-
     # clashes left: of two pieces closer than 1 mm the smaller is cut back to a joint, or dropped if little would stay
     for _ in range(3):
         C = np.array([t.center for t in tiles])
@@ -753,29 +773,82 @@ def lay_tiles(X, groups, region, surf, lower, gap=0.005, iters=400):
         tile_kinds = [k for i, k in enumerate(tile_kinds) if i not in dropped]
         tiles = [t for i, t in enumerate(tiles) if i not in dropped]
 
-    # pockets still open: a closer cut to the pocket less 2.5 mm, on the tangent plane at its middle and seated; its plan
-    # stays 6.5 mm off every tile's plan, so it touches none
+    # pockets: every pocket left between the tiles is measured in its own tangent plane against the neighbours seen
+    # along its normal and a joint; a closer is cut only where a piece of at least a ninth of a tile and nowhere
+    # narrower than CLOSER_WIDTH fits, square to its face (at the outline cut vertically, as every tile there), on its
+    # bed and 3 mm clear of every tile; a smaller pocket is left to the mortar, as a mason leaves it
+    closer_area = TILE_L * TILE_W / 9.0
     footprints = [Polygon(np.asarray(t.verts)[:, :2]).convex_hull.buffer(0.004, join_style="mitre") for t in tiles]
-    tree = cKDTree(np.array([t.center for t in tiles]))
+    n_laid = len(tiles)
+    centres = np.array([t.center for t in tiles])
+    tree = cKDTree(centres)
     for hole in shapely.get_parts(region.difference(shapely.union_all(footprints))):
-        piece = hole.buffer(-0.0025, join_style="mitre") if hole.geom_type == "Polygon" and hole.area > 4.5e-5 else Polygon()
-        piece = max(shapely.get_parts(piece), key=lambda g: g.area, default=Polygon())
-        if piece.geom_type != "Polygon" or piece.area < 5e-5:
+        if hole.geom_type != "Polygon" or hole.area < 2e-4 or hole.buffer(-0.004).is_empty:
             continue
-        xy = np.array([piece.representative_point().coords[0]])
+        xy = np.array([max(shapely.get_parts(hole.buffer(-0.004)), key=lambda g: g.area).representative_point().coords[0]])
         c, ez = lift(surf, xy)[0], normal(surf, xy)[0]
         if c[2] < 0.002:
             continue
         ex = np.asarray(tiles[tree.query(c)[1]].ex)
         ex = ex - (ex @ ez) * ez
         ex /= np.linalg.norm(ex)
-        blank = plan_blank(piece, xy[0])
-        for tile in _mada_cpp.make_tile_cpp(c, ex, np.cross(ez, ex), ez, blank[0], blank[1], blank[2], TILE_T, blank[3], True):
-            tile.layer, tile.group = 3, "closer"
-            tile = seat(rest_on_bed(tile, blank), blank)
-            if tile is not None:
+        ey = np.cross(ez, ex)
+        made = []
+        if hole.distance(region.boundary) < 0.02:
+            piece = max(shapely.get_parts(hole.buffer(-0.0025, join_style="mitre")), key=lambda g: g.area, default=Polygon())
+            slope = max(ez[2], 0.2)
+            if piece.geom_type == "Polygon" and piece.area / slope >= closer_area \
+                    and not piece.buffer(-0.5 * CLOSER_WIDTH * slope).is_empty:
+                blank = plan_blank(piece, np.array(piece.representative_point().coords[0]))
+                for tile in _mada_cpp.make_tile_cpp(c, ex, ey, ez, blank[0], blank[1], blank[2], TILE_T, blank[3], True):
+                    tile.layer, tile.group = 3, "closer"
+                    made.append(seat(rest_on_bed(tile, blank), blank))
+        else:
+            near = [j for j in tree.query_ball_point(c, 0.45) if j < n_laid]
+            ring = np.array(shapely.segmentize(hole.exterior, 0.01).coords)[:, :2]
+            Q = lift(surf, ring)
+            pocket = make_valid(Polygon(np.column_stack([(Q - c) @ ex, (Q - c) @ ey]))).buffer(0.025)
+            neighbours = shapely.union_all([shapely.MultiPoint(np.column_stack([(np.asarray(p) - c) @ ex, (np.asarray(p) - c) @ ey])).convex_hull
+                                            for j in near for p in tiles[j].parts])
+            piece = pocket.difference(neighbours.buffer(0.006, join_style="mitre"))
+            for _ in range(3):
+                opened = piece.buffer(-0.5 * CLOSER_WIDTH).buffer(0.5 * CLOSER_WIDTH - 0.0005).intersection(piece)
+                opened = max([g for g in shapely.get_parts(opened) if g.geom_type == "Polygon"], key=lambda g: g.area, default=Polygon())
+                outline = Polygon(opened.exterior).simplify(0.001) if opened.area >= closer_area else Polygon()
+                if not outline.is_valid or outline.area < closer_area:
+                    break
+                uv = np.array(outline.exterior.coords)[:-1]
+                P = c + uv[:, :1] * ex + uv[:, 1:] * ey
+                rise = max(float(((lift(surf, P) - P) @ ez).max()), 0.0)
+                if rise > LIE_LIFT:
+                    break
+                hull = outline.convex_hull
+                flats = [hull] if hull.area - outline.area < 1e-5 else shapely.get_parts(shapely.constrained_delaunay_triangles(outline))
+                parts = []
+                for g in flats:
+                    q = np.array(g.exterior.coords)[:-1]
+                    if len(q) >= 3 and g.area > 1e-7:
+                        F = c + q[:, :1] * ex + q[:, 1:] * ey + rise * ez
+                        parts.append(np.vstack([F - 0.5 * TILE_T * ez, F + 0.5 * TILE_T * ez]))
+                if not parts:
+                    break
+                frame = SimpleNamespace(c=c + rise * ez, ex=ex, ey=ey, ez=ez, outline_cut=False, floor_cut=False, layer=3, group="closer")
+                tile = tile_from_parts(frame, parts)
+                low = min([_mada_cpp.tile_distance_3d(tile, lower[j]) for j in lower_tree.query_ball_point(tile.center, tile.radius + 0.12)] or [1.0])
+                if low < 0.0055:
+                    frame.c = frame.c + (0.006 - low) * ez
+                    tile = tile_from_parts(frame, [p + (0.006 - low) * ez for p in parts])
+                clear = min([_mada_cpp.tile_distance_3d(tile, tiles[j]) for j in tree.query_ball_point(c, 0.45)] or [1.0])
+                if clear >= 0.003:
+                    made.append(tile)
+                    break
+                piece = opened.buffer(-(0.0045 - clear))
+        for tile in made:
+            if tile is not None and min([_mada_cpp.tile_distance_3d(tile, tiles[j]) for j in tree.query_ball_point(tile.center, 0.45)] or [1.0]) >= 0.003:
                 tiles.append(tile)
                 tile_kinds.append("closer")
+                centres = np.vstack([centres, np.asarray(tile.center)])
+                tree = cKDTree(centres)
 
     # loose closers: a closer wedged in a valley it cannot lie in, a corner more than 30 mm off the layer surface, is
     # left out and its pocket left to the mortar
@@ -809,3 +882,26 @@ def stacked_joints(tiles, length=TILE_L, width=TILE_W, tol=0.015):
         checked += 1
         stacked += min(abs(p - q) for p in (u.min(), u.max()) for q in (v.min(), v.max())) < tol
     return stacked, checked
+
+
+def lying_over(tiles, min_area=5e-4):
+    """Pairs of tiles lying over each other: their outlines, seen along the mean of their two normals, overlap by more
+    than `min_area` (m2), so one shows an edge above the other even where the two do not touch, which a clash test
+    does not see. Returns the pairs (i, j)."""
+    C = np.array([t.center for t in tiles])
+    R = np.array([t.radius for t in tiles])
+    N = np.array([np.asarray(t.ez) for t in tiles])
+    P = cKDTree(C).query_pairs(2 * R.max(), output_type="ndarray")
+    P = P[np.linalg.norm(C[P[:, 0]] - C[P[:, 1]], axis=1) < R[P[:, 0]] + R[P[:, 1]]]
+    pairs = []
+    for i, j in P:
+        n = N[i] + np.sign(N[i] @ N[j]) * N[j]
+        n /= np.linalg.norm(n)
+        e1 = np.cross(n, [0.3, 0.5, 0.8])
+        e1 /= np.linalg.norm(e1)
+        e2 = np.cross(n, e1)
+        a, b = (shapely.union_all([shapely.MultiPoint(np.column_stack([np.asarray(p) @ e1, np.asarray(p) @ e2])).convex_hull
+                                   for p in tiles[k].parts]) for k in (i, j))
+        if a.intersection(b).area > min_area:
+            pairs.append((int(i), int(j)))
+    return pairs

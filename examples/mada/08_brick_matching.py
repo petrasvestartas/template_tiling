@@ -8,10 +8,13 @@ pairing them into bricks with a penalty on head joints in line, and the cells pa
     123 mm (240 + 6 mm head joint, 115 + 8 mm bed joint) by Instant Meshes: quads, a few triangles and pentagons
   - quads paired into bricks by an integer program (HiGHS, windows of 300 quads): bricks along step 4's courses
     preferred, head joints in line penalised; unpaired quads become half bats, triangles and pentagons closers
-  - the cells relaxed toward their templates on the surface, one tile laid on each, pushed apart to >= 5 mm joints,
-    closers cut to their cell, everything cut exactly at the outline and at step 4's seams on the valley creases, each
-    piece resting on its own bed above layer 2, fit-cut where still tight
-  - measured as step 4 is (collisions, joints, layer 2 bed) and by the head joints stacked over the course below
+  - the cells relaxed toward their templates on the surface, one tile laid on each, pushed apart to >= 5 mm joints, a
+    brick that would rock more than 12 mm on its bed laid as two halves, closers cut to their cell, everything cut
+    exactly at the outline and at step 4's seams on the valley creases, each piece resting on its own bed above layer
+    2, a tile that cannot lie left out, fit-cut where still tight, and the pockets left closed by closers cut square
+    to their face where a piece of a ninth of a tile fits, the smaller ones left to the mortar
+  - measured as step 4 is (collisions, joints, layer 2 bed), by the pairs of tiles lying over each other, and by the
+    head joints stacked over the course below
 
     pip install pynanoinstantmeshes
     python 08_brick_matching.py
@@ -86,9 +89,11 @@ for name, layer, size in (("step 4 courses", step4_tiles[3], (masonry_tiling.TIL
     st = _mada_cpp.evaluate_tile_set_cpp(layer, 0.0)
     bed = _mada_cpp.audit_inter_layer_cpp(step4_tiles[1], step4_tiles[2], layer)
     n_stacked, n_pairs = quad_bricks.stacked_joints(layer, *size)
+    n_over = len(quad_bricks.lying_over(layer))
     print(f"   {name}: {st.total} tiles ({st.whole} whole) | joints p10/p50/p90 {st.p10_mm:.1f}/{st.p50_mm:.1f}/"
-          f"{st.p90_mm:.1f} mm, min gap {st.min_mm:.2f} mm, collisions {st.collisions} | layer 2 bed "
-          f"{bed.min_bed_23_mm:.2f} mm ({bed.collisions_23} collisions) | head joints stacked {100 * n_stacked / n_pairs:.1f}%")
+          f"{st.p90_mm:.1f} mm, min gap {st.min_mm:.2f} mm, collisions {st.collisions}, lying over each other {n_over} | "
+          f"layer 2 bed {bed.min_bed_23_mm:.2f} mm ({bed.collisions_23} collisions) | head joints stacked "
+          f"{100 * n_stacked / n_pairs:.1f}%")
 
 if SHOW:
     from compas_viewer import Viewer
