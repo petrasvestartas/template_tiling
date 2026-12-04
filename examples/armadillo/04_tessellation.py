@@ -50,16 +50,17 @@ all within 5 cm (the stones stand 1 - 3 cm apart). JOINTS = False cuts along the
 stripes of DETAIL 2016, Fig. 10b. The lines were read from the stones (the line that runs through a T-junction is a
 course line, the one that ends there a head joint); rules do not give them: with the course lines as built, head
 joints set evenly along each course, with the number of stones as built, come within 10 cm of the built ones for 58 %.
-FIELD = "patches" takes the course lines from a rough global subdivision instead (PATCHES, a JSON file): 30 lines, each
-given by a few points (132 in all) and drawn as the geodesics on the thrust surface from point to point. 15 of them
+FIELD = "patches" takes the course lines from a rough global subdivision instead (PATCHES, a JSON file): 28 lines, each
+given by a few points (121 in all) and drawn as the geodesics on the thrust surface from point to point. 15 of them
 bound 11 strips of the vault (one from each support, the leg in two, and two along each arm between an opening and
-the edge) and are smoothed (a cubic spline, a knot every KNOTS); 15 lie at the centre, round the three singular
-points, and keep their corners. Many are one geodesic between their two end points: the lines across the arms and the
+the edge) and are smoothed (a cubic spline, a knot every KNOTS); 13 lie at the centre, round the three singular
+points, keep their corners and meet in one point at each, as in AAG 2016 Fig. 6b (the stones as built join
+there by short pieces). Many are one geodesic between their two end points: the lines across the arms and the
 leg are geodesics to 1 - 2 cm. Inside a strip a course line is a blend of the strip's two ends: where the distance on
 the surface to the first (a support or a line, by the heat method) is a given share of the sum of the distances to
 both, so it is an offset of the support next to a support and of the line next to a line. That generates 39 of the 69
 course lines, 2.2 cm from the built ones on average and all of their length within 10 cm; with the head joints of
-LINES ending on them, the 399 voussoirs have their joints 1.6 cm from the stones' on average (measured on the thrust
+LINES ending on them, the 393 voussoirs have their joints 1.7 cm from the stones' on average (measured on the thrust
 surface), 96 % within 5 cm. The courses of the vault were drawn by hand from geodesic curves, guided by the
 force-aligned mesh of the thrust surface (AAG 2016, section 3.2); the points and shares here were read from the
 stones as built (the fewest points whose geodesics stay within 5 cm of the built line).
