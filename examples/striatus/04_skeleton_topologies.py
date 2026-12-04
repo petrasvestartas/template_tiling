@@ -1,0 +1,116 @@
+"""Step 4 of the Striatus bridge: other topologies from the same skeleton pipeline as step 3.
+
+Step 3 turned the spine graph of Striatus into a form diagram with compas_skeleton and found its thrust network with
+TNA. The same few lines of code take any graph of lines in plan: every leaf of the graph becomes a foot on the ground,
+every node with three or more lines a branch, and every closed loop of lines an opening. Six graphs here, each with
+the walkway 1.8 m wide, two creased subdivisions, supports on the end edges, relaxed free edges, horizontal equilibrium
+with the dual force diagram and vertical equilibrium for a 2.2 m rise. Self-weight only.
+
+- Y: three arms, one branch.
+- X: four arms, one branch.
+- star: six arms, one branch.
+- H: two branches, four arms.
+- ring 3: a triangle of lines around an opening, three legs.
+- ring 4: a square of lines around an opening, four legs.
+
+    pip install compas compas_tna compas_skeleton compas_viewer
+    python 04_skeleton_topologies.py
+"""
+import math
+
+import numpy as np
+from compas.colors import Color
+from compas.geometry import Line
+from compas.geometry import Translation
+from compas_skeleton.datastructures import Skeleton
+from compas_tna.diagrams import ForceDiagram
+from compas_tna.diagrams import FormDiagram
+from compas_tna.equilibrium import horizontal_nodal
+from compas_tna.equilibrium import relax_boundary_openings
+from compas_tna.equilibrium import vertical_from_zmax
+
+SHOW = globals().get("SHOW", True)
+
+
+def polar(radius, angle):
+    return [radius * math.cos(math.radians(angle)), radius * math.sin(math.radians(angle)), 0]
+
+
+def ring(corners, legs):
+    """A closed loop of lines through the corners, and a leg from every corner outward, `legs` times as far out."""
+    loop = [Line(corners[i], corners[(i + 1) % len(corners)]) for i in range(len(corners))]
+    return loop + [Line(p, [legs * p[0], legs * p[1], 0]) for p in corners]
+
+
+# 1. the spine graphs, in metres
+centre = [0, 0, 0]
+graphs = {
+    "Y": [Line(centre, polar(6, a)) for a in (90, 210, 330)],
+    "X": [Line(centre, polar(6, a)) for a in (45, 135, 225, 315)],
+    "star": [Line(centre, polar(6, a)) for a in range(0, 360, 60)],
+    "H": [Line([-3, 0, 0], [3, 0, 0])] + [Line([3 * s, 0, 0], [6 * s, 4 * t, 0]) for s in (-1, 1) for t in (-1, 1)],
+    "ring 3": ring([polar(3.5, a) for a in (90, 210, 330)], 2.2),
+    "ring 4": ring([[-3, -3, 0], [3, -3, 0], [3, 3, 0], [-3, 3, 0]], 2),
+}
+
+
+def thrust_network(lines):
+    """compas_skeleton pattern of the graph, then TNA as in step 3. Returns the skeleton, form, force and scale."""
+    skeleton = Skeleton(lines)
+    skeleton.node_width = 0.9
+    skeleton.leaf_angle = 0
+    skeleton.density = 2
+    ends = [p for line in lines for p in (line.start, line.end)]
+    feet = [np.array(p[:2]) for p in ends if sum(np.allclose(p, q) for q in ends) == 1]  # the leaves of the graph
+    form = FormDiagram.from_mesh(skeleton.pattern)
+    for vertex in form.vertices():
+        form.vertex_attribute(vertex, "t", 0.16)
+    for vertex in form.vertices_on_boundary():
+        xy = np.array(form.vertex_coordinates(vertex)[:2])
+        if min(np.linalg.norm(foot - xy) for foot in feet) < 1.05:
+            form.vertex_attribute(vertex, "is_support", True)
+    form.update_boundaries()
+    relax_boundary_openings(form, list(form.vertices_where(is_support=True)))
+    force = ForceDiagram.from_formdiagram(form)
+    for edge in form.edges_where(_is_edge=True):
+        form.edge_attribute(edge, "lmin", 0.3 * form.edge_length(edge))
+    for _ in range(40):
+        horizontal_nodal(form, force, alpha=95, kmax=200)
+    form, scale = vertical_from_zmax(form, 2.2, density=15.0, kmax=300)
+    return skeleton, form, force, scale
+
+
+results = {name: thrust_network(lines) for name, lines in graphs.items()}
+for name, (skeleton, form, force, scale) in results.items():
+    edges = list(form.edges_where(_is_edge=True))
+    print(f"4. {name}: {len(graphs[name])} lines, {skeleton.pattern.number_of_faces()} quads, {len(list(form.vertices_where(is_support=True)))} supports, largest angle {max(form.edges_attribute('_a', keys=edges)):.2f} deg, force scale {scale:.2f}")
+
+# viewer: the six thrust networks on a grid, each above its spine graph, every edge coloured by its horizontal force
+# on one ramp for all six
+if SHOW:
+    from compas_viewer import Viewer
+
+    def ramp(i):
+        i = min(1.0, i)
+        return Color.from_i(i).darkened(30 * max(0.0, 1.0 - abs(i - 0.75) / 0.2))
+
+    forces = {}
+    for name, (skeleton, form, force, scale) in results.items():
+        forces[name] = [scale * force.edge_length(edge) for edge in force.ordered_edges(form)]
+    low = min(min(h) for h in forces.values())
+    high = np.percentile(np.hstack(list(forces.values())), 99)
+    print(f"horizontal forces from {low:.2f} kN (blue) to {high:.2f} kN (red, 99th percentile)")
+
+    viewer = Viewer()
+    viewer.config.renderer.show_grid = False
+    spacing, floor = 22.0, -1.0
+    for k, (name, (skeleton, form, force, scale)) in enumerate(results.items()):
+        move = Translation.from_vector([spacing * (k % 3), -spacing * (k // 3), 0])
+        group = viewer.scene.add_group(name=name)
+        for line in graphs[name]:
+            group.add(Line([*line.start[:2], floor], [*line.end[:2], floor]).transformed(move), linecolor=Color.black(), linewidth=3)
+        for edge, h in zip(form.edges_where(_is_edge=True), forces[name]):
+            group.add(Line(*form.edge_coordinates(edge)).transformed(move), linecolor=ramp((h - low) / (high - low)), linewidth=2)
+    viewer.renderer.camera.target = [spacing, -spacing / 2, 0]
+    viewer.renderer.camera.position = [spacing, -2.6 * spacing, 2.2 * spacing]
+    viewer.show()
