@@ -509,14 +509,14 @@ def gallery_vault(builder: str):
 
 def mortar_shell(surface_meshes, tiles, reach=0.09):
     """The mortar under a layer of tiles: the vault surface 3 mm under the tiles, split to 3 cm triangles, kept where it
-    lies within a joint of a tile or between tiles (open head joints on bent courses, wedges at an oculus) up to
-    ``reach`` from them; past the outline, where every tile lies on one side, it is dropped."""
+    lies within a joint of a tile or between two tiles, one on each side within ``reach`` (open head joints on bent
+    courses, wedges at an oculus); past the outline, where every tile lies on one side, it is dropped."""
     from compas.datastructures import Mesh
     from scipy.spatial import cKDTree
     from shapely.geometry import MultiPoint, Point
 
-    # tile bottoms sampled every centimetre, each sample knowing its tile
-    samples, owner = [], []
+    # tile bottoms sampled every centimetre and their outlines, each sample knowing its tile
+    samples, owner, rim, rim_owner = [], [], [], []
     for k, t in enumerate(tiles):
         V = np.asarray(t["verts"], dtype=float)
         c = V.mean(axis=0)
@@ -528,10 +528,16 @@ def mortar_shell(surface_meshes, tiles, reach=0.09):
         xy = xy[[hull.buffer(1e-4).contains(Point(q)) for q in xy]]
         xy = np.vstack([xy, np.asarray(hull.exterior.coords) if hull.geom_type == "Polygon" else xy[:0]])
         ez = ez * np.sign(ez[2] + 1e-12)
-        samples.append(c + float(((V - c) @ ez).min()) * ez + xy[:, :1] * ex + xy[:, 1:] * ey)
+        bottom = c + float(((V - c) @ ez).min()) * ez
+        samples.append(bottom + xy[:, :1] * ex + xy[:, 1:] * ey)
         owner.append(np.full(len(xy), k))
+        ring = hull.exterior if hull.geom_type == "Polygon" else hull
+        edge = np.array([ring.interpolate(s).coords[0] for s in np.arange(0.0, ring.length, 0.01)])
+        rim.append(bottom + edge[:, :1] * ex + edge[:, 1:] * ey)
+        rim_owner.append(np.full(len(edge), k))
     samples, owner = np.vstack(samples), np.concatenate(owner)
-    tree = cKDTree(samples)
+    rim, rim_owner = np.vstack(rim), np.concatenate(rim_owner)
+    tree, rim_tree = cKDTree(samples), cKDTree(rim)
 
     shell = []
     for md in surface_meshes:
@@ -551,19 +557,19 @@ def mortar_shell(surface_meshes, tiles, reach=0.09):
             np.add.at(vn, F[:, k], fn)
         vn /= np.linalg.norm(vn, axis=1, keepdims=True) + 1e-12
         vn *= np.sign(np.sum(vn[:, 2]) + 1e-12)
-        # keep a triangle within a joint of a tile, or with tiles around it on opposite sides within reach
+        # keep a triangle within a joint of a tile, or with another tile's outline on the far side within reach
         C = V[F].mean(axis=1)
         keep = np.zeros(len(F), dtype=bool)
         for lo in range(0, len(F), 20000):
-            dist, idx = tree.query(C[lo:lo + 20000], k=64, distance_upper_bound=reach)
+            Cc = C[lo:lo + 20000]
+            near = tree.query(Cc)[0] <= 0.5 * J + 0.006
+            dist, idx = rim_tree.query(Cc, k=128, distance_upper_bound=reach)
             found = np.isfinite(dist)
-            idx = np.minimum(idx, len(samples) - 1)
-            d = np.where(found[..., None], samples[idx] - C[lo:lo + 20000, None, :], 0.0)
-            u = d / (np.linalg.norm(d, axis=2, keepdims=True) + 1e-12)
-            resultant = np.linalg.norm(u.sum(axis=1), axis=1) / np.maximum(found.sum(axis=1), 1)
-            own = np.where(found, owner[idx], -1)
-            two_tiles = (own.max(axis=1) != np.where(found, own, own.max(axis=1, keepdims=True)).min(axis=1))
-            keep[lo:lo + 20000] = (dist[:, 0] <= 0.5 * J + 0.006) | (two_tiles & (resultant < 0.5))
+            idx = np.minimum(idx, len(rim) - 1)
+            d = rim[idx] - Cc[:, None, :]
+            facing = np.sum(d * d[:, :1, :], axis=2) < 0.0
+            other = rim_owner[idx] != rim_owner[idx[:, :1]]
+            keep[lo:lo + 20000] = near | (found[:, 0] & np.any(found & other & facing, axis=1))
         if keep.any():
             used, Fk = np.unique(F[keep], return_inverse=True)
             shell.append(Mesh.from_vertices_and_faces((V[used] - 0.003 * vn[used]).tolist(), Fk.reshape(-1, 3).tolist()))

@@ -215,6 +215,97 @@ def _flat_trim(surf, outer_uv, holes_uv, h):
                 tree=cKDTree(np.vstack([lp[1] for lp in loops])), grid_uv=grid_uv, grid=cKDTree(grid), lo=lo, hi=hi)
 
 
+def _trim_uv(trim, pts):
+    """Points near a trim's offset surface carried onto it: their uv, and the surface's tangents (d/du, d/dv) there."""
+    surf, h = trim["surf"], trim["h"]
+    uv = trim["grid_uv"][trim["grid"].query(pts)[1]].copy()
+    eps = 1e-6
+    for _ in range(6):
+        S = np.asarray(surf.eval_offset_points(np.ascontiguousarray(uv), h))
+        Su = (np.asarray(surf.eval_offset_points(np.ascontiguousarray(uv + [eps, 0.0]), h)) - S) / eps
+        Sv = (np.asarray(surf.eval_offset_points(np.ascontiguousarray(uv + [0.0, eps]), h)) - S) / eps
+        Jm = np.stack([Su, Sv], axis=2)
+        A = np.einsum("nki,nkj->nij", Jm, Jm) + 1e-12 * np.eye(2)
+        uv = np.clip(uv + np.linalg.solve(A, np.einsum("nki,nk->ni", Jm, pts - S)[..., None])[..., 0], trim["lo"], trim["hi"] - eps)
+    return uv, Su, Sv
+
+
+def _lift_clear(tile, below):
+    """A tile lifted along its normal, 2 mm at a time, until it keeps half a bed from the solids of the layer below."""
+    if not below:
+        return
+    corners = np.array([[x, y, z] for x in (-0.5, 0.5) for y in (-0.5, 0.5) for z in (0.0, 1.0)])
+    near = [np.ascontiguousarray(np.asarray(sd["verts"], dtype=np.float64)) for sd in below
+            if np.linalg.norm(np.asarray(sd["verts"]).mean(axis=0) - tile.centre) < 0.4]
+    for _ in range(50):
+        box = tile.centre + (tile.lift + corners[:, 2:] * tile.thickness) * tile.ez + corners[:, :1] * tile.length * tile.ex + corners[:, 1:2] * tile.width * tile.ey
+        if all(_mada_cpp.gjk_distance_3d(np.ascontiguousarray(box), low) >= 0.5 * FLAT_BED for low in near):
+            return
+        tile.lift += 0.002
+
+
+def _flat_fill_gaps(surf, trim, solids, planes, lid, plan=None, below=()):
+    """Cut tiles in every gap a layer leaves inside its trim that is wider than 2 cm (the wedges of a ring at an oculus,
+    the open end of a twisted course): a whole tile laid at the gap's most inside point, along the nearest tile, cut a
+    joint off the tiles around and at the trim, then the next, until the gap is closed; a piece that would come
+    within half a joint of a tile is left out, and one over a layer below is lifted clear of it."""
+    from shapely.geometry import MultiPoint, Polygon
+    from shapely.ops import polylabel, unary_union
+    from stereotomy.flat_tiles import Tile
+
+    verts = [np.ascontiguousarray(np.asarray(sd["verts"], dtype=np.float64)) for sd in solids]
+    mids = np.array([v.mean(axis=0) for v in verts])
+    axes = [np.linalg.svd(v - v.mean(axis=0))[2] for v in verts]
+    uv_mid, Su, Sv = _trim_uv(trim, mids)
+    scale = float(np.median(np.sqrt(0.5 * (np.sum(Su * Su, axis=1) + np.sum(Sv * Sv, axis=1)))))
+
+    def footprint(V):
+        # a piece's outline in uv, grown by half a joint and a millimetre
+        return MultiPoint(_trim_uv(trim, V)[0]).convex_hull.buffer((0.5 * FLAT_J + 0.001) / scale)
+
+    gaps = trim["poly_uv"].difference(unary_union([footprint(V) for V in verts]))
+    gaps = [g for g in getattr(gaps, "geoms", [gaps]) if not g.buffer(-0.01 / scale).is_empty]
+    filled = []
+    for gap in gaps:
+        for _ in range(40):
+            part = gap.buffer(-0.5 * FLAT_J / scale)
+            if part.is_empty or part.buffer(-0.01 / scale).is_empty:
+                break
+            part = max(getattr(part, "geoms", [part]), key=lambda g: g.area)
+            p_uv = np.array(polylabel(part, tolerance=0.002 / scale).coords[0])
+            # a whole tile at that point, flat on the surface, along the nearest laid tile
+            c = np.asarray(surf.eval_offset_points(np.ascontiguousarray([p_uv]), float(_flat_h(lid))))[0]
+            n = np.asarray(surf.eval_offset_normals(np.ascontiguousarray([p_uv]), float(_flat_h(lid))))[0]
+            n *= np.sign(n[2] + 1e-12) if abs(n[2]) > 1e-9 else 1.0
+            ex = axes[int(cKDTree(mids).query(c)[1])][0]
+            ex = ex - (ex @ n) * n
+            ex /= np.linalg.norm(ex)
+            tile = Tile(c, ex, np.cross(n, ex), n, FLAT_L, FLAT_W, FLAT_T, "F", -1, lid)
+            _lift_clear(tile, below)
+            # cut to the gap, a joint off the tiles around; where the flat piece still comes too close, a joint more
+            placed = []
+            for extra in (0.0, 0.5, 1.0, 2.0):
+                region = gap.buffer(-(0.5 + extra) * FLAT_J / scale)
+                region = [g for g in getattr(region, "geoms", [region]) if g.intersects(part.buffer(1e-9))]
+                if not region:
+                    break
+                region = max(region, key=lambda g: g.area)
+                trim_gap = _flat_trim(surf, np.asarray(region.exterior.coords[:-1]), [np.asarray(r.coords[:-1]) for r in region.interiors], trim["h"])
+                pieces = [np.ascontiguousarray(np.asarray(sd["verts"], dtype=np.float64)) for sd in _flat_solids([tile], trim_gap, planes, lid, plan)]
+                near = [W for W in verts if np.linalg.norm(W.mean(axis=0) - c) < FLAT_L + 0.2]
+                if pieces and all(_mada_cpp.gjk_distance_3d(V, W) >= 0.5 * FLAT_J for V in pieces for W in near):
+                    placed = _flat_solids([tile], trim_gap, planes, lid, plan)
+                    break
+            for sd in placed:
+                sd["is_cut"] = True
+                filled.append(sd)
+                verts.append(np.ascontiguousarray(np.asarray(sd["verts"], dtype=np.float64)))
+            gap = gap.difference(footprint(verts[-1]) if placed else part.buffer(0.01 / scale))
+            if gap.is_empty:
+                break
+    return filled
+
+
 def _flat_solids(tiles, trim, planes, lid, plan=None, near=0.35):
     """Every tile cut at the trim outline (none: only the plan and the planes) and the planes, one solid per kept piece. The outline is carried into the
     tile's plane along its normal: exactly for the trim points within ``near`` of the tile, by the surface's tangent
@@ -227,23 +318,14 @@ def _flat_solids(tiles, trim, planes, lid, plan=None, near=0.35):
     if trim is None:
         out = []
         for tile in tiles:
-            solids, was_cut = cut_solids(tile, plan, planes)
+            solids, was_cut = cut_solids(tile, plan, list(planes) + getattr(tile, "cuts", []))
             out += [dict(verts=np.asarray(sd["vertices"]), faces=sd["faces"], is_cut=bool(was_cut), course=int(tile.course), layer=int(lid)) for sd in solids]
         return out
     surf, h = trim["surf"], trim["h"]
     mids = np.array([t.centre + (t.lift + 0.5 * t.thickness) * t.ez for t in tiles])
 
     # each tile's middle point on the offset surface: its uv and the surface's tangents there
-    uv = trim["grid_uv"][trim["grid"].query(mids)[1]].copy()
-    eps = 1e-6
-    for _ in range(6):
-        S = np.asarray(surf.eval_offset_points(np.ascontiguousarray(uv), h))
-        Su = (np.asarray(surf.eval_offset_points(np.ascontiguousarray(uv + [eps, 0.0]), h)) - S) / eps
-        Sv = (np.asarray(surf.eval_offset_points(np.ascontiguousarray(uv + [0.0, eps]), h)) - S) / eps
-        Jm = np.stack([Su, Sv], axis=2)
-        r = mids - S
-        A = np.einsum("nki,nkj->nij", Jm, Jm) + 1e-12 * np.eye(2)
-        uv = np.clip(uv + np.linalg.solve(A, np.einsum("nki,nk->ni", Jm, r)[..., None])[..., 0], trim["lo"], trim["hi"] - eps)
+    uv, Su, Sv = _trim_uv(trim, mids)
 
     dist = trim["tree"].query(mids)[0]
     out = []
@@ -262,7 +344,7 @@ def _flat_solids(tiles, trim, planes, lid, plan=None, near=0.35):
                 xy[close] = np.column_stack([d[close] @ tile.ex, d[close] @ tile.ey])
                 rings.append(xy)
             local = Polygon(rings[0], rings[1:]).buffer(0)
-        solids, was_cut = cut_solids(tile, plan, planes, local=local)
+        solids, was_cut = cut_solids(tile, plan, list(planes) + getattr(tile, "cuts", []), local=local)
         for sd in solids:
             out.append(dict(verts=np.asarray(sd["vertices"]), faces=sd["faces"], is_cut=bool(was_cut), course=int(tile.course), layer=int(lid)))
     return out
@@ -333,6 +415,8 @@ def _flat_course_layer(surf, UV, F, phi, trim, planes, lid, shift=0.0, plan=None
             return P, sag, shapely.contains_xy(trim["poly_uv"].buffer(0.02), uv[:, 0], uv[:, 1])
 
         k0 = max(0, int(np.floor(phi.min() / pitch)))
+        while not traced((k0 + 0.5 + off) * pitch) and (k0 + 0.5 + off) * pitch < phi.max():
+            k0 += 1
         l0 = (k0 + 0.5 + off) * pitch
         courses = [(k0, br) for br in traced(l0)]
         for d in (1, -1):
@@ -359,20 +443,62 @@ def _flat_course_layer(surf, UV, F, phi, trim, planes, lid, shift=0.0, plan=None
                 prev, prev_sag, _ = dense(branches)
     anchor = V.mean(axis=0) if trim is None else np.asarray(surf.eval_offset_points(np.asarray([trim["poly_uv"].representative_point().coords[0]]), float(h)))[0]
     tiles = along_courses(courses, lambda c: N[tree.query(c)[1]], FLAT_L, FLAT_W, FLAT_J, FLAT_T, anchor, shift=shift + 0.5 * off, layer=lid)
-    if below:
-        # each tile lifted along its normal, 2 mm at a time, until it keeps half a bed from the layer below
-        low = [np.ascontiguousarray(np.asarray(sd["verts"], dtype=np.float64)) for sd in below]
-        low_tree = cKDTree(np.array([v.mean(axis=0) for v in low]))
-        corners = np.array([[x, y, z] for x in (-0.5, 0.5) for y in (-0.5, 0.5) for z in (0.0, 1.0)])
-        for tile in tiles:
-            near = low_tree.query_ball_point(tile.centre, 0.4)
-            for _ in range(50):
-                box = tile.centre + (tile.lift + corners[:, 2:] * FLAT_T) * tile.ez + corners[:, :1] * FLAT_L * tile.ex + corners[:, 1:2] * FLAT_W * tile.ey
-                box = np.ascontiguousarray(box)
-                if all(_mada_cpp.gjk_distance_3d(box, low[j]) >= 0.5 * FLAT_BED for j in near):
-                    break
-                tile.lift += 0.002
-    return _flat_solids(tiles, trim, planes, lid, plan)
+
+    # closers: where a bent course opens a head joint wider than three joints and 2 cm, a tile laid across it and cut
+    # square a joint off the two tiles' ends fills it, a flat piece of a whole tile
+    from dataclasses import replace
+
+    def course_frame(t):
+        # the direction a tile runs along its course, its half extent along it and across it (a header course, kind D, is turned)
+        return (t.ey, 0.5 * t.width, 0.5 * t.length) if t.kind == "D" else (t.ex, 0.5 * t.length, 0.5 * t.width)
+
+    centres = np.array([t.centre for t in tiles])
+    closers = []
+    for a, ta in enumerate(tiles):
+        da, half_a, side_a = course_frame(ta)
+        best, tb = None, None
+        for b in cKDTree(centres).query_ball_point(ta.centre, FLAT_L + 0.2):
+            t = tiles[b]
+            if b == a or t.course != ta.course or t.kind != ta.kind or abs(float(course_frame(t)[0] @ da)) < 0.8 or t.length != ta.length:
+                continue
+            ahead = float((t.centre - ta.centre) @ da)
+            if ahead > 0.0 and abs(float((t.centre - ta.centre) @ np.cross(ta.ez, da))) < side_a and (best is None or ahead < best):
+                best, tb = ahead, t
+        if tb is None:
+            continue
+        db, half_b, side_b = course_frame(tb)
+        db = db * np.sign(float(db @ da))
+        sa, sb = np.cross(ta.ez, da), np.cross(tb.ez, db)
+        end_a = ta.centre + half_a * da
+        start_b = tb.centre - half_b * db
+        gaps = [float(np.linalg.norm((start_b + s * side_b * sb) - (end_a + s * side_a * sa))) for s in (-1.0, 1.0)]
+        if max(gaps) < 3.0 * FLAT_J + 0.02:
+            continue
+        ez = ta.ez + tb.ez
+        ez /= np.linalg.norm(ez)
+        ex = start_b - end_a
+        ex -= (ex @ ez) * ez
+        ex /= np.linalg.norm(ex)
+        closer = replace(ta, centre=0.5 * (end_a + start_b), ex=ex, ey=np.cross(ez, ex), ez=ez, kind="C", lift=0.5 * (ta.lift + tb.lift))
+        # cut a joint off both ends, and inside both tiles' courses
+        closer.cuts = [(end_a + FLAT_J * da, -da), (start_b - FLAT_J * db, db)]
+        closer.cuts += [(t.centre + s * side * sd, s * sd) for t, side, sd in ((ta, side_a, sa), (tb, side_b, sb)) for s in (-1.0, 1.0)]
+        closers.append(closer)
+    tiles += closers
+    for tile in tiles:
+        _lift_clear(tile, below)
+    solids = _flat_solids([t for t in tiles if t.kind != "C"], trim, planes, lid, plan)
+    # a closer piece that comes within half a joint of another tile (a tight course bending away) is left out
+    kept = [np.ascontiguousarray(np.asarray(sd["verts"], dtype=np.float64)) for sd in solids]
+    for sd in _flat_solids([t for t in tiles if t.kind == "C"], trim, planes, lid, plan):
+        V = np.ascontiguousarray(np.asarray(sd["verts"], dtype=np.float64))
+        c = V.mean(axis=0)
+        if all(_mada_cpp.gjk_distance_3d(V, W) >= 0.5 * FLAT_J for W in kept if np.linalg.norm(W.mean(axis=0) - c) < 0.5):
+            solids.append(sd)
+            kept.append(V)
+    if trim is not None:
+        solids += _flat_fill_gaps(surf, trim, solids, planes, lid, plan, below)
+    return solids
 
 
 def _flat_spine_layer(surf, spine_uv, trim, planes, lid, shift=0.0, plan=None, header=False):
@@ -396,7 +522,7 @@ def _flat_patch_layers(surf, outer_uv, holes_uv, source_fn, clip_planes, n_layer
     """A trimmed patch tiled in n_layers of flat tiles: the course field is solved on the patch and on the patch grown
     ``grow`` m past its outer trim (its sources must lie on the patch), the courses laid over the grown patch and every tile cut
     at the trim outline (square through its thickness) and the clip planes. Layer 2 is laid half a course and half a tile across layer 1."""
-    from shapely.geometry import Polygon, box
+    from shapely.geometry import LinearRing, Point, Polygon, box
 
     outer_uv = np.ascontiguousarray(outer_uv, dtype=np.float64)
     holes_uv = [np.ascontiguousarray(hh, dtype=np.float64) for hh in holes_uv]
@@ -412,7 +538,20 @@ def _flat_patch_layers(surf, outer_uv, holes_uv, source_fn, clip_planes, n_layer
     grown = Polygon(outer_uv).buffer(grow / scale, join_style=2).intersection(knots)
     if grown.geom_type != "Polygon":
         grown = max(grown.geoms, key=lambda g: g.area)
-    mdx = _mada_cpp.mesh_nurbs_uv_cgal(surf, np.asarray(grown.exterior.coords[:-1]), holes_uv, 0.0, float(h_uv), float(h_edge_uv))
+    # the holes shrunk by as much, so the courses also run on past an oculus and are cut at it; a hole whose rim
+    # holds the field's sources (a funnel, a ring from its oculus) keeps its rim
+    phi0 = np.asarray(field.phi, dtype=np.float64)
+    holes_x = []
+    for hh in holes_uv:
+        rim = LinearRing(hh)
+        on_rim = np.array([rim.distance(Point(uv)) < 1e-7 for uv in UV0])
+        shrunk = Polygon(hh).buffer(-grow / scale, join_style=2)
+        if on_rim.any() and phi0[on_rim].min() <= phi0.min() + 1e-9:
+            holes_x.append(hh)
+        elif not shrunk.is_empty and shrunk.geom_type == "Polygon":
+            ring = np.asarray(shrunk.exterior.coords[:-1])
+            holes_x.append(np.ascontiguousarray(ring if Polygon(ring).exterior.is_ccw == Polygon(hh).exterior.is_ccw else ring[::-1]))
+    mdx = _mada_cpp.mesh_nurbs_uv_cgal(surf, np.asarray(grown.exterior.coords[:-1]), holes_x, 0.0, float(h_uv), float(h_edge_uv))
     UVx, Fx = np.asarray(mdx.UV), np.asarray(mdx.F, dtype=np.int32)
 
     # the field solved again on the grown patch: its sources are on the patch, so the courses run on past the trim
@@ -1105,7 +1244,7 @@ def build_funicular_pavilion():
         )
 
     planes = np.array([[0.0, 0.0, 1.0, 0.0]])
-    out = _flat_patch_layers(surf, outer_uv, [hole_uv], src_fn, planes, h_uv=0.028, h_edge_uv=0.018)
+    out = _flat_patch_layers(surf, outer_uv, [hole_uv], src_fn, planes, h_uv=0.028, h_edge_uv=0.018, even=True)
     return _pack_vault_result(
         "09_funicular_pavilion",
         "Free-Form 3-Leg Funicular Pavilion (Map13 Brick-topia 2013)",
@@ -1271,8 +1410,9 @@ def build_herringbone_dome():
     floor = np.array([[0.0, 0.0, 1.0, 0.0]])
     planes = _flat_planes(floor)
     band = FLAT_W + FLAT_J
-    # the collar is a tight ring, so it is laid in headers (a tile length wide) and the gores start a joint past it
-    r_in, r_out = r_from_rim(band), r_from_oculus(FLAT_L + FLAT_J)
+    # the collar is a tight ring, so it is laid in headers (a tile length wide); its flat tiles stand a joint proud of the
+    # ring at their corners, so the gores start two joints past it
+    r_in, r_out = r_from_rim(band), r_from_oculus(FLAT_L + 2.0 * FLAT_J)
     field_ring = Point(0.0, 0.0).buffer(r_in, 256).difference(Point(0.0, 0.0).buffer(r_out, 256))
     UVf, Ff = np.asarray(md_full.UV), np.asarray(md_full.F, dtype=np.int32)
     Vf = np.asarray(md_full.V)
