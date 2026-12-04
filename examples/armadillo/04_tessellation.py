@@ -103,6 +103,7 @@ LINES = os.path.join(HERE, "..", "..", "data", "templates", "armadillo", "armadi
 PATCHES = os.path.join(HERE, "..", "..", "data", "templates", "armadillo", "armadillo_course_patches.json")  # FIELD = "patches"
 KNOTS = 1.5                                           # m, FIELD = "patches": every course line is smoothed on the surface into a cubic spline with a knot this often
 SNAP = 0.15                                           # m, FIELD = "patches": a line that ends this close to a course line ends on it
+RIM_STEP = 0.12                                       # m, the tiles keep a point this often along the edge of the vault
 JOINTS = True                                         # False: the course lines alone, without the head joints (the course stripes)
 REACH = 0.25                                          # m, a drawn line that ends free is carried on this far, across the edge
 GUIDES = os.path.join(HERE, "..", "..", "data", "templates", "armadillo", "armadillo_guide_curves.json")  # FIELD = "guides"
@@ -880,6 +881,54 @@ for b in range(len(used)):
     polygons.append(X[ring])
 print(f"   {split} voussoirs with more than one outline (a hole or two parts)")
 
+# the tiles as one polygon mesh, as the stone pattern of the vault: a face per voussoir, its corners the points where
+# three voussoirs meet (at a T-junction too, so the face along the through line has that point as well and the
+# neighbours share every edge) or where a joint meets the edge of the surface; along the edge of the surface a point
+# every RIM_STEP keeps it curved
+degree = np.array([len(n) for n in links])
+corners = degree >= 3
+rim_next = {}
+for i, j in boundary:
+    if on_rim[i] and on_rim[j] and len(edge_triangles[(min(i, j), max(i, j))]) == 1:
+        rim_next.setdefault(i, []).append(j)
+        rim_next.setdefault(j, []).append(i)
+seen = set()
+for start in rim_next:                                 # along each loop of the edge: a point every RIM_STEP, so it stays curved
+    if start in seen:
+        continue
+    loop, i, before = [], start, None
+    while i not in seen:
+        seen.add(i)
+        loop.append(i)
+        i, before = next((j for j in rim_next[i] if j != before), rim_next[i][0]), i
+    run = 0.0
+    for a_, b_ in zip(loop, loop[1:] + loop[:1]):
+        run = 0.0 if corners[a_] else run + np.linalg.norm(X[b_] - X[a_])
+        if run > RIM_STEP:
+            corners[b_], run = True, 0.0
+faces = []
+for b in range(len(used)):
+    nxt, seen, rings = next_of[b], set(), []
+    for start in nxt:
+        ring, i = [], start
+        while i not in seen and i in nxt:
+            seen.add(i)
+            ring.append(i)
+            i = nxt[i]
+        if ring:
+            rings.append(ring)
+    ring = max(rings, key=len)
+    face = [i for i in ring if corners[i]]
+    faces.append(face if len(face) >= 3 else ring[:: max(1, len(ring) // 6)])
+keys = {v: k for k, v in enumerate(sorted({i for face in faces for i in face}))}
+tiles = Mesh.from_vertices_and_faces(X[sorted(keys)].tolist(), [[keys[i] for i in face] for face in faces])
+shared = {}
+for face in tiles.faces():
+    for u_, w_ in tiles.face_halfedges(face):
+        shared[frozenset((u_, w_))] = shared.get(frozenset((u_, w_)), 0) + 1
+print(f"   tiles: one mesh of {tiles.number_of_faces()} faces and {tiles.number_of_vertices()} vertices, {sum(c == 2 for c in shared.values())} "
+      f"edges shared by two tiles, {sum(c == 1 for c in shared.values())} on the edge of the vault, {sum(c > 2 for c in shared.values())} by more")
+
 # 10. the voussoirs as solids: the outline offset along the surface normal by half the thickness of the stones as built
 tree = cKDTree(V)
 blocks, tops, mass = [], [], []
@@ -995,13 +1044,13 @@ if SHOW:
 
     box = form.aabb()
     step = box.xsize + 2.0
-    to_left = [Translation.from_vector([-i * step, 0.0, 0.0]) for i in range(3)]
+    to_left = [Translation.from_vector([-i * step, 0.0, 0.0]) for i in range(4)]
     viewer = Viewer()
     viewer.config.renderer.show_grid = False
-    middle = [box.xmin + box.xsize / 2 - step, box.ymin + box.ysize / 2, 0.0]
+    middle = [box.xmin + box.xsize / 2 - 1.5 * step, box.ymin + box.ysize / 2, 0.0]
     viewer.renderer.camera.target = middle
     viewer.renderer.camera.fov = 8.0                  # nearly parallel projection, like the figures
-    viewer.renderer.camera.position = [middle[0], middle[1] + 0.01, 0.85 * step / np.tan(np.radians(4.0))]
+    viewer.renderer.camera.position = [middle[0], middle[1] + 0.01, 1.1 * step / np.tan(np.radians(4.0))]
 
     surface = Mesh.from_vertices_and_faces(V.tolist(), F.tolist())
     group = viewer.scene.add_group(name="course stripes")
@@ -1029,11 +1078,13 @@ if SHOW:
         group.add(block.transformed(to_left[1]), facecolor=light if k % 2 or FIELD in ("built", "lines", "patches") else dark, show_lines=False)
     for top in tops:
         group.add(Polyline(top.tolist()).transformed(to_left[1]), linecolor=Color.black(), linewidth=1.5)
+    group = viewer.scene.add_group(name="tiles, one mesh")
+    group.add(tiles.transformed(to_left[3]), facecolor=Color.grey().lightened(80), linecolor=Color.black(), linewidth=1.5)
     group = viewer.scene.add_group(name="stones as built")
     for s_ in stones:
         group.add(s_.transformed(to_left[2]), facecolor=Color.grey().lightened(55), linecolor=Color.black(), linewidth=1.5)
 
     tags = viewer.scene.add_group(name="labels")
-    for i, text in enumerate([f"{courses_drawn} drawn course lines" if FIELD == "lines" else f"{len(given_lines)} lines given, {courses_drawn - len(given_lines)} generated" if FIELD == "patches" else f"{K + 1} courses", f"{len(blocks)} voussoirs", f"{len(stones)} stones as built"]):
+    for i, text in enumerate([f"{courses_drawn} drawn course lines" if FIELD == "lines" else f"{len(given_lines)} lines given, {courses_drawn - len(given_lines)} generated" if FIELD == "patches" else f"{K + 1} courses", f"{len(blocks)} voussoirs", f"{len(stones)} stones as built", f"{tiles.number_of_faces()} tiles, one mesh"]):
         tags.add(Tag(text, [box.xmin + box.xsize / 2 - i * step + 1.0, box.ymax + 1.2, 0.0]))
     viewer.show()
