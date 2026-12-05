@@ -30,7 +30,8 @@ Tiling 2, uniform planar blocks (the dual cells of RhinoVAULT's Materialization 
    joint toward the hexagon edge CELL / sqrt(3), a small cell toward a bigger neighbour, and an edge agent midway
    between its two nearest inner agents (STAGGER: edge blocks become pentagons, not rectangles); SEEDS picks, per vault,
    the random start with the fewest pentagons and heptagons;
-4. the cells clipped to the outline and lifted onto the surface; joints still shorter than COLLAPSE close;
+4. the cells clipped to the outline; a block smaller than MERGE of a hexagon or thinner than THIN joins the
+   neighbour that gives the most compact block; lifted onto the surface; joints still shorter than COLLAPSE close;
 5. planar blocks: top and bottom = the cell's average plane offset by half of THICK; every joint one plane through
    the joint edge containing the mean of the two cells' normals (shared by both blocks); along the outline one
    plane per run; corners where the side planes meet the top and the bottom plane.
@@ -72,6 +73,8 @@ COLLAPSE = 0.12                                       # m, joints still shorter 
 TURN = 25.0                                           # degrees, outline turn that starts a new block side
 CORNER = 110.0                                        # degrees, interior angle below which the outline has a corner
 TIP = 50.0                                            # degrees, corners sharper than this are chamfered
+THIN = 0.5                                            # blocks less compact than this join a neighbour
+MERGE = 0.55                                          # blocks smaller than this share of a hexagon join a neighbour
 STAGGER = 8.0                                         # weight of the stagger behaviour of the edge agents
 CHAMFER = 0.15                                        # m, chamfer distance from a sharp tip
 SEEDS = {"creases": 0, "drop-downs": 0, "lips": 0, "calgary": 1}  # random start per vault
@@ -882,7 +885,7 @@ def uniform_blocks(X, faces, supports, thick, h, depth, seed, levels):
                 outline = max(outline.geoms, key=lambda g: g.area)
     corner_agents = []
     for ang, i, p, bis, k in corners:
-        r = min(depth / 2 / np.sin(np.radians(ang) / 2), 0.8 * h)
+        r = min(depth / 2 / np.sin(np.radians(ang) / 2), 0.5 * h)
         if ang < TIP:
             r = max(r, CHAMFER + depth / 4)
         q = p + r * k * bis
@@ -927,7 +930,7 @@ def uniform_blocks(X, faces, supports, thick, h, depth, seed, levels):
         q = place(row)[0]
         row[4] = t
         if outline.contains(Point(q)) and all(np.linalg.norm(q - e) * scale(q)[0] > 0.6 * h for e in edge) \
-                and all(np.linalg.norm(q - e) * scale(q)[0] > 0.75 * h for e in corner_agents):
+                and all(np.linalg.norm(q - e) * scale(q)[0] > 0.6 * h for e in corner_agents):
             edge.append(q)
             kept.append(row)
     rows, edge = kept + [None] * len(corner_agents), np.array(edge + corner_agents)
@@ -1082,20 +1085,34 @@ def uniform_blocks(X, faces, supports, thick, h, depth, seed, levels):
                 new[i] = p + move
         seeds = new
 
-    # 5. final cells; a clipped piece smaller than 30 % of the median cell joins the neighbour it shares most with
-    cs = [c for c in cells(seeds) if c is not None and c.area > 1e-6]
-    median = np.median([c.area for c in cs])
-    cs.sort(key=lambda c: c.area)
-    final = list(cs)
-    for c in cs:
-        if c.area > 0.3 * median or c not in final:
-            continue
-        best = max((g for g in final if g is not c), key=lambda g: c.buffer(1e-4).intersection(g).area)
-        u = unary_union([best.buffer(1e-4), c.buffer(1e-4)]).buffer(-1e-4)
-        if u.geom_type == "Polygon":
-            final.remove(best)
-            final.remove(c)
-            final.append(u)
+    # 5. final cells; a cell smaller than MERGE of the hexagon area (3D), or thin (compactness 4 pi A / P^2 below
+    #    THIN, in the map, which keeps shapes), joins the neighbour that gives the most compact block, as long as
+    #    the two stay one block of normal size (exact union, the shared Voronoi vertices stay)
+    final = [c for c in cells(seeds) if c is not None and c.area > 1e-6]
+    target = 0.866 * h * h
+
+    def compact(c):
+        return 4 * np.pi * c.area / c.length ** 2
+
+    merged = True
+    while merged:
+        merged = False
+        A3 = [area3_of(c) for c in final]
+        bad = [i for i in np.argsort(A3) if A3[i] < MERGE * target or compact(final[i]) < THIN]
+        for i in bad:
+            c = final[i]
+            options = []
+            for j, g in enumerate(final):
+                if j == i or A3[i] + A3[j] > 1.6 * target or c.boundary.intersection(g.boundary).length <= 0:
+                    continue
+                u = unary_union([g, c])
+                if u.geom_type == "Polygon" and not u.interiors:
+                    options.append((compact(u), j, u))
+            if options:
+                _, j, u = max(options, key=lambda o: o[0])
+                final = [g for k, g in enumerate(final) if k not in (i, j)] + [u]
+                merged = True
+                break
     return V, planar_blocks(final, lift, thick)
 
 
