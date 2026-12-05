@@ -12,6 +12,7 @@ python 01_tna_form_finding.py        # the Striatus deck's thrust network and it
 python 02_blocks.py                  # the deck and balustrade blocks rebuilt from the thrust network
 python 03_skeleton.py                # the form diagram from a spine graph with compas_skeleton
 python 04_skeleton_topologies.py     # six other spine graphs through the same skeleton and TNA pipeline
+python 05_skeleton_bridges.py        # the six bridges cut into deck and balustrade blocks, as Striatus
 ```
 
 | example | takes | leaves | what it shows |
@@ -20,6 +21,7 @@ python 04_skeleton_topologies.py     # six other spine graphs through the same s
 | `02_blocks.py` | step 1's `form`, `data["blocks"]`, `data["depth"]`, `data["balustrades"]` | 16 deck and 37 balustrade block meshes (53 printed blocks) | the 16 deck blocks cut from the thrust network as in Bhooshan et al. 2022: each a patch of 64 faces, thickened by the deck's depth along the surface normals, joints along the normals (not planarised). The 37 printed balustrade blocks, staggered against the deck blocks, lofted through their cross sections as built and carried onto the thrust network by the rigid motion of the deck around each section, so their end joints stay planar. Shown: the same blocks cut from the deck as built above, the blocks from the thrust network below with the network coloured by force |
 | `03_skeleton.py` | the spine graph (3 branch nodes, 5 feet) | `skeleton`, `form`, `force` | the form diagram designed from scratch with compas_skeleton: lines → SkeletonGraph loops offset by `node_width` → SkeletonMesh of 14 quads → creased subdivision (`density` 2) → 224-quad form diagram; supports at the feet, free edges relaxed, dual force diagram, vertical equilibrium for the 2.2 m rise as built (0.18 m RMS from the deck as built). Shown: spine graph (black) and coarse mesh (grey) under the form diagram, thrust network, force diagram |
 | `04_skeleton_topologies.py` | six spine graphs in code | six thrust networks | step 3's pipeline (compas_skeleton pattern, supports at the leaves, relaxed free edges, `horizontal_nodal`, `vertical_from_zmax` for a 2.2 m rise) on other topologies: Y, X and a six-armed star around one branch, an H with two branches, and rings of three and four lines around an opening. Shown: the six networks on a grid above their spine graphs, every edge coloured by its horizontal force on one ramp |
+| `05_skeleton_bridges.py` | step 4's six thrust networks | deck and balustrade block meshes per bridge | Striatus's stereotomy on each network: one block around every branch node (its fan of faces and two rings), rows of faces across the walkway towards the feet, thickened 0.16 m along the normals; a balustrade on every free edge, its cross section in the deck's frame at every edge node, cut every 4 edges and shifted by 2 so its joints are staggered. Shown: the six bridges in grey with their joints outlined |
 
 ## The data
 
