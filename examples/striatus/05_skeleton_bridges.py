@@ -474,6 +474,8 @@ def materialise(skeleton, form, lines):
         "balustrades": [block for walls, _ in edges for block in walls],
         "shoes": [shoe for _, shoes in edges for shoe in shoes],
         "ties": [Line([scale * x for x in line.start[:2]] + [0.0], [scale * x for x in line.end[:2]] + [0.0]) for line in lines],
+        "surface": mesh,
+        "spine": [Line([scale * x for x in line.start[:2]] + [0.0], [scale * x for x in line.end[:2]] + [0.0]) for line in lines],
     }
 
 
@@ -488,8 +490,8 @@ def show(bridges, spacing=22.0, columns=3, view=None):
     for k, (name, parts) in enumerate(bridges.items()):
         move = Translation.from_vector([spacing * (k % columns), -spacing * (k // columns), 0])
         group = viewer.scene.add_group(name=name)
-        for key, shade in (("deck", 70), ("balustrades", 45), ("shoes", 15)):
-            for block in parts[key]:
+        for key, shade in (("deck", 70), ("steps", 80), ("balustrades", 45), ("shoes", 15)):
+            for block in parts.get(key, []):
                 group.add(block.transformed(move), facecolor=Color.grey().lightened(shade), show_lines=False)
                 for edge in block.edges():
                     faces = block.edge_faces(edge)
@@ -509,6 +511,6 @@ bridges = {name: materialise(skeleton, form, graphs[name]) for name, (skeleton, 
 for name, parts in bridges.items():
     print(f"5. {name}: {len(parts['deck'])} deck blocks, {len(parts['balustrades'])} balustrade blocks")
 
-# viewer: the six bridges on the grid of step 4
+# viewer: the nine bridges on the grid of step 4
 if SHOW_BRIDGES:
     show(bridges)
