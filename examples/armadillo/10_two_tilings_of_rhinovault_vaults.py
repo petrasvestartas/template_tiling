@@ -23,7 +23,7 @@ Tiling 2, uniform planar blocks (the dual cells of RhinoVAULT's Materialization 
    area (the drop-downs vault folds over itself in plan, so the plan cannot be used);
 2. agents: one row along every boundary piece, every CELL along it, half of EDGE_DEPTH inside (half of SUPPORT on a
    support), sliding along their row only; one fixed agent in every corner sharper than CORNER or (round an opening)
-   wider than REFLEX (a tip sharper than TIP chamfered CHAMFER from its end); inside, as many agents as hexagons of width CELL fit, placed at random
+   wider than REFLEX, tips stay sharp, one vertex; inside, as many agents as hexagons of width CELL fit, placed at random
    and relaxed to the centroids of their Voronoi cells (centroids weighted so the cells come out of equal 3D area);
 3. AGENT_STEPS steps in which every agent goes to the weighted average of its behaviours' moves: to its cell's
    centroid, away from neighbours closer than CELL, toward the neighbour across a joint shorter than SHORT, every
@@ -75,11 +75,9 @@ TURN = 25.0                                           # degrees, outline turn th
 CORNER = 110.0                                        # degrees, interior angle below which the outline has a corner
 REFLEX = 230.0                                        # degrees, inner corners (of an opening) above this get an agent
 STRETCH = 1.8                                         # blocks longer than this times their width join a neighbour
-TIP = 75.0                                            # degrees, corners sharper than this are chamfered
 THIN = 0.5                                            # blocks less compact than this join a neighbour
 MERGE = 0.55                                          # blocks smaller than this share of a hexagon join a neighbour
 STAGGER = 8.0                                         # weight of the stagger behaviour of the edge agents
-CHAMFER = 0.2                                         # m, chamfer distance from a sharp tip
 SEEDS = {"creases": 0, "drop-downs": 0, "lips": 0, "calgary": 1}  # random start per vault
 ASSETS = "https://raw.githubusercontent.com/BlockResearchGroup/compas-RV/main/gitbook/.gitbook/assets/"
 VAULTS = {
@@ -764,7 +762,11 @@ def planar_blocks(cells, lift, thick):
                 if np.degrees(np.arccos(np.clip(d0 @ d1 / np.linalg.norm(d0) / np.linalg.norm(d1), -1, 1))) > TURN:
                     K.append(k)
         # an outline turn closer than COLLAPSE to the next corner is dropped (no tiny side along the edge)
-        K = [k for j, k in enumerate(K) if not (nb[k - 1] < 0 and nb[k] < 0 and len(K) > 3 and min(
+        def turn(k):
+            d0, d1 = P[f[k]] - P[f[k - 1]], P[f[(k + 1) % n]] - P[f[k]]
+            return np.degrees(np.arccos(np.clip(d0 @ d1 / np.linalg.norm(d0) / np.linalg.norm(d1), -1, 1)))
+
+        K = [k for j, k in enumerate(K) if not (nb[k - 1] < 0 and nb[k] < 0 and len(K) > 3 and turn(k) < 60 and min(
             np.linalg.norm(P[f[k]] - P[f[K[j - 1]]]), np.linalg.norm(P[f[k]] - P[f[K[(j + 1) % len(K)]]])) < COLLAPSE)]
         if len(K) < 3:
             K = sorted(set(K) | set(np.linspace(0, n, 4, endpoint=False).astype(int)))
@@ -854,8 +856,8 @@ def uniform_blocks(X, faces, supports, thick, h, depth, seed, levels):
     for r in rings[1:]:
         outline = outline.difference(r)
     # corners: outline points where the boundary turns sharply (interior angle below CORNER, measured in the map,
-    # which keeps angles, over 0.3 m of edge both ways); a tip sharper than TIP is chamfered square to its bisector,
-    # CHAMFER from the tip; every corner gets one fixed agent on its bisector, half of EDGE_DEPTH from both sides
+    # which keeps angles, over 0.3 m of edge both ways); every corner gets one fixed agent on its bisector, half of
+    # EDGE_DEPTH from both sides (tips stay sharp, one vertex)
     corners = []
     for L in loops:
         n_ = len(L)
@@ -885,19 +887,9 @@ def uniform_blocks(X, faces, supports, thick, h, depth, seed, levels):
         for ang, i, p, bis, k in sorted(found, key=lambda f: min(f[0], 360 - f[0])):  # sharpest first, 0.6 m apart
             if all(np.linalg.norm(p - q) / k > 0.6 for _, _, q, _, _ in corners):
                 corners.append((ang, i, p, bis, k))
-    for ang, i, p, bis, k in corners:
-        if ang < TIP:
-            perp = np.array([-bis[1], bis[0]])
-            c = p + CHAMFER * k * bis
-            cut = Polygon([c + 5 * perp * k, c + 5 * perp * k - 5 * bis * k, c - 5 * perp * k - 5 * bis * k, c - 5 * perp * k])
-            outline = outline.difference(cut.intersection(Point(p).buffer(3 * CHAMFER * k)))
-            if outline.geom_type != "Polygon":
-                outline = max(outline.geoms, key=lambda g: g.area)
     corner_agents = []
     for ang, i, p, bis, k in corners:
         r = min(depth / 2 / np.sin(np.radians(min(ang, 180)) / 2), 0.5 * h)
-        if ang < TIP:
-            r = max(r, CHAMFER + depth / 4)
         q = p + r * k * bis
         if outline.contains(Point(q)):
             corner_agents.append(q)
