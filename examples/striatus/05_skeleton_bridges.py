@@ -3,9 +3,11 @@
 Each topology of step 4 becomes a bridge in the way Striatus was materialised (Bhooshan et al. 2022, Fig. 10):
 
 1. Deck blocks follow the skeleton (Fig. 7). Every bridge is first scaled down evenly until its widest foot is 1.5 m
-   across. compas_skeleton builds two coarse quads per segment of a line, one on either side of its spine; the two
-   quads of a segment are one block, its faces left and right of the print direction, so the walkways are one block
-   wide and three blocks meet at a node of three lines. Every joint is then made straight in the plan between the
+   across. compas_skeleton builds two coarse quads per segment of a line, one on either side of its spine, and the
+   blocks hold the faces left and right of the spine, the print direction, so the walkways are one block wide and
+   three blocks meet at a node of three lines. Every line from node to node is cut straight across between its rows
+   of faces into blocks of about 2 m^2, the cuts chosen so the blocks come as even as they can: a short block in the
+   wide fan at a node, a longer one on the narrow walkway, no slivers. Every joint is then made straight in the plan between the
    two corners where it ends, as the planar interfaces of the Striatus blocks, while the free edges keep their curve.
    Where more than three joints would meet, at a node of four or six lines or a node on the edge of an opening, the
    corner opens into a short chain of points that each join three: no key stone, every joint a T or a Y. The faces
@@ -38,15 +40,16 @@ exec(open(os.path.join(HERE, "04_skeleton_topologies.py")).read())  # leaves gra
 DEPTH = 0.16
 SECTION = np.array([[0.0, -0.08], [0.35, -0.08], [0.0, 1.0], [-0.14, 1.0], [-0.1, 0.5], [0.0, 0.08]])  # out of the deck, up, in metres: wide at the foot, leaning in
 LEG = 1.5  # the widest a foot may be, in metres; a wider bridge is scaled down
+BLOCK = 2.0  # the plan area of a block, in square metres
 SMALL = 0.4  # the area of a block too small to stand on its own, in square metres
 
 
 def surface(skeleton, form, lines):
     """The thrust network as a mesh cut along the joints of the deck blocks, and the block of every face.
 
-    The network is scaled down evenly until its widest foot is LEG m across. The blocks follow the skeleton: every
-    segment of a line, the two coarse quads on either side of its spine, is one block, so three blocks meet at a node
-    of three lines. Every joint between two blocks is then made straight in the plan between the two corners where
+    The network is scaled down evenly until its widest foot is LEG m across. The blocks follow the skeleton: every line
+    from node to node, the coarse quads on either side of its spine, is cut straight across into blocks of even size,
+    about BLOCK m^2, so three blocks meet at a node of three lines. Every joint between two blocks is then made straight in the plan between the two corners where
     it ends, while the free edges keep their curve; the faces of the network are split exactly on these lines, and
     blocks too small to stand on their own join their neighbour."""
     coarse, pattern = skeleton.mesh, skeleton.pattern
@@ -83,21 +86,86 @@ def surface(skeleton, form, lines):
     def plan(v):  # a vertex of the pattern in the plan of the thrust network
         return np.array(xyz(v)[:2])
 
-    # 3. the blocks of the skeleton: every segment of a line is one block, the two coarse quads on either side of its
-    # spine, as on Striatus, where a block holds the faces left and right of its print direction (Fig. 7c); three
-    # segments meet at every node of three lines, so the joints meet there in a Y
-    def segment(face):
-        f = cell[origin[face]][0]
-        vertices = coarse.face_vertices(f)
-        i = next(i for i in range(4) if coarse.vertex_attribute(vertices[i], "node") is not None and coarse.vertex_attribute(vertices[(i + 1) % 4], "node") is not None)
-        return tuple(sorted(coarse.vertex_attribute(vertices[j % 4], "node") for j in (i, i + 1)))
+    # 3. the blocks of the skeleton, as on Striatus, where a block holds the faces left and right of its print direction
+    # (Fig. 7c): every face lies in a segment of a line, the two coarse quads on either side of its spine, at a place u
+    # along that spine, 0 at its lower node and 1 at its upper
+    square = np.array([(0, 0), (1, 0), (1, 1), (0, 1)], dtype=float)
 
-    seed = {face: segment(face) for face in loaded}
+    def place(face):
+        f, c = cell[origin[face]]
+        nodes = [coarse.vertex_attribute(v, "node") for v in coarse.face_vertices(f)]
+        i = next(i for i in range(4) if nodes[i] is not None and nodes[(i + 1) % 4] is not None)
+        u = (np.mean(c, axis=0) - square[i]) @ (square[(i + 1) % 4] - square[i])
+        a, b = nodes[i], nodes[(i + 1) % 4]
+        return ((a, b), u) if a < b else ((b, a), 1 - u)
+
+    where_is = {face: place(face) for face in loaded}
+
     face_of = {}
     for face in loaded:
         vertices = pattern.face_vertices(origin[face])
         for u, v in zip(vertices, vertices[1:] + vertices[:1]):
             face_of[u, v] = face
+    edge = {u for u, v in face_of if (v, u) not in face_of} | {v for u, v in face_of if (v, u) not in face_of}
+
+    def hull(points):  # the area of the convex hull of points in the plan
+        points = sorted(map(tuple, points))
+        lower, upper = [], []
+        for chain, ordered in ((lower, points), (upper, points[::-1])):
+            for p in ordered:
+                while len(chain) > 1 and (chain[-1][0] - chain[-2][0]) * (p[1] - chain[-2][1]) - (chain[-1][1] - chain[-2][1]) * (p[0] - chain[-2][0]) <= 0:
+                    chain.pop()
+                chain.append(p)
+        if len(lower) + len(upper) < 5:
+            return 1e-3
+        x, y = np.array(lower[:-1] + upper[:-1]).T
+        return 0.5 * abs(x @ np.roll(y, -1) - y @ np.roll(x, -1))
+
+    # the segments of a line run in a chain from one node of more or fewer than two lines to the next; every chain is
+    # cut straight across between its rows of faces into blocks of about BLOCK m^2, the cuts chosen so that the blocks
+    # come closest to it, a sliver costing as much as a giant: the wide fan at a node gets a short block and the narrow
+    # walkway a long one, and the blocks of three lines meet at their node in a Y
+    keys = sorted({key for key, _ in where_is.values()})
+    nodes = {}
+    for key in keys:
+        for node in key:
+            nodes.setdefault(node, []).append(key)
+    spine = {coarse.vertex_attribute(v, "node"): v for v in coarse.vertices() if coarse.vertex_attribute(v, "node") is not None}
+    seed, done = {}, set()
+    for start in sorted(nodes, key=lambda node: (len(nodes[node]) == 2, node)):
+        for first in nodes[start]:
+            if first in done:
+                continue
+            chain, node = [], start
+            key = first
+            while True:  # walk on through nodes of two segments
+                chain.append((key, node == key[0]))
+                done.add(key)
+                node = key[1] if node == key[0] else key[0]
+                onward = [other for other in nodes[node] if other != key and other not in done]
+                if len(nodes[node]) != 2 or not onward:
+                    break
+                key = onward[0]
+            rows = []
+            for key, forward in chain:
+                faces = [face for face in loaded if where_is[face][0] == key]
+                for u in sorted({where_is[face][1] for face in faces}, reverse=not forward):
+                    rows.append([face for face in faces if where_is[face][1] == u])
+            # a part is measured as it will be built, its joints straight: the hull of its points on the free edges,
+            # and of the node where it meets other lines
+            points = [[plan(v) for face in row for v in pattern.face_vertices(origin[face]) if v in edge] for row in rows]
+            for k, (key, forward) in ((0, chain[0]), (-1, chain[-1])):
+                node = key[0] if forward == (k == 0) else key[1]
+                if len(nodes[node]) > 2:
+                    points[k] = points[k] + [plan(spine[node])]
+            best = {0: (0.0, [])}
+            for j in range(1, len(rows) + 1):
+                best[j] = min((best[i][0] + np.log(hull(sum(points[i:j], [])) / BLOCK) ** 2, best[i][1] + [i]) for i in range(j))
+            cuts = best[len(rows)][1] + [len(rows)]
+            for k, (i, j) in enumerate(zip(cuts, cuts[1:])):
+                for row in rows[i:j]:
+                    for face in row:
+                        seed[face] = chain[0][0] + (k,)
     regions = {}  # the blocks around every vertex, the outside of the deck counted as one
     for (u, v), face in face_of.items():
         regions.setdefault(u, set()).add(seed[face])
