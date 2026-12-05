@@ -5,7 +5,8 @@ TNA. The same few lines of code take any graph of lines in plan: every leaf of t
 every node with three or more lines a branch, and every closed loop of lines an opening. Six graphs here, each line
 cut into segments of about 1.5 m so the quads are even, the walkway 1.8 m wide, two creased subdivisions, supports on
 the end edges, the free edges relaxed as stiff cables to smooth arcs, horizontal equilibrium
-with the dual force diagram and vertical equilibrium for a 2.2 m rise. Self-weight only.
+with the dual force diagram and vertical equilibrium for a 2.2 m rise. Self-weight only. A leaf may carry a height
+as its z: its foot is then a support at that height (step 6).
 
 - Y: three arms, one branch.
 - X: four arms, one branch.
@@ -65,21 +66,24 @@ def split(lines, length=1.5):
     return segments
 
 
-def thrust_network(lines):
-    """compas_skeleton pattern of the graph, then TNA as in step 3. Returns the skeleton, form, force and scale."""
-    skeleton = Skeleton(split(lines))
+def thrust_network(lines, zmax=2.2):
+    """compas_skeleton pattern of the graph, then TNA as in step 3. Returns the skeleton, form, force and scale. The
+    height of every foot is the z of its leaf of the graph (0 on the ground), and `zmax` the height of the crown."""
+    plan = [Line([*line.start[:2], 0], [*line.end[:2], 0]) for line in lines]
+    skeleton = Skeleton(split(plan))
     skeleton.node_width = 0.9
     skeleton.leaf_angle = 0
     skeleton.density = 2
     ends = [p for line in lines for p in (line.start, line.end)]
-    feet = [np.array(p[:2]) for p in ends if sum(np.allclose(p, q) for q in ends) == 1]  # the leaves of the graph
+    feet = [np.array(p) for p in ends if sum(np.allclose(p[:2], q[:2]) for q in ends) == 1]  # the leaves of the graph
     form = FormDiagram.from_mesh(skeleton.pattern)
     for vertex in form.vertices():
         form.vertex_attribute(vertex, "t", 0.16)
     for vertex in form.vertices_on_boundary():
         xy = np.array(form.vertex_coordinates(vertex)[:2])
-        if min(np.linalg.norm(foot - xy) for foot in feet) < 1.05:
-            form.vertex_attribute(vertex, "is_support", True)
+        distance, foot = min((np.linalg.norm(foot[:2] - xy), k) for k, foot in enumerate(feet))
+        if distance < 1.05:
+            form.vertex_attributes(vertex, ["is_support", "z"], [True, feet[foot][2]])
     form.update_boundaries()
     # free edges as stiff cables (20 times the force density inside), so they relax to smooth, shallow arcs and the
     # quads stay even
@@ -94,7 +98,7 @@ def thrust_network(lines):
         form.edge_attribute(edge, "lmin", 0.3 * form.edge_length(edge))
     for _ in range(40):
         horizontal_nodal(form, force, alpha=95, kmax=200)
-    form, scale = vertical_from_zmax(form, 2.2, density=15.0, kmax=300)
+    form, scale = vertical_from_zmax(form, zmax, density=15.0, kmax=300)
     return skeleton, form, force, scale
 
 
