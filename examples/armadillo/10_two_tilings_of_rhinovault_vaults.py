@@ -22,20 +22,32 @@ Tiling 2, uniform planar blocks (the dual cells of RhinoVAULT's Materialization 
 1. the smooth thrust surface (LEVELS) mapped flat by a least squares conformal map, which keeps the 3D area per map
    area (the drop-downs vault folds over itself in plan, so the plan cannot be used);
 2. agents: one row along every boundary piece, every CELL along it, half of EDGE_DEPTH inside (half of SUPPORT on a
-   support), sliding along their row only; one fixed agent in every corner sharper than CORNER or (round an opening)
-   wider than REFLEX, tips stay sharp, one vertex; inside, as many agents as hexagons of width CELL fit, placed at random
+   support), sliding along their row only; a tip sharper than TIP is cut off first by one straight joint as a single
+   block of one hexagon area, and the rest is laid out on what is left; one fixed agent in every other corner sharper
+   than CORNER or (round an opening) wider than REFLEX, corners stay sharp, one vertex; inside, as many agents as hexagons of width CELL fit, placed at random
    and relaxed to the centroids of their Voronoi cells (centroids weighted so the cells come out of equal 3D area);
 3. AGENT_STEPS steps in which every agent goes to the weighted average of its behaviours' moves: to its cell's
    centroid, away from neighbours closer than CELL, toward the neighbour across a joint shorter than SHORT, every
    joint toward the hexagon edge CELL / sqrt(3), a small cell toward a bigger neighbour, and an edge agent midway
    between its two nearest inner agents (STAGGER: edge blocks become pentagons, not rectangles); SEEDS picks, per vault,
    the random start with the fewest pentagons and heptagons;
-4. the cells clipped to the outline; a block smaller than MERGE of a hexagon, thinner than THIN, stretched more
+4. the cells clipped to the outline; a cell bigger than SPLIT hexagons is cut in two across its long axis; a block smaller than MERGE of a hexagon, thinner than THIN, stretched more
    than STRETCH or with a joint on the outline shorter than COLLAPSE joins the neighbour that gives the most compact
-   block; lifted onto the surface; joints still shorter than COLLAPSE close;
+   block; lifted onto the surface; joints still shorter than COLLAPSE are pushed apart to COLLAPSE (three blocks
+   meet at every inner vertex);
 5. planar blocks: top and bottom = the cell's average plane offset by half of THICK; every joint one plane through
    the joint edge containing the mean of the two cells' normals (shared by both blocks); along the outline one
    plane per run; corners where the side planes meet the top and the bottom plane.
+
+Your own vault: both tilings need only the thrust surface as a polygon mesh in metres and its supports:
+
+    X, faces, supports, _ = load_thrust("my_session.json")   # a RhinoVAULT session file (path or URL), or
+    X, faces, supports = from_mesh(mesh)                     # a compas Mesh, supports = vertices with is_support
+    V, voussoirs, courses = staggered_voussoirs(X, faces, supports)
+    blocks = uniform_planar_blocks(X, faces, supports, cell=0.62, seed=0)
+
+Every block is (label, compas Mesh of the closed solid, list of its edge polylines). The constants below are the
+defaults; for a new vault add it to VAULTS, and if a few blocks come out irregular try another seed (SEEDS).
 
     pip install compas compas_viewer scipy potpourri3d shapely matplotlib
     python 10_two_tilings_of_rhinovault_vaults.py
@@ -70,7 +82,7 @@ SUPPORT = 0.5                                         # m, depth of the blocks o
 LLOYD = 150                                           # relaxation steps of the inner cells
 AGENT_STEPS = 40                                      # agent steps
 SHORT = 0.30                                          # m, joints shorter than this are pulled longer
-COLLAPSE = 0.12                                       # m, joints still shorter close to one vertex
+COLLAPSE = 0.12                                       # m, shortest joint (shorter ones are pushed apart)
 TURN = 25.0                                           # degrees, outline turn that starts a new block side
 CORNER = 110.0                                        # degrees, interior angle below which the outline has a corner
 TIP = 60.0                                            # degrees, corners sharper than this are one block (a tip)
@@ -92,8 +104,14 @@ SHOW = globals().get("SHOW", True)
 
 
 # 1. a RhinoVAULT session: the thrust diagram, its loaded faces, supports and |force| per edge (cm turned into m)
-def load_thrust(url):
-    items = json.load(urlopen(url))["scene"]["data"]["items"]
+def load_thrust(source):
+    """Vertices X (n x 3, m), faces (vertex index lists), supports (vertex indices) and |force| per edge of the
+    thrust diagram in a RhinoVAULT session file (local path or URL)."""
+    if source.startswith(("http://", "https://")):
+        items = json.load(urlopen(source))["scene"]["data"]["items"]
+    else:
+        with open(source) as f:
+            items = json.load(f)["scene"]["data"]["items"]
     T = next(i["data"] for i in items if i.get("dtype", "").endswith("ThrustDiagram"))
     keys = list(T["vertex"].keys())
     idx = {int(k): i for i, k in enumerate(keys)}
@@ -113,6 +131,16 @@ def load_thrust(url):
     force = {(remap[a], remap[b]): f for (a, b), f in force.items() if a in remap and b in remap}
     scale = 0.01 if np.ptp(X[:, :2], axis=0).max() > 100 else 1.0
     return X * scale, faces, supports, force
+
+
+def from_mesh(mesh):
+    """Vertices X, faces and supports (vertices with the attribute is_support) of a compas Mesh in metres."""
+    keys = list(mesh.vertices())
+    idx = {k: i for i, k in enumerate(keys)}
+    X = np.array([mesh.vertex_coordinates(k) for k in keys], float)
+    faces = [[idx[v] for v in mesh.face_vertices(f)] for f in mesh.faces()]
+    supports = [idx[k] for k in keys if mesh.vertex_attribute(k, "is_support")]
+    return X, faces, supports
 
 
 # 2. smooth surface (as in step 9)
@@ -574,8 +602,9 @@ def course_voussoirs(V, T, phi, levels, H, W, thick, boundary):
     return blocks
 
 
-def courses_type(X, faces, supports, thick):
-    """Tiling 1: smooth course lines from the supports to the crown, staggered voussoirs."""
+def staggered_voussoirs(X, faces, supports, thick=THICK):
+    """Tiling 1: smooth course lines from the supports to the crown, staggered voussoirs.
+    Returns the smooth surface's vertices, the voussoirs (label, Mesh, edge polylines) and the number of courses."""
     V, Q, _ = smooth(X, faces, LEVELS)
     T = np.array([[f[0], f[i], f[i + 1]] for f in Q for i in range(1, len(f) - 1)])
     loops = boundary_loops(Q)
@@ -710,35 +739,23 @@ def planar_blocks(cells, lift, thick):
                 E.setdefault((min(a, b), max(a, b)), []).append(ci)
         return E
 
-    # joints still shorter than COLLAPSE become one vertex (on the outline if one end is there)
+    # joints still shorter than COLLAPSE are pushed apart to COLLAPSE (never closed, so every inner vertex stays
+    # where exactly three blocks meet); an end on the outline stays there, the other end moves
     E = edge_cells(F)
     outer = {v for e, cs in E.items() if len(cs) == 1 for v in e}
-    valence = {}
-    for e in E:
-        for v in e:
-            valence[v] = valence.get(v, 0) + 1
-    to = list(range(len(P)))
-    for (a, b), cs in sorted(E.items(), key=lambda kv: np.linalg.norm(P[kv[0][0]] - P[kv[0][1]])):
-        if np.linalg.norm(P[a] - P[b]) >= COLLAPSE:
-            break
-        if len(cs) != 2 or to[a] != a or to[b] != b or valence[a] < 3 or valence[b] < 3 or (a in outer and b in outer):
+    for (a, b), cs in E.items():
+        d = P[b] - P[a]
+        L = np.linalg.norm(d)
+        if len(cs) != 2 or L >= COLLAPSE or L == 0 or (a in outer and b in outer):
             continue
-        if b in outer:                                  # an end on the outline stays there
-            a, b = b, a
-        if a not in outer:
-            P[a] = (P[a] + P[b]) / 2
-        to[b] = a
-    F2 = []
-    for f in F:
-        g = []
-        for v in f:
-            if not g or g[-1] != to[v]:
-                g.append(to[v])
-        if g[0] == g[-1]:
-            g.pop()
-        F2.append(g)
-    F = F2
-    E = edge_cells(F)
+        u = d / L
+        if a in outer:
+            P[b] = P[a] + COLLAPSE * u
+        elif b in outer:
+            P[a] = P[b] - COLLAPSE * u
+        else:
+            m = (P[a] + P[b]) / 2
+            P[a], P[b] = m - COLLAPSE / 2 * u, m + COLLAPSE / 2 * u
     # cell normals (Newell)
     nc = []
     for f in F:
@@ -802,8 +819,10 @@ def planar_blocks(cells, lift, thick):
     return blocks
 
 
-def uniform_blocks(X, faces, supports, thick, h, depth, seed, levels):
-    """Tiling 2: uniform cells, a fixed row along every edge, relaxed by agents, then planar blocks."""
+def uniform_planar_blocks(X, faces, supports, thick=THICK, cell=CELL, depth=EDGE_DEPTH, seed=0, levels=LEVELS):
+    """Tiling 2: uniform cells, a fixed row along every edge, relaxed by agents, then planar blocks.
+    cell = hexagon width, depth = edge block depth, seed = random start. Returns the blocks (label, Mesh, edges)."""
+    h = cell
     V, Q, _ = smooth(X, faces, levels)
     T = np.array([[f[0], f[i], f[i + 1]] for f in Q for i in range(1, len(f) - 1)])
     loops = boundary_loops(Q)
@@ -1170,15 +1189,15 @@ def uniform_blocks(X, faces, supports, thick, h, depth, seed, levels):
                 final = [g for k, g in enumerate(final) if k not in (i, j)] + [u]
                 merged = True
                 break
-    return V, planar_blocks(final + tips, lift, thick)
+    return planar_blocks(final + tips, lift, thick)
 
 
 # 4. every vault: both tilings
 results = {}
 for name, url in VAULTS.items():
     X, faces, supports, force = load_thrust(url)
-    V, blocks, courses = courses_type(X, faces, supports, THICK)
-    _, dual_blocks = uniform_blocks(X, faces, supports, THICK, CELL, EDGE_DEPTH, SEEDS[name], LEVELS)
+    V, blocks, courses = staggered_voussoirs(X, faces, supports)
+    dual_blocks = uniform_planar_blocks(X, faces, supports, seed=SEEDS.get(name, 0))
     results[name] = V, blocks, dual_blocks
     print(f"{name}: {courses} courses, {len(blocks)} voussoirs | {len(dual_blocks)} planar blocks")
 # viewer: one column per vault, the staggered voussoirs above, the uniform planar blocks below
