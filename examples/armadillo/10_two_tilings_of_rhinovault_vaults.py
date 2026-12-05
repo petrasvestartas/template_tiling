@@ -73,9 +73,11 @@ SHORT = 0.30                                          # m, joints shorter than t
 COLLAPSE = 0.12                                       # m, joints still shorter close to one vertex
 TURN = 25.0                                           # degrees, outline turn that starts a new block side
 CORNER = 110.0                                        # degrees, interior angle below which the outline has a corner
+TIP = 60.0                                            # degrees, corners sharper than this are one block (a tip)
 REFLEX = 230.0                                        # degrees, inner corners (of an opening) above this get an agent
 STRETCH = 1.8                                         # blocks longer than this times their width join a neighbour
 THIN = 0.5                                            # blocks less compact than this join a neighbour
+SPLIT = 1.7                                           # hexagon areas, a bigger cell is cut in two
 MERGE = 0.55                                          # blocks smaller than this share of a hexagon join a neighbour
 STAGGER = 8.0                                         # weight of the stagger behaviour of the edge agents
 SEEDS = {"creases": 0, "drop-downs": 0, "lips": 0, "calgary": 1}  # random start per vault
@@ -851,6 +853,10 @@ def uniform_blocks(X, faces, supports, thick, h, depth, seed, levels):
     def scale(xy):
         return np.sqrt(np.array([density[t] for t, _ in locate(xy)]))  # metres per map unit
 
+    def area3_of(c):
+        return sum(g.area * scale(np.array(g.exterior.coords)[:3].mean(0))[0] ** 2
+                   for g in constrained_delaunay_triangles(c).geoms)
+
     rings = sorted([Polygon(UV[L]).buffer(0) for L in loops], key=lambda p: -p.area)
     outline = rings[0]
     for r in rings[1:]:
@@ -887,12 +893,37 @@ def uniform_blocks(X, faces, supports, thick, h, depth, seed, levels):
         for ang, i, p, bis, k in sorted(found, key=lambda f: min(f[0], 360 - f[0])):  # sharpest first, 0.6 m apart
             if all(np.linalg.norm(p - q) / k > 0.6 for _, _, q, _, _ in corners):
                 corners.append((ang, i, p, bis, k))
-    corner_agents = []
+    # a tip (sharper than TIP) is one block, decided first: a straight joint across the wedge, square to its
+    # bisector, cuts off one hexagon area (3D); the rest of the pattern is laid out on what is left, so it stays uniform
+    target = 0.866 * h * h
+    tips, corner_agents = [], []
     for ang, i, p, bis, k in corners:
+        if ang < TIP:
+            normal = np.array([-bis[1], bis[0]])
+            span = 10 * max(outline.bounds[2] - outline.bounds[0], outline.bounds[3] - outline.bounds[1])
+
+            def piece(D):
+                c = p + D * bis
+                box = Polygon([c + span * normal, c - span * normal, c - span * normal - span * bis, c + span * normal - span * bis])
+                cut = outline.intersection(box)
+                parts = [g for g in getattr(cut, "geoms", [cut]) if g.geom_type == "Polygon"]
+                return min(parts, key=lambda g: g.distance(Point(p))) if parts else None
+
+            lo, hi = 0.0, 3 * h * k
+            for _ in range(30):
+                D = (lo + hi) / 2
+                g = piece(D)
+                lo, hi = (D, hi) if g is None or area3_of(g) < target else (lo, D)
+            tips.append(piece(hi))
+            continue
         r = min(depth / 2 / np.sin(np.radians(min(ang, 180)) / 2), 0.5 * h)
         q = p + r * k * bis
         if outline.contains(Point(q)):
             corner_agents.append(q)
+    for g in tips:
+        outline = outline.difference(g.buffer(1e-9))
+    if outline.geom_type != "Polygon":
+        outline = max(outline.geoms, key=lambda g: g.area)
     minx, miny, maxx, maxy = outline.bounds
 
     # 1. edge agents: one row along every boundary piece, every h, half of depth (free edge) or half of SUPPORT
@@ -991,10 +1022,6 @@ def uniform_blocks(X, faces, supports, thick, h, depth, seed, levels):
             den += w
         return num / den if den > 0 else np.array(c.centroid.coords[0])
 
-    def area3_of(c):
-        return sum(g.area * scale(np.array(g.exterior.coords)[:3].mean(0))[0] ** 2
-                   for g in constrained_delaunay_triangles(c).geoms)
-
     # 3. Lloyd relaxation of the inner agents (edge rows stay); the count is corrected twice to the hexagon area
     target = 0.866 * h * h
     for rnd in range(3):
@@ -1091,7 +1118,23 @@ def uniform_blocks(X, faces, supports, thick, h, depth, seed, levels):
     #    THIN, in the map, which keeps shapes), joins the neighbour that gives the most compact block, as long as
     #    the merged block is not too big or stretched (exact union, the shared Voronoi vertices stay)
     final = [c for c in cells(seeds) if c is not None and c.area > 1e-6]
-    target = 0.866 * h * h
+    # a cell bigger than SPLIT hexagons (left where the rows end, next to a tip) is cut in two across its long axis
+    out = []
+    for c in final:
+        if area3_of(c) > SPLIT * target:
+            xy = np.array(c.exterior.coords)[:-1]
+            m = centroid(c)
+            axis = np.linalg.svd(xy - m)[2][0]
+            side = np.array([-axis[1], axis[0]])
+            span = 10 * np.ptp(xy, axis=0).max()
+            for sgn in (1, -1):
+                box = Polygon([m + span * side, m - span * side, m - span * side + sgn * span * axis, m + span * side + sgn * span * axis])
+                g = c.intersection(box)
+                if g.geom_type == "Polygon" and g.area > 0:
+                    out.append(g)
+        else:
+            out.append(c)
+    final = out
 
     def compact(c):
         return 4 * np.pi * c.area / c.length ** 2
@@ -1127,7 +1170,7 @@ def uniform_blocks(X, faces, supports, thick, h, depth, seed, levels):
                 final = [g for k, g in enumerate(final) if k not in (i, j)] + [u]
                 merged = True
                 break
-    return V, planar_blocks(final, lift, thick)
+    return V, planar_blocks(final + tips, lift, thick)
 
 
 # 4. every vault: both tilings
