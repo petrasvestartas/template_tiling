@@ -93,6 +93,7 @@ def split(lines, length=1.5):
 WIDTH = 1.3  # half the width of the walkway, in metres, before the bridge is scaled: wide, as on Striatus
 PULL = 25.0  # how much harder the faces pull at a node of three or more lines than along a walkway
 STIFF = 80.0  # the force density of the free edges, against 1 inside
+DENSITY = 2  # subdivisions of the skeleton's quads: the resolution of the form diagram
 
 
 WALK = 1.6  # the narrowest a walkway may be, before the bridge is scaled, in metres
@@ -144,7 +145,7 @@ def thrust_network(lines, zmax=2.2):
     skeleton = Skeleton(split(plan))
     skeleton.node_width = WIDTH
     skeleton.leaf_angle = 0
-    skeleton.density = 2
+    skeleton.density = DENSITY
     ends = [p for line in lines for p in (line.start, line.end)]
     feet = [np.array(p) for p in ends if sum(np.allclose(p[:2], q[:2]) for q in ends) == 1]  # the leaves of the graph
     form = FormDiagram.from_mesh(skeleton.pattern)
@@ -171,6 +172,8 @@ def thrust_network(lines, zmax=2.2):
         try:
             for _ in range(40):
                 horizontal_nodal(form, force, alpha=95, kmax=200)
+                if max(form.edges_attribute("_a", keys=list(form.edges_where(_is_edge=True)))) < 1.0:
+                    break  # parallel enough
         except IndexError:  # a pull that folds the form diagram has no force diagram: soften it
             continue
         if max(form.edges_attribute("_a", keys=list(form.edges_where(_is_edge=True)))) < 5 and narrowest(form, plan) > walk:
