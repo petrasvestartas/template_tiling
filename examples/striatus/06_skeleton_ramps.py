@@ -41,7 +41,7 @@ def leg(angle, length, height, start=(0, 0)):
     return Line([start[0], start[1], 0], end)
 
 
-def switchback(turns, flight=6.0, landing=5.0, arm=3.0, top=5.4):
+def switchback(turns, flight=7.0, landing=6.0, arm=3.5, top=5.4):
     """A stair of U turns in plan: a flight up, a landing across, a flight back, and so on, `turns` corners of landings.
     Every corner is a Y: the two lines of the stair and an arm out at 45 degrees to a floor at its height, and the feet rise evenly
     from the ground at the start to `top` at the end."""
@@ -56,12 +56,12 @@ def switchback(turns, flight=6.0, landing=5.0, arm=3.0, top=5.4):
 
 
 # 1. the ramp graphs: (lines with the height of every foot as the z of its leaf, height of the crown), in metres
-corners = [polar(3.5, a) for a in (90, 210, 330)]
+corners = [[0.5, 4.5, 0], [-4.5, -2.5, 0], [3.5, -2, 0]]
 ramps = {  # every foot higher than the last, up to 5.4 m, over arms about 6 m long
-    "Y spiral": ([leg(90 + 120 * k, 6, 2.7 * k) for k in range(3)], 6.2),
-    "X spiral": ([leg(45 + 90 * k, 6, 1.8 * k) for k in range(4)], 6.2),
-    "H rising": ([Line([-3, 0, 0], [3, 0, 0])] + [Line([3 * s, 0, 0], [6 * s, 4 * t, h]) for (s, t), h in zip(((-1, -1), (-1, 1), (1, 1), (1, -1)), (0, 1.8, 3.6, 5.4))], 6.2),
-    "ring 3 spiral": (ring(corners, 2.2)[:3] + [Line(p, [2.2 * p[0], 2.2 * p[1], 2.7 * k]) for k, p in enumerate(corners)], 6.2),
+    "Y spiral": ([leg(a, r, h) for a, r, h in ((95, 7.5, 0), (200, 6.0, 2.7), (320, 8.0, 5.4))], 6.2),
+    "X spiral": ([leg(a, r, h) for a, r, h in ((35, 7.0, 0), (120, 6.0, 1.8), (200, 8.0, 3.6), (300, 6.5, 5.4))], 6.2),
+    "H rising": ([Line([-3.5, -0.5, 0], [3, 0.5, 0])] + [Line(a, b) for a, b in (([-3.5, -0.5, 0], [-6.5, -6, 0]), ([-3.5, -0.5, 0], [-8, 3.5, 1.8]), ([3, 0.5, 0], [6, 6, 3.6]), ([3, 0.5, 0], [8.5, -3.5, 5.4]))], 6.2),
+    "ring 3 spiral": (ring(corners, 2.0)[:3] + [Line(p, [2.0 * p[0], 2.0 * p[1], 2.7 * k]) for k, p in enumerate(corners)], 6.2),
     "U stair": (switchback(2), 6.2),
     "double U stair": (switchback(4), 6.2),
 }
@@ -79,4 +79,4 @@ for name, (skeleton, form, force, scale) in results.items():
 
 # viewer: the six ramps on a grid, as the bridges of step 5
 if SHOW_RAMPS:
-    show(built, view=([22, -11, 1], [22, -72, 34]))  # low, to see the rise of the ramps
+    show(built, view=([22, -9, 2], [22, -36, 22]))  # a little lower than the bridges, to see the rise

@@ -2,11 +2,11 @@
 
 Each topology of step 4 becomes a bridge in the way Striatus was materialised (Bhooshan et al. 2022, Fig. 10):
 
-1. Deck blocks follow the skeleton (Fig. 7). Every bridge is first scaled down evenly until its widest foot is 1.5 m
+1. Deck blocks follow the skeleton (Fig. 7). Every bridge is first scaled down evenly until its widest foot is 3 m
    across. compas_skeleton builds two coarse quads per segment of a line, one on either side of its spine, and the
    blocks hold the faces left and right of the spine, the print direction, so the walkways are one block wide and
    three blocks meet at a node of three lines. Every line from node to node is cut straight across between its rows
-   of faces into blocks of about 2 m^2, the cuts chosen so the blocks come as even as they can: a short block in the
+   of faces into blocks of about 3 m^2, the cuts chosen so the blocks come as even as they can: a short block in the
    wide fan at a node, a longer one on the narrow walkway, no slivers. Every joint is then made straight in the plan between the
    two corners where it ends, as the planar interfaces of the Striatus blocks, while the free edges keep their curve.
    Where more than three joints would meet, at a node of four or six lines or a node on the edge of an opening, the
@@ -38,9 +38,9 @@ SHOW = False
 exec(open(os.path.join(HERE, "04_skeleton_topologies.py")).read())  # leaves graphs and results
 
 DEPTH = 0.16
-SECTION = np.array([[0.0, -0.08], [0.35, -0.08], [0.0, 1.0], [-0.14, 1.0], [-0.1, 0.5], [0.0, 0.08]])  # out of the deck, up, in metres: wide at the foot, leaning in
-LEG = 1.5  # the widest a foot may be, in metres; a wider bridge is scaled down
-BLOCK = 2.0  # the plan area of a block, in square metres
+SECTION = np.array([[0.0, -0.08], [0.3, -0.08], [0.0, 0.9], [-0.12, 0.9], [-0.09, 0.45], [0.0, 0.08]])  # out of the deck, up, in metres: wide at the foot, leaning in
+LEG = 3.0  # the widest a foot may be, in metres; a wider bridge is scaled down
+BLOCK = 3.0  # the plan area of a block, in square metres
 SMALL = 0.4  # the area of a block too small to stand on its own, in square metres
 
 
@@ -76,7 +76,7 @@ def surface(skeleton, form, lines):
     leaves = [np.array(p[:2]) for line in lines for p in (line.start, line.end) if sum(np.allclose(p[:2], q[:2]) for other in lines for q in (other.start, other.end)) == 1]
     widths = []
     for leaf in leaves:
-        foot = [np.array(network(v)[:2]) for v in pattern.vertices() if (not form.has_vertex(v) or form.vertex_attribute(v, "is_support")) and np.linalg.norm(np.array(pattern.vertex_coordinates(v)[:2]) - leaf) < 1.5]
+        foot = [np.array(network(v)[:2]) for v in pattern.vertices() if (not form.has_vertex(v) or form.vertex_attribute(v, "is_support")) and np.linalg.norm(np.array(pattern.vertex_coordinates(v)[:2]) - leaf) < WIDTH + 0.2]
         widths += [max(np.linalg.norm(a - b) for a in foot for b in foot)] if foot else []
     scale = min(1.0, LEG / max(widths)) if widths else 1.0
 
@@ -481,12 +481,13 @@ def materialise(skeleton, form, lines):
 
 def show(bridges, spacing=22.0, columns=3, view=None):
     """The bridges on a grid in compas_viewer: blocks in grey, darker for the balustrades, their
-    joints outlined, the tension ties as thin black lines on the ground. `view` is an optional camera target and
-    position."""
+    joints outlined, the tension ties as thin black lines on the ground. An orthographic camera; `view` is an optional
+    camera target and position, whose distance is half the width in view."""
     from compas_viewer import Viewer
 
     viewer = Viewer()
     viewer.config.renderer.show_grid = False
+    viewer.renderer.view = "ortho"
     for k, (name, parts) in enumerate(bridges.items()):
         move = Translation.from_vector([spacing * (k % columns), -spacing * (k // columns), 0])
         group = viewer.scene.add_group(name=name)
@@ -501,7 +502,8 @@ def show(bridges, spacing=22.0, columns=3, view=None):
             group.add(tie.transformed(move), linecolor=Color.black(), linewidth=2)
     rows = (len(bridges) + columns - 1) // columns
     middle = [spacing * (columns - 1) / 2, -spacing * (rows - 1) / 2, 0]
-    target, position = view or (middle, [middle[0], middle[1] - 2.5 * spacing, 2.5 * spacing])
+    half = 0.52 * spacing * min(columns, len(bridges))  # half the width in view
+    target, position = view or ([middle[0], middle[1] + 0.1 * spacing, 0], [middle[0], middle[1] + 0.1 * spacing - 0.8 * half, 0.6 * half])
     viewer.renderer.camera.target = target
     viewer.renderer.camera.position = position
     viewer.show()
