@@ -17,14 +17,18 @@ Tiling 1, smooth courses and staggered voussoirs (the Armadillo logic):
    (a staggered bond); pieces smaller than a third of a voussoir at a free edge join their neighbour; the course at
    a summit is one keystone; every voussoir is cut from the surface and offset by half of THICK to both sides.
 
-Tiling 2, the dual blocks of RhinoVAULT's Materialization chapter:
+Tiling 2, the dual blocks of RhinoVAULT's Materialization chapter, held by edge arches:
 
 1. the thrust surface (one Catmull-Clark level) split into triangles and remeshed to TARGET, the new vertices pulled
-   back onto the smooth surface, all boundary loops fixed;
-2. its dual with the boundary, the corners moved onto the supports, the 2-valent straight boundary vertices removed;
-3. every face a block: offset along the vertex normals by half of THICK to both sides, the top made flat.
+   back onto the smooth surface, all boundary loops fixed; its dual with the boundary, the corners moved onto the
+   supports, the 2-valent straight boundary vertices removed;
+2. edge arches: along every free edge, from support to support, a band ARCH deep (heat-method distance to the free
+   edge) cut into voussoirs of equal length (about ARCH_LENGTH) by joints square to the edge;
+3. the dual cells fill the surface inside the arches (cut on a least squares conformal map of the surface, as the
+   drop-downs vault folds over itself in plan); a piece of a cell smaller than half a cell joins its neighbour;
+4. every arch voussoir and cell offset by half of THICK to both sides.
 
-    pip install compas compas_viewer scipy potpourri3d
+    pip install compas compas_viewer scipy potpourri3d shapely matplotlib
     python 10_two_tilings_of_rhinovault_vaults.py
 """
 
@@ -33,9 +37,17 @@ from urllib.request import urlopen
 
 import numpy as np
 import potpourri3d as pp3d
+import scipy.sparse as sp
+import scipy.sparse.linalg as sla
 from compas.datastructures import Mesh
 from compas.datastructures.mesh.remesh import trimesh_remesh
+from matplotlib.tri import Triangulation
 from scipy.spatial import cKDTree
+from shapely import STRtree
+from shapely import constrained_delaunay_triangles
+from shapely import segmentize
+from shapely.geometry import Polygon
+from shapely.ops import unary_union
 
 THICK = 0.14                                          # m, block thickness
 LEVELS = 4                                            # Catmull-Clark levels of the surface the courses are cut on
@@ -44,6 +56,8 @@ CROWN = 0.25                                          # m, radius of the crown d
 COURSE = 0.45                                         # m, mean course height
 LENGTH = 0.7                                          # m, voussoir length along the course
 TARGET = 0.55                                         # m, edge length of the remeshed triangles (dual blocks)
+ARCH = 0.5                                            # m, depth of the edge arches
+ARCH_LENGTH = 0.6                                     # m, voussoir length along the edge arches
 ASSETS = "https://raw.githubusercontent.com/BlockResearchGroup/compas-RV/main/gitbook/.gitbook/assets/"
 VAULTS = {
     "creases": ASSETS + "examples_creases_8.json",
@@ -569,8 +583,8 @@ def courses_type(X, faces, supports, thick):
 
 
 # tiling 2: dual blocks (RhinoVAULT Materialization)
-def dual_type(X, faces, supports, thick, target=None):
-    """RhinoVAULT Materialization: triangles, remeshed, dual with boundary, corners on the supports, blocks."""
+def dual_type(X, faces, supports, target=None):
+    """RhinoVAULT Materialization: triangles, remeshed, dual with boundary, corners on the supports."""
     # a smooth surface to remesh on: 2 Catmull-Clark levels of the thrust diagram
     V, F, _ = smooth(X, faces, 2)
     tris = [[f[0], f[i], f[i + 1]] for f in F for i in range(1, len(f) - 1)]
@@ -628,26 +642,238 @@ def dual_type(X, faces, supports, thick, target=None):
             dual.collapse_edge((v, nb), t=1, allow_boundary=True)
         except Exception:
             pass
-    # blocks: each face offset along vertex normals, flat top (best-fit plane), as in 010_blocks
-    blocks = []
-    normals = {}
-    for v in dual.vertices():
-        n = np.array(dual.vertex_normal(v))
-        normals[v] = n if n[2] >= 0 else -n
+    return dual
+
+
+
+def lscm(V, T, pin):
+    """Least squares conformal map (Levy et al. 2002); pin = two vertex indices -> (0, 0) and (1, 0) scaled."""
+    a, b, c = V[T[:, 0]], V[T[:, 1]], V[T[:, 2]]
+    e1 = b - a
+    L1 = np.linalg.norm(e1, axis=1)
+    x = e1 / L1[:, None]
+    n = np.cross(e1, c - a)
+    A2 = np.linalg.norm(n, axis=1)
+    n /= A2[:, None]
+    y = np.cross(n, x)
+    P = np.stack([np.zeros((len(T), 2)), np.c_[L1, np.zeros(len(T))], np.c_[((c - a) * x).sum(1), ((c - a) * y).sum(1)]], 1)
+    rows, cols, wr, wi = [], [], [], []
+    s = 1 / np.sqrt(A2)
+    for j in range(3):
+        k, l = (j + 1) % 3, (j + 2) % 3
+        rows.append(np.arange(len(T))); cols.append(T[:, j])
+        wr.append((P[:, l, 0] - P[:, k, 0]) * s); wi.append((P[:, l, 1] - P[:, k, 1]) * s)
+    rows, cols, wr, wi = map(np.concatenate, (rows, cols, wr, wi))
+    m, nv = len(T), len(V)
+    Mr = sp.csr_matrix((wr, (rows, cols)), shape=(m, nv))
+    Mi = sp.csr_matrix((wi, (rows, cols)), shape=(m, nv))
+    A = sp.bmat([[Mr, -Mi], [Mi, Mr]]).tocsc()
+    d = np.linalg.norm(V[pin[0]] - V[pin[1]])
+    fixed_idx = np.array([pin[0], pin[1], nv + pin[0], nv + pin[1]])
+    fixed_val = np.array([0.0, d, 0.0, 0.0])
+    free = np.setdiff1d(np.arange(2 * nv), fixed_idx)
+    rhs = -A[:, fixed_idx] @ fixed_val
+    Af = A[:, free]
+    sol = sla.spsolve((Af.T @ Af).tocsc(), Af.T @ rhs)
+    U = np.zeros(2 * nv)
+    U[free] = sol
+    U[fixed_idx] = fixed_val
+    return np.c_[U[:nv], U[nv:]]
+
+
+def free_runs(loops, S):
+    """Runs of free boundary between supports (each run includes the support vertex at both ends)."""
+    S = set(S)
+    runs = []
+    for L in loops:
+        sup = [i for i, v in enumerate(L) if v in S]
+        if not sup:
+            runs.append((L + L[:1], True))
+            continue
+        order = L[sup[0]:] + L[:sup[0]] + [L[sup[0]]]
+        cur = [order[0]]
+        for v in order[1:]:
+            cur.append(v)
+            if v in S:
+                if any(u not in S for u in cur[1:-1]):
+                    runs.append((cur, False))
+                cur = [v]
+    return runs
+
+
+def arch_dual(X, faces, supports, thick, target, A, Wa, levels):
+    """Tiling 2: edge arches along the free edges, the dual cells of the remeshed surface inside them."""
+    V, Q, _ = smooth(X, faces, levels)
+    T = np.array([[f[0], f[i], f[i + 1]] for f in Q for i in range(1, len(f) - 1)])
+    a, b, c = V[T[:, 0]], V[T[:, 1]], V[T[:, 2]]
+    nt = np.cross(b - a, c - a); nt /= np.linalg.norm(nt, axis=1)[:, None]; nt[nt[:, 2] < 0] *= -1
+    nv = np.zeros_like(V)
+    for k in range(3):
+        np.add.at(nv, T[:, k], nt)
+    nv /= np.linalg.norm(nv, axis=1)[:, None]
+    loops = boundary_loops(Q)
+    S = sources(X, supports, V, loops)
+    big = max(loops, key=len)
+    UV = lscm(V, T, [big[0], big[len(big) // 2]])
+    runs = free_runs(loops, S)
+    free = sorted({v for r, _ in runs for v in r if v not in set(S)})
+    solver = pp3d.MeshHeatMethodDistanceSolver(V, T, t_coef=10.0)
+    dB = solver.compute_distance_multisource(free)
+    blocks, band_polys = [], []
+    # 1. the arches
+    band = np.where(dB[T].min(1) <= A)[0]
+    bv = np.unique(T[band])
+    Dv = np.full((len(V), len(runs)), 1e6)
+    SV = np.zeros((len(V), len(runs)))
+    lens = []
+    for ri, (r, closed) in enumerate(runs):
+        s, d, L = project(V[bv], V[r])
+        Dv[bv, ri] = d; SV[bv, ri] = s; lens.append(L)
+    for ri, (r, closed) in enumerate(runs):
+        other = np.delete(Dv, ri, axis=1).min(1) if len(runs) > 1 else np.full(len(V), 1e6)
+        gap = np.clip(Dv[:, ri] - other, -1e3, 1e3)
+        tt = band[(gap[T[band]] <= 0).any(1)]
+        L = lens[ri]
+        n = max(2, int(round(L / Wa)))
+        cuts = np.linspace(0, L, n + 1)
+        if closed:
+            iv = [(cuts[i], cuts[i + 1]) for i in range(n)]
+        else:
+            iv = [(-1e9 if i == 0 else cuts[i], 1e9 if i == n - 1 else cuts[i + 1]) for i in range(n)]
+        for s0, s1 in iv:
+            polys = []
+            for t in tt:
+                tv = T[t]
+                ss = SV[tv, ri].copy()
+                shifts = [0.0]
+                if closed:
+                    if np.ptp(ss) > L / 2:
+                        ss = np.where(ss < L / 2, ss + L, ss)
+                    shifts = [-L, 0.0, L]
+                for sh in shifts:
+                    s2 = ss + sh
+                    if s2.max() < s0 or s2.min() > s1:
+                        continue
+                    poly = [(V[v], np.array([s2[i], dB[v], gap[v], UV[v, 0], UV[v, 1]]), nt[t]) for i, v in enumerate(tv)]
+                    poly = clip_half(poly, 2, 0.0, False)
+                    poly = clip_half(poly, 1, A, False) if poly else poly
+                    if poly and s0 > -1e8:
+                        poly = clip_half(poly, 0, s0, True)
+                    if poly and s1 < 1e8:
+                        poly = clip_half(poly, 0, s1, False)
+                    if len(poly) >= 3:
+                        polys.append(poly)
+            if polys:
+                m, l = solid(polys, thick)
+                blocks.append(("arch", m, l))
+                band_polys += [Polygon([p[1][3:5] for p in poly]).buffer(1e-6) for poly in polys]
+    n_arch = len(blocks)
+    # 2. the dual cells inside the arches
+    dual = dual_type(X, faces, supports, target)
+    band = unary_union(band_polys).buffer(1e-5)
+    rings = [Polygon(UV[L]).buffer(0) for L in loops]
+    rings.sort(key=lambda p: -p.area)
+    outline = rings[0]
+    for h in rings[1:]:
+        outline = outline.difference(h)
+    inside = outline.difference(band)
+    tri2 = Triangulation(UV[:, 0], UV[:, 1], T)
+    finder = tri2.get_trifinder()
+    tree = cKDTree(UV)
+    tree3 = cKDTree(V)
+    tri_of = {}
+    for t, f in enumerate(T):
+        for v in f:
+            tri_of.setdefault(v, []).append(t)
+
+    def to_uv(p):
+        _, i = tree3.query(p)
+        best = None
+        for t in tri_of[i]:
+            A0, B0, C0 = V[T[t]]
+            n = nt[t]
+            q = p - np.dot(p - A0, n) * n
+            M = np.c_[B0 - A0, C0 - A0]
+            uv = np.linalg.lstsq(M, q - A0, rcond=None)[0]
+            w = np.r_[1 - uv.sum(), uv]
+            err = np.abs(np.minimum(w, 0)).sum()
+            if best is None or err < best[0]:
+                best = (err, np.clip(w, 0, 1) / np.clip(w, 0, 1).sum() @ UV[T[t]])
+        return best[1]
+
+    def lift(xy):
+        """Plan points onto the smooth surface (with the vertex normal of the nearest vertex)."""
+        xy = np.asarray(xy)
+        t = finder(xy[:, 0], xy[:, 1])
+        out = np.zeros((len(xy), 3))
+        _, near = tree.query(xy)
+        for i, (p, ti) in enumerate(zip(xy, t)):
+            if ti < 0:
+                out[i] = V[near[i]]
+                continue
+            A0, B0, C0 = UV[T[ti]]
+            M = np.c_[B0 - A0, C0 - A0]
+            u, v = np.linalg.solve(M, p - A0)
+            P3 = V[T[ti]]
+            out[i] = P3[0] + u * (P3[1] - P3[0]) + v * (P3[2] - P3[0])
+        return out, nv[near]
+
+    keys = list(dual.vertices())
+    pid = {v: i for i, v in enumerate(keys)}
+    P0 = np.array([dual.vertex_coordinates(v) for v in keys])
+    Q0 = np.array([to_uv(p) for p in P0])
+    cells = []
     for f in dual.faces():
-        vs = dual.face_vertices(f)
-        mid = np.array([dual.vertex_coordinates(v) for v in vs])
-        N = np.array([normals[v] for v in vs])
-        bot, top = mid - N * thick / 2, mid + N * thick / 2
-        c = top.mean(0)
-        _, _, vt = np.linalg.svd(top - c)
-        n = vt[2]
-        flat = np.array([b + np.dot(c - b, n) / np.dot(t - b, n) * (t - b) for b, t in zip(bot, top)])
-        k = len(vs)
-        faces_ = [list(range(k))[::-1], list(range(k, 2 * k))] + [[i, (i + 1) % k, k + (i + 1) % k, k + i] for i in range(k)]
-        m = Mesh.from_vertices_and_faces(np.vstack([bot, flat]).tolist(), faces_)
-        blocks.append((f, m, [flat]))
-    return dual, blocks
+        poly = Polygon(Q0[[pid[v] for v in dual.face_vertices(f)]])
+        if not poly.is_valid:
+            poly = poly.buffer(0)
+        rest = poly.intersection(inside)
+        for g in getattr(rest, "geoms", [rest]):
+            if g.geom_type == "Polygon" and g.area > 1e-4 and outline.buffer(0.02).contains(g.representative_point()):
+                cells.append(g)
+    full = np.median([c.area for c in cells])
+    covered = unary_union([c.buffer(1e-6) for c in cells])
+    holes_left = inside.difference(covered)
+    for g in getattr(holes_left, "geoms", [holes_left]):
+        if g.geom_type == "Polygon" and g.area > 0.005 and g.area / g.length > 0.02:
+            cells.append(g)
+    tree_c = STRtree(cells)
+    order = sorted(range(len(cells)), key=lambda i: cells[i].area)
+    owner = list(range(len(cells)))
+    def root(i):
+        while owner[i] != i:
+            i = owner[i]
+        return i
+    geoms = {i: cells[i] for i in range(len(cells))}
+    for i in order:
+        if cells[i].area >= 0.45 * full or root(i) != i:
+            continue
+        best = None
+        for j in tree_c.query(cells[i].buffer(1e-3)):
+            j = root(int(j))
+            if j == i:
+                continue
+            L = geoms[i].buffer(1e-3).intersection(geoms[j]).area
+            if L > 0 and (best is None or geoms[j].area < best[1]):
+                best = (j, geoms[j].area)
+        if best:
+            j = best[0]
+            u = unary_union([geoms[j].buffer(2e-3), geoms[i].buffer(2e-3)]).buffer(-2e-3)
+            if u.geom_type == "Polygon":
+                geoms[j] = u
+                owner[i] = j
+                del geoms[i]
+    for i, g in geoms.items():
+        g = segmentize(g, 0.05)
+        tris = constrained_delaunay_triangles(g)
+        polys = []
+        for tr in tris.geoms:
+            c = np.array(tr.exterior.coords)[:-1]
+            pts, nrm = lift(c)
+            polys.append([(pts[k], None, nrm[k]) for k in range(3)])
+        m, l = solid(polys, thick)
+        blocks.append(("cell", m, l))
+    return V, blocks, n_arch
 
 
 # 4. every vault: both tilings
@@ -655,10 +881,10 @@ results = {}
 for name, url in VAULTS.items():
     X, faces, supports, force = load_thrust(url)
     V, blocks, courses = courses_type(X, faces, supports, THICK)
-    dual, dual_blocks = dual_type(X, faces, supports, THICK, TARGET)
+    _, dual_blocks, arches = arch_dual(X, faces, supports, THICK, TARGET, ARCH, ARCH_LENGTH, LEVELS)
     results[name] = V, blocks, dual_blocks
-    print(f"{name}: {courses} courses, {len(blocks)} voussoirs | {len(dual_blocks)} dual blocks")
-# viewer: one column per vault, the staggered voussoirs above, the dual blocks below
+    print(f"{name}: {courses} courses, {len(blocks)} voussoirs | {arches} arch voussoirs, {len(dual_blocks) - arches} dual blocks")
+# viewer: one column per vault, the staggered voussoirs above, the dual blocks with edge arches below
 if SHOW:
     from compas.colors import Color
     from compas.geometry import Polyline
