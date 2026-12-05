@@ -3,9 +3,9 @@
 In vertical equilibrium the supports of the thrust network need not lie on one level. Here every leaf of the graph
 carries its height as its z: TNA keeps those supports where they are and finds the compression-only network between
 them for a given crown height. The deck becomes a smooth ramp from one level to another at the pitch of an ordinary
-stair, 30 to 35 degrees over arms about 6 m long, cut into the blocks of step 5: three blocks meeting at every branch,
-rings of voussoirs around them and walkways one block wide; every balustrade ends in a steel shoe on its level, and the
-terraces take the thrust of the lifted feet.
+stair, 30 to 35 degrees over arms about 6 m long, cut into the blocks of step 5, one per segment of the skeleton with
+straight joints; every balustrade ends in a steel shoe on its level, and the terraces take the thrust of the lifted
+feet.
 
 - stairwell: flights around an open well, two from the ground and two from the upper floor 3.6 m up.
 - Y ramp: two arms on the ground, one arm to a terrace 3.6 m up.
