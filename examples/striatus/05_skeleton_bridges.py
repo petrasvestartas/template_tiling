@@ -491,7 +491,7 @@ def show(bridges, spacing=22.0, columns=3, view=None):
     for k, (name, parts) in enumerate(bridges.items()):
         move = Translation.from_vector([spacing * (k % columns), -spacing * (k // columns), 0])
         group = viewer.scene.add_group(name=name)
-        for key, shade in (("deck", 70), ("steps", 80), ("balustrades", 45), ("shoes", 15)):
+        for key, shade in (("deck", 70), ("steps", 80), ("balustrades", 45), ("shoes", 15), ("floors", 85)):
             for block in parts.get(key, []):
                 group.add(block.transformed(move), facecolor=Color.grey().lightened(shade), show_lines=False)
                 for edge in block.edges():
