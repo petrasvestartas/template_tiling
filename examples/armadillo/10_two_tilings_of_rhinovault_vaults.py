@@ -22,16 +22,17 @@ Tiling 2, uniform planar blocks (the dual cells of RhinoVAULT's Materialization 
 1. the smooth thrust surface (LEVELS) mapped flat by a least squares conformal map, which keeps the 3D area per map
    area (the drop-downs vault folds over itself in plan, so the plan cannot be used);
 2. agents: one row along every boundary piece, every CELL along it, half of EDGE_DEPTH inside (half of SUPPORT on a
-   support), sliding along their row only; one fixed agent in every corner sharper than CORNER (a tip sharper than
-   TIP chamfered CHAMFER from its end); inside, as many agents as hexagons of width CELL fit, placed at random
+   support), sliding along their row only; one fixed agent in every corner sharper than CORNER or (round an opening)
+   wider than REFLEX (a tip sharper than TIP chamfered CHAMFER from its end); inside, as many agents as hexagons of width CELL fit, placed at random
    and relaxed to the centroids of their Voronoi cells (centroids weighted so the cells come out of equal 3D area);
 3. AGENT_STEPS steps in which every agent goes to the weighted average of its behaviours' moves: to its cell's
    centroid, away from neighbours closer than CELL, toward the neighbour across a joint shorter than SHORT, every
    joint toward the hexagon edge CELL / sqrt(3), a small cell toward a bigger neighbour, and an edge agent midway
    between its two nearest inner agents (STAGGER: edge blocks become pentagons, not rectangles); SEEDS picks, per vault,
    the random start with the fewest pentagons and heptagons;
-4. the cells clipped to the outline; a block smaller than MERGE of a hexagon or thinner than THIN joins the
-   neighbour that gives the most compact block; lifted onto the surface; joints still shorter than COLLAPSE close;
+4. the cells clipped to the outline; a block smaller than MERGE of a hexagon, thinner than THIN, stretched more
+   than STRETCH or with a joint on the outline shorter than COLLAPSE joins the neighbour that gives the most compact
+   block; lifted onto the surface; joints still shorter than COLLAPSE close;
 5. planar blocks: top and bottom = the cell's average plane offset by half of THICK; every joint one plane through
    the joint edge containing the mean of the two cells' normals (shared by both blocks); along the outline one
    plane per run; corners where the side planes meet the top and the bottom plane.
@@ -72,11 +73,13 @@ SHORT = 0.30                                          # m, joints shorter than t
 COLLAPSE = 0.12                                       # m, joints still shorter close to one vertex
 TURN = 25.0                                           # degrees, outline turn that starts a new block side
 CORNER = 110.0                                        # degrees, interior angle below which the outline has a corner
-TIP = 50.0                                            # degrees, corners sharper than this are chamfered
+REFLEX = 230.0                                        # degrees, inner corners (of an opening) above this get an agent
+STRETCH = 1.8                                         # blocks longer than this times their width join a neighbour
+TIP = 75.0                                            # degrees, corners sharper than this are chamfered
 THIN = 0.5                                            # blocks less compact than this join a neighbour
 MERGE = 0.55                                          # blocks smaller than this share of a hexagon join a neighbour
 STAGGER = 8.0                                         # weight of the stagger behaviour of the edge agents
-CHAMFER = 0.15                                        # m, chamfer distance from a sharp tip
+CHAMFER = 0.2                                         # m, chamfer distance from a sharp tip
 SEEDS = {"creases": 0, "drop-downs": 0, "lips": 0, "calgary": 1}  # random start per vault
 ASSETS = "https://raw.githubusercontent.com/BlockResearchGroup/compas-RV/main/gitbook/.gitbook/assets/"
 VAULTS = {
@@ -707,7 +710,7 @@ def planar_blocks(cells, lift, thick):
                 E.setdefault((min(a, b), max(a, b)), []).append(ci)
         return E
 
-    # joints still shorter than COLLAPSE between two inner 3-valent vertices become one vertex
+    # joints still shorter than COLLAPSE become one vertex (on the outline if one end is there)
     E = edge_cells(F)
     outer = {v for e, cs in E.items() if len(cs) == 1 for v in e}
     valence = {}
@@ -718,9 +721,13 @@ def planar_blocks(cells, lift, thick):
     for (a, b), cs in sorted(E.items(), key=lambda kv: np.linalg.norm(P[kv[0][0]] - P[kv[0][1]])):
         if np.linalg.norm(P[a] - P[b]) >= COLLAPSE:
             break
-        if len(cs) == 2 and a not in outer and b not in outer and to[a] == a and to[b] == b and valence[a] >= 3 and valence[b] >= 3:
+        if len(cs) != 2 or to[a] != a or to[b] != b or valence[a] < 3 or valence[b] < 3 or (a in outer and b in outer):
+            continue
+        if b in outer:                                  # an end on the outline stays there
+            a, b = b, a
+        if a not in outer:
             P[a] = (P[a] + P[b]) / 2
-            to[b] = a
+        to[b] = a
     F2 = []
     for f in F:
         g = []
@@ -756,6 +763,9 @@ def planar_blocks(cells, lift, thick):
                 d0, d1 = P[f[k]] - P[f[k - 1]], P[f[(k + 1) % n]] - P[f[k]]
                 if np.degrees(np.arccos(np.clip(d0 @ d1 / np.linalg.norm(d0) / np.linalg.norm(d1), -1, 1))) > TURN:
                     K.append(k)
+        # an outline turn closer than COLLAPSE to the next corner is dropped (no tiny side along the edge)
+        K = [k for j, k in enumerate(K) if not (nb[k - 1] < 0 and nb[k] < 0 and len(K) > 3 and min(
+            np.linalg.norm(P[f[k]] - P[f[K[j - 1]]]), np.linalg.norm(P[f[k]] - P[f[K[(j + 1) % len(K)]]])) < COLLAPSE)]
         if len(K) < 3:
             K = sorted(set(K) | set(np.linspace(0, n, 4, endpoint=False).astype(int)))
         sides = []
@@ -870,9 +880,9 @@ def uniform_blocks(X, faces, supports, thick, h, depth, seed, levels):
             k = 1 / scale(p)[0]
             if not outline.contains(Point(p + 0.05 * k * bis)):
                 bis, ang = -bis, 360 - ang
-            if ang < CORNER:
+            if ang < CORNER or ang > REFLEX:
                 found.append((ang, i, p, bis, k))
-        for ang, i, p, bis, k in sorted(found):            # sharpest first, one corner per 0.6 m of edge
+        for ang, i, p, bis, k in sorted(found, key=lambda f: min(f[0], 360 - f[0])):  # sharpest first, 0.6 m apart
             if all(np.linalg.norm(p - q) / k > 0.6 for _, _, q, _, _ in corners):
                 corners.append((ang, i, p, bis, k))
     for ang, i, p, bis, k in corners:
@@ -885,7 +895,7 @@ def uniform_blocks(X, faces, supports, thick, h, depth, seed, levels):
                 outline = max(outline.geoms, key=lambda g: g.area)
     corner_agents = []
     for ang, i, p, bis, k in corners:
-        r = min(depth / 2 / np.sin(np.radians(ang) / 2), 0.5 * h)
+        r = min(depth / 2 / np.sin(np.radians(min(ang, 180)) / 2), 0.5 * h)
         if ang < TIP:
             r = max(r, CHAMFER + depth / 4)
         q = p + r * k * bis
@@ -1087,7 +1097,7 @@ def uniform_blocks(X, faces, supports, thick, h, depth, seed, levels):
 
     # 5. final cells; a cell smaller than MERGE of the hexagon area (3D), or thin (compactness 4 pi A / P^2 below
     #    THIN, in the map, which keeps shapes), joins the neighbour that gives the most compact block, as long as
-    #    the two stay one block of normal size (exact union, the shared Voronoi vertices stay)
+    #    the merged block is not too big or stretched (exact union, the shared Voronoi vertices stay)
     final = [c for c in cells(seeds) if c is not None and c.area > 1e-6]
     target = 0.866 * h * h
 
@@ -1098,16 +1108,28 @@ def uniform_blocks(X, faces, supports, thick, h, depth, seed, levels):
     while merged:
         merged = False
         A3 = [area3_of(c) for c in final]
-        bad = [i for i in np.argsort(A3) if A3[i] < MERGE * target or compact(final[i]) < THIN]
+        def sketchy(c, a3):
+            xy = np.array(c.exterior.coords)[:-1]
+            sv = np.linalg.svd(xy - xy.mean(0))[1]
+            sc_ = scale(xy)
+            e3 = np.linalg.norm(xy - np.roll(xy, -1, 0), axis=1) * (sc_ + np.roll(sc_, -1)) / 2
+            on_outline = c.boundary.intersection(outline.boundary).length > 0
+            return (a3 < MERGE * target or compact(c) < THIN or sv[0] > STRETCH * sv[1]
+                    or (on_outline and e3.min() < COLLAPSE))
+
+        bad = [i for i in np.argsort(A3) if sketchy(final[i], A3[i])]
         for i in bad:
             c = final[i]
             options = []
             for j, g in enumerate(final):
-                if j == i or A3[i] + A3[j] > 1.6 * target or c.boundary.intersection(g.boundary).length <= 0:
+                if j == i or A3[i] + A3[j] > 1.45 * target or c.boundary.intersection(g.boundary).length <= 0:
                     continue
                 u = unary_union([g, c])
                 if u.geom_type == "Polygon" and not u.interiors:
-                    options.append((compact(u), j, u))
+                    xy = np.array(u.exterior.coords)[:-1]
+                    sv = np.linalg.svd(xy - xy.mean(0))[1]
+                    if sv[0] <= STRETCH * sv[1]:                # the merged block must not be stretched itself
+                        options.append((compact(u), j, u))
             if options:
                 _, j, u = max(options, key=lambda o: o[0])
                 final = [g for k, g in enumerate(final) if k not in (i, j)] + [u]
