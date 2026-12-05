@@ -1,4 +1,4 @@
-"""Step 10: two tilings of RhinoVAULT vaults, staggered courses and the dual blocks of the Materialization chapter.
+"""Step 10: two tilings of RhinoVAULT vaults, staggered courses and uniform planar blocks.
 
 The vaults are BRG's own RhinoVAULT example sessions (creases, drop-downs, lips; RhinoVAULT manual, examples) and the
 Calgary 2025 workshop vault (RhinoVAULT manual, Materialization), read from their session files: the thrust diagram
@@ -17,16 +17,21 @@ Tiling 1, smooth courses and staggered voussoirs (the Armadillo logic):
    (a staggered bond); pieces smaller than a third of a voussoir at a free edge join their neighbour; the course at
    a summit is one keystone; every voussoir is cut from the surface and offset by half of THICK to both sides.
 
-Tiling 2, the dual blocks of RhinoVAULT's Materialization chapter, held by edge arches:
+Tiling 2, uniform planar blocks (the dual cells of RhinoVAULT's Materialization chapter, made uniform):
 
-1. the thrust surface (one Catmull-Clark level) split into triangles and remeshed to TARGET, the new vertices pulled
-   back onto the smooth surface, all boundary loops fixed; its dual with the boundary, the corners moved onto the
-   supports, the 2-valent straight boundary vertices removed;
-2. edge arches: along every free edge, from support to support, a band ARCH deep (heat-method distance to the free
-   edge) cut into voussoirs of equal length (about ARCH_LENGTH) by joints square to the edge;
-3. the dual cells fill the surface inside the arches (cut on a least squares conformal map of the surface, as the
-   drop-downs vault folds over itself in plan); a piece of a cell smaller than half a cell joins its neighbour;
-4. every arch voussoir and cell offset by half of THICK to both sides.
+1. the smooth thrust surface (LEVELS) mapped flat by a least squares conformal map, which keeps the 3D area per map
+   area (the drop-downs vault folds over itself in plan, so the plan cannot be used);
+2. agents: one row along every boundary piece, every CELL along it, half of EDGE_DEPTH inside (half of SUPPORT on a
+   support), sliding along their row only; inside, as many agents as hexagons of width CELL fit, placed at random
+   and relaxed to the centroids of their Voronoi cells (centroids weighted so the cells come out of equal 3D area);
+3. AGENT_STEPS steps in which every agent goes to the weighted average of its behaviours' moves: to its cell's
+   centroid, away from neighbours closer than CELL, toward the neighbour across a joint shorter than SHORT, every
+   joint toward the hexagon edge CELL / sqrt(3), a small cell toward a bigger neighbour; SEEDS picks, per vault,
+   the random start with the fewest pentagons and heptagons;
+4. the cells clipped to the outline and lifted onto the surface; joints still shorter than COLLAPSE close;
+5. planar blocks: top and bottom = the cell's average plane offset by half of THICK; every joint one plane through
+   the joint edge containing the mean of the two cells' normals (shared by both blocks); along the outline one
+   plane per run; corners where the side planes meet the top and the bottom plane.
 
     pip install compas compas_viewer scipy potpourri3d shapely matplotlib
     python 10_two_tilings_of_rhinovault_vaults.py
@@ -40,12 +45,12 @@ import potpourri3d as pp3d
 import scipy.sparse as sp
 import scipy.sparse.linalg as sla
 from compas.datastructures import Mesh
-from compas.datastructures.mesh.remesh import trimesh_remesh
 from matplotlib.tri import Triangulation
+from scipy.spatial import Voronoi
 from scipy.spatial import cKDTree
-from shapely import STRtree
 from shapely import constrained_delaunay_triangles
-from shapely import segmentize
+from shapely.geometry import MultiPoint
+from shapely.geometry import Point
 from shapely.geometry import Polygon
 from shapely.ops import unary_union
 
@@ -55,9 +60,15 @@ SMOOTHING = 30.0                                      # heat-method time step (x
 CROWN = 0.25                                          # m, radius of the crown disk round every summit
 COURSE = 0.45                                         # m, mean course height
 LENGTH = 0.7                                          # m, voussoir length along the course
-TARGET = 0.55                                         # m, edge length of the remeshed triangles (dual blocks)
-ARCH = 0.5                                            # m, depth of the edge arches
-ARCH_LENGTH = 0.6                                     # m, voussoir length along the edge arches
+CELL = 0.62                                           # m, width of the hexagonal blocks (and edge block length)
+EDGE_DEPTH = 0.53                                     # m, depth of the blocks along a free edge (= hexagon area)
+SUPPORT = 0.5                                         # m, depth of the blocks on a support
+LLOYD = 150                                           # relaxation steps of the inner cells
+AGENT_STEPS = 40                                      # agent steps
+SHORT = 0.30                                          # m, joints shorter than this are pulled longer
+COLLAPSE = 0.12                                       # m, joints still shorter close to one vertex
+TURN = 25.0                                           # degrees, outline turn that starts a new block side
+SEEDS = {"creases": 0, "drop-downs": 0, "lips": 0, "calgary": 1}  # random start per vault
 ASSETS = "https://raw.githubusercontent.com/BlockResearchGroup/compas-RV/main/gitbook/.gitbook/assets/"
 VAULTS = {
     "creases": ASSETS + "examples_creases_8.json",
@@ -582,72 +593,31 @@ def courses_type(X, faces, supports, thick):
     return V, blocks, len(levels) - 1
 
 
-# tiling 2: dual blocks (RhinoVAULT Materialization)
-def dual_type(X, faces, supports, target=None):
-    """RhinoVAULT Materialization: triangles, remeshed, dual with boundary, corners on the supports."""
-    # a smooth surface to remesh on: 2 Catmull-Clark levels of the thrust diagram
-    V, F, _ = smooth(X, faces, 2)
-    tris = [[f[0], f[i], f[i + 1]] for f in F for i in range(1, len(f) - 1)]
-    V1, F1, _ = smooth(X, faces, 1)
-    trimesh = Mesh.from_vertices_and_faces(V1.tolist(), [[f[0], f[i], f[i + 1]] for f in F1 for i in range(1, len(f) - 1)])
-    bnd = set(v for loop in trimesh.vertices_on_boundaries() for v in loop)
-    length = target or np.mean([trimesh.edge_length(e) for e in trimesh.edges()])
-    tree = cKDTree(V)
-    tri_of = {}
-    for t, f in enumerate(tris):
-        for v in f:
-            tri_of.setdefault(v, []).append(t)
-    TV = V[np.array(tris)]
-
-    def project(mesh, k, args):
-        for v in mesh.vertices():
-            if v in bnd or mesh.is_vertex_on_boundary(v):
-                continue
-            p = np.array(mesh.vertex_coordinates(v))
-            _, i = tree.query(p)
-            best = None
-            for t in tri_of[i]:
-                a, b, c = TV[t]
-                n = np.cross(b - a, c - a); n /= np.linalg.norm(n)
-                q = p - np.dot(p - a, n) * n
-                d = np.linalg.norm(q - p)
-                if best is None or d < best[0]:
-                    best = (d, q)
-            mesh.vertex_attributes(v, "xyz", best[1].tolist())
-
-    # boundary: the smooth boundary of the refined surface, sampled at the target length
-    trimesh_remesh(trimesh, length, kmax=300, tol=0.1, allow_boundary_split=False, fixed=list(bnd), callback=project)
-    dual = trimesh.dual(include_boundary=True)
-    # corners onto the supports
-    keys = list(dual.vertices())
-    P = np.array([dual.vertex_coordinates(v) for v in keys])
-    dtree = cKDTree(P)
-    corners = set()
-    for s in supports:
-        _, i = dtree.query(X[s])
-        dual.vertex_attributes(keys[i], "xyz", X[s].tolist())
-        corners.add(keys[i])
-    # simplification: 2-valent straight boundary vertices go
-    for v in list(dual.vertices_on_boundary()):
-        if v in corners or not dual.has_vertex(v) or dual.vertex_degree(v) != 2:
+# tiling 2: uniform planar blocks (dual cells relaxed by agents)
+def boundary_pieces(loops, S):
+    """Boundary pieces: (vertex list, closed, free), split where free and supported boundary meet."""
+    S = set(S)
+    out = []
+    for L in loops:
+        flags = [v in S for v in L]
+        if all(f == flags[0] for f in flags):
+            out.append((L + L[:1], True, not flags[0]))
             continue
-        a, b = dual.vertex_neighbors(v)
-        e0 = np.subtract(dual.vertex_coordinates(a), dual.vertex_coordinates(v))
-        e1 = np.subtract(dual.vertex_coordinates(b), dual.vertex_coordinates(v))
-        ang = np.degrees(np.arccos(np.clip(np.dot(e0, e1) / np.linalg.norm(e0) / np.linalg.norm(e1), -1, 1)))
-        if abs(ang - 180) > 30 or np.linalg.norm(e0) + np.linalg.norm(e1) > 1.3 * length:
-            continue
-        try:
-            nb = a if dual.has_edge((v, a)) else b
-            dual.collapse_edge((v, nb), t=1, allow_boundary=True)
-        except Exception:
-            pass
-    return dual
-
+        k = next(i for i in range(len(L)) if flags[i] != flags[i - 1])
+        L2, F2 = L[k:] + L[:k], flags[k:] + flags[:k]
+        cur = [L2[0]]
+        for v, f, fp in zip(L2[1:], F2[1:], F2[:-1]):
+            if f != fp:
+                out.append((cur + [v], False, not fp))
+                cur = [v]
+            else:
+                cur.append(v)
+        out.append((cur + [L2[0]], False, not F2[-1]))
+    return out
 
 
 def lscm(V, T, pin):
-    """Least squares conformal map (Levy et al. 2002); pin = two vertex indices -> (0, 0) and (1, 0) scaled."""
+    """Least squares conformal map (Levy et al. 2002); pin = two vertex indices -> (0, 0) and (d, 0)."""
     a, b, c = V[T[:, 0]], V[T[:, 1]], V[T[:, 2]]
     e1 = b - a
     L1 = np.linalg.norm(e1, axis=1)
@@ -681,199 +651,385 @@ def lscm(V, T, pin):
     return np.c_[U[:nv], U[nv:]]
 
 
-def free_runs(loops, S):
-    """Runs of free boundary between supports (each run includes the support vertex at both ends)."""
-    S = set(S)
-    runs = []
-    for L in loops:
-        sup = [i for i, v in enumerate(L) if v in S]
-        if not sup:
-            runs.append((L + L[:1], True))
-            continue
-        order = L[sup[0]:] + L[:sup[0]] + [L[sup[0]]]
-        cur = [order[0]]
-        for v in order[1:]:
-            cur.append(v)
-            if v in S:
-                if any(u not in S for u in cur[1:-1]):
-                    runs.append((cur, False))
-                cur = [v]
-    return runs
+def planar_blocks(cells, lift, thick):
+    """Blocks with planar faces from the cells (polygons in the conformal map): top and bottom = the cell's average
+    plane offset by half of thick; every joint = one plane through the joint edge containing the mean of the two
+    cells' normals, shared by both blocks; along the outline one plane per run through its chord containing the
+    cell normal; block corners = where consecutive side planes meet the top and the bottom plane."""
+    # shared vertices
+    pts, polys = [], []
+    for c in cells:
+        xy = np.array(c.exterior.coords)[:-1]
+        if not Polygon(xy).exterior.is_ccw:
+            xy = xy[::-1]
+        polys.append(list(range(len(pts), len(pts) + len(xy))))
+        pts += list(xy)
+    pts = np.array(pts)
+    parent = list(range(len(pts)))
+
+    def find(i):
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    for i, j in cKDTree(pts).query_pairs(1e-6):
+        parent[find(i)] = find(j)
+    ids, F = {}, []
+    for f in polys:
+        g = []
+        for v in f:
+            r = ids.setdefault(find(v), len(ids))
+            if not g or g[-1] != r:
+                g.append(r)
+        if g[0] == g[-1]:
+            g.pop()
+        F.append(g)
+    UV = np.zeros((len(ids), 2))
+    for k, r in ids.items():
+        UV[r] = pts[k]
+    P, Nv = lift(UV)
+
+    def edge_cells(F):
+        E = {}
+        for ci, f in enumerate(F):
+            for k in range(len(f)):
+                a, b = f[k], f[(k + 1) % len(f)]
+                E.setdefault((min(a, b), max(a, b)), []).append(ci)
+        return E
+
+    # joints still shorter than COLLAPSE between two inner 3-valent vertices become one vertex
+    E = edge_cells(F)
+    outer = {v for e, cs in E.items() if len(cs) == 1 for v in e}
+    valence = {}
+    for e in E:
+        for v in e:
+            valence[v] = valence.get(v, 0) + 1
+    to = list(range(len(P)))
+    for (a, b), cs in sorted(E.items(), key=lambda kv: np.linalg.norm(P[kv[0][0]] - P[kv[0][1]])):
+        if np.linalg.norm(P[a] - P[b]) >= COLLAPSE:
+            break
+        if len(cs) == 2 and a not in outer and b not in outer and to[a] == a and to[b] == b and valence[a] >= 3 and valence[b] >= 3:
+            P[a] = (P[a] + P[b]) / 2
+            to[b] = a
+    F2 = []
+    for f in F:
+        g = []
+        for v in f:
+            if not g or g[-1] != to[v]:
+                g.append(to[v])
+        if g[0] == g[-1]:
+            g.pop()
+        F2.append(g)
+    F = F2
+    E = edge_cells(F)
+    # cell normals (Newell)
+    nc = []
+    for f in F:
+        Q, n = P[f], np.zeros(3)
+        for k in range(len(Q)):
+            n += np.cross(Q[k], Q[(k + 1) % len(Q)])
+        n /= np.linalg.norm(n)
+        nc.append(-n if n @ Nv[f].sum(0) < 0 else n)
+    blocks = []
+    for ci, f in enumerate(F):
+        n = len(f)
+        nb = []
+        for k in range(n):
+            cs = E[(min(f[k], f[(k + 1) % n]), max(f[k], f[(k + 1) % n]))]
+            nb.append([c for c in cs if c != ci][0] if len(cs) == 2 else -1)
+        # corners: where the neighbour changes, or where the outline turns more than TURN degrees
+        K = []
+        for k in range(n):
+            if nb[k - 1] != nb[k]:
+                K.append(k)
+            elif nb[k] < 0:
+                d0, d1 = P[f[k]] - P[f[k - 1]], P[f[(k + 1) % n]] - P[f[k]]
+                if np.degrees(np.arccos(np.clip(d0 @ d1 / np.linalg.norm(d0) / np.linalg.norm(d1), -1, 1))) > TURN:
+                    K.append(k)
+        if len(K) < 3:
+            K = sorted(set(K) | set(np.linspace(0, n, 4, endpoint=False).astype(int)))
+        sides = []
+        for a, b in zip(K, K[1:] + K[:1]):
+            p, q = P[f[a]], P[f[b]]
+            mean = nc[ci] + nc[nb[a]] if nb[a] >= 0 else nc[ci]
+            m = np.cross(q - p, mean)
+            m /= np.linalg.norm(m)
+            sides.append((m, m @ (p + q) / 2))
+        centre = P[f].mean(0)
+        top, bottom = [], []
+        for s, k in enumerate(K):
+            (n0, d0), (n1, d1) = sides[s - 1], sides[s]
+            for offset, out in ((thick / 2, top), (-thick / 2, bottom)):
+                A = np.array([n0, n1, nc[ci]])
+                x = None
+                if abs(np.linalg.det(A)) > 1e-3:
+                    x = np.linalg.solve(A, [d0, d1, nc[ci] @ centre + offset])
+                    if np.linalg.norm(x - P[f[k]]) > 0.3:
+                        x = None
+                if x is None:
+                    x = P[f[k]] + (offset + nc[ci] @ (centre - P[f[k]])) * nc[ci]
+                out.append(x)
+        top, bottom = np.array(top), np.array(bottom)
+        m = len(K)
+        faces = [list(range(m)), [m + k for k in range(m)][::-1]]
+        faces += [[(k + 1) % m, k, m + k, m + (k + 1) % m] for k in range(m)]
+        blocks.append(("cell", Mesh.from_vertices_and_faces(np.vstack([top, bottom]).tolist(), faces), [top]))
+    return blocks
 
 
-def arch_dual(X, faces, supports, thick, target, A, Wa, levels):
-    """Tiling 2: edge arches along the free edges, the dual cells of the remeshed surface inside them."""
+def uniform_blocks(X, faces, supports, thick, h, depth, seed, levels):
+    """Tiling 2: uniform cells, a fixed row along every edge, relaxed by agents, then planar blocks."""
     V, Q, _ = smooth(X, faces, levels)
     T = np.array([[f[0], f[i], f[i + 1]] for f in Q for i in range(1, len(f) - 1)])
-    a, b, c = V[T[:, 0]], V[T[:, 1]], V[T[:, 2]]
-    nt = np.cross(b - a, c - a); nt /= np.linalg.norm(nt, axis=1)[:, None]; nt[nt[:, 2] < 0] *= -1
-    nv = np.zeros_like(V)
-    for k in range(3):
-        np.add.at(nv, T[:, k], nt)
-    nv /= np.linalg.norm(nv, axis=1)[:, None]
     loops = boundary_loops(Q)
     S = sources(X, supports, V, loops)
     big = max(loops, key=len)
     UV = lscm(V, T, [big[0], big[len(big) // 2]])
-    runs = free_runs(loops, S)
-    free = sorted({v for r, _ in runs for v in r if v not in set(S)})
-    solver = pp3d.MeshHeatMethodDistanceSolver(V, T, t_coef=10.0)
-    dB = solver.compute_distance_multisource(free)
-    blocks, band_polys = [], []
-    # 1. the arches
-    band = np.where(dB[T].min(1) <= A)[0]
-    bv = np.unique(T[band])
-    Dv = np.full((len(V), len(runs)), 1e6)
-    SV = np.zeros((len(V), len(runs)))
-    lens = []
-    for ri, (r, closed) in enumerate(runs):
-        s, d, L = project(V[bv], V[r])
-        Dv[bv, ri] = d; SV[bv, ri] = s; lens.append(L)
-    for ri, (r, closed) in enumerate(runs):
-        other = np.delete(Dv, ri, axis=1).min(1) if len(runs) > 1 else np.full(len(V), 1e6)
-        gap = np.clip(Dv[:, ri] - other, -1e3, 1e3)
-        tt = band[(gap[T[band]] <= 0).any(1)]
-        L = lens[ri]
-        n = max(2, int(round(L / Wa)))
-        cuts = np.linspace(0, L, n + 1)
-        if closed:
-            iv = [(cuts[i], cuts[i + 1]) for i in range(n)]
-        else:
-            iv = [(-1e9 if i == 0 else cuts[i], 1e9 if i == n - 1 else cuts[i + 1]) for i in range(n)]
-        for s0, s1 in iv:
-            polys = []
-            for t in tt:
-                tv = T[t]
-                ss = SV[tv, ri].copy()
-                shifts = [0.0]
-                if closed:
-                    if np.ptp(ss) > L / 2:
-                        ss = np.where(ss < L / 2, ss + L, ss)
-                    shifts = [-L, 0.0, L]
-                for sh in shifts:
-                    s2 = ss + sh
-                    if s2.max() < s0 or s2.min() > s1:
-                        continue
-                    poly = [(V[v], np.array([s2[i], dB[v], gap[v], UV[v, 0], UV[v, 1]]), nt[t]) for i, v in enumerate(tv)]
-                    poly = clip_half(poly, 2, 0.0, False)
-                    poly = clip_half(poly, 1, A, False) if poly else poly
-                    if poly and s0 > -1e8:
-                        poly = clip_half(poly, 0, s0, True)
-                    if poly and s1 < 1e8:
-                        poly = clip_half(poly, 0, s1, False)
-                    if len(poly) >= 3:
-                        polys.append(poly)
-            if polys:
-                m, l = solid(polys, thick)
-                blocks.append(("arch", m, l))
-                band_polys += [Polygon([p[1][3:5] for p in poly]).buffer(1e-6) for poly in polys]
-    n_arch = len(blocks)
-    # 2. the dual cells inside the arches
-    dual = dual_type(X, faces, supports, target)
-    band = unary_union(band_polys).buffer(1e-5)
-    rings = [Polygon(UV[L]).buffer(0) for L in loops]
-    rings.sort(key=lambda p: -p.area)
-    outline = rings[0]
-    for h in rings[1:]:
-        outline = outline.difference(h)
-    inside = outline.difference(band)
-    tri2 = Triangulation(UV[:, 0], UV[:, 1], T)
-    finder = tri2.get_trifinder()
+    a3 = np.linalg.norm(np.cross(V[T[:, 1]] - V[T[:, 0]], V[T[:, 2]] - V[T[:, 0]]), axis=1)
+    e1, e2 = UV[T[:, 1]] - UV[T[:, 0]], UV[T[:, 2]] - UV[T[:, 0]]
+    a2 = np.abs(e1[:, 0] * e2[:, 1] - e1[:, 1] * e2[:, 0])
+    density = a3 / np.maximum(a2, 1e-12)                   # 3D area per map area
+    finder = Triangulation(UV[:, 0], UV[:, 1], T).get_trifinder()
     tree = cKDTree(UV)
-    tree3 = cKDTree(V)
+    nt = np.cross(V[T[:, 1]] - V[T[:, 0]], V[T[:, 2]] - V[T[:, 0]])
+    nt[nt[:, 2] < 0] *= -1
+    nv = np.zeros_like(V)
+    for k in range(3):
+        np.add.at(nv, T[:, k], nt)
+    nv /= np.linalg.norm(nv, axis=1)[:, None]
     tri_of = {}
     for t, f in enumerate(T):
         for v in f:
             tri_of.setdefault(v, []).append(t)
 
-    def to_uv(p):
-        _, i = tree3.query(p)
-        best = None
-        for t in tri_of[i]:
-            A0, B0, C0 = V[T[t]]
-            n = nt[t]
-            q = p - np.dot(p - A0, n) * n
-            M = np.c_[B0 - A0, C0 - A0]
-            uv = np.linalg.lstsq(M, q - A0, rcond=None)[0]
-            w = np.r_[1 - uv.sum(), uv]
-            err = np.abs(np.minimum(w, 0)).sum()
-            if best is None or err < best[0]:
-                best = (err, np.clip(w, 0, 1) / np.clip(w, 0, 1).sum() @ UV[T[t]])
-        return best[1]
+    def locate(xy):
+        """Triangle and barycentric weights of map points (outside: nearest triangle, weights clipped)."""
+        xy = np.atleast_2d(xy)
+        _, near = tree.query(xy)
+        out = []
+        for p, ti, n in zip(xy, finder(xy[:, 0], xy[:, 1]), near):
+            best = None
+            for tj in ([ti] if ti >= 0 else tri_of[n]):
+                A0, B0, C0 = UV[T[tj]]
+                w = np.linalg.solve(np.c_[B0 - A0, C0 - A0], p - A0)
+                w = np.r_[1 - w.sum(), w]
+                err = np.abs(np.minimum(w, 0)).sum()
+                if best is None or err < best[0]:
+                    best = (err, tj, np.clip(w, 0, 1) / np.clip(w, 0, 1).sum())
+            out.append(best[1:])
+        return out
 
     def lift(xy):
-        """Plan points onto the smooth surface (with the vertex normal of the nearest vertex)."""
-        xy = np.asarray(xy)
-        t = finder(xy[:, 0], xy[:, 1])
-        out = np.zeros((len(xy), 3))
-        _, near = tree.query(xy)
-        for i, (p, ti) in enumerate(zip(xy, t)):
-            if ti < 0:
-                out[i] = V[near[i]]
-                continue
-            A0, B0, C0 = UV[T[ti]]
-            M = np.c_[B0 - A0, C0 - A0]
-            u, v = np.linalg.solve(M, p - A0)
-            P3 = V[T[ti]]
-            out[i] = P3[0] + u * (P3[1] - P3[0]) + v * (P3[2] - P3[0])
-        return out, nv[near]
+        L = locate(xy)
+        P = np.array([w @ V[T[t]] for t, w in L])
+        N = np.array([w @ nv[T[t]] for t, w in L])
+        return P, N / np.linalg.norm(N, axis=1)[:, None]
 
-    keys = list(dual.vertices())
-    pid = {v: i for i, v in enumerate(keys)}
-    P0 = np.array([dual.vertex_coordinates(v) for v in keys])
-    Q0 = np.array([to_uv(p) for p in P0])
-    cells = []
-    for f in dual.faces():
-        poly = Polygon(Q0[[pid[v] for v in dual.face_vertices(f)]])
-        if not poly.is_valid:
-            poly = poly.buffer(0)
-        rest = poly.intersection(inside)
-        for g in getattr(rest, "geoms", [rest]):
-            if g.geom_type == "Polygon" and g.area > 1e-4 and outline.buffer(0.02).contains(g.representative_point()):
-                cells.append(g)
-    full = np.median([c.area for c in cells])
-    covered = unary_union([c.buffer(1e-6) for c in cells])
-    holes_left = inside.difference(covered)
-    for g in getattr(holes_left, "geoms", [holes_left]):
-        if g.geom_type == "Polygon" and g.area > 0.005 and g.area / g.length > 0.02:
-            cells.append(g)
-    tree_c = STRtree(cells)
-    order = sorted(range(len(cells)), key=lambda i: cells[i].area)
-    owner = list(range(len(cells)))
-    def root(i):
-        while owner[i] != i:
-            i = owner[i]
-        return i
-    geoms = {i: cells[i] for i in range(len(cells))}
-    for i in order:
-        if cells[i].area >= 0.45 * full or root(i) != i:
+    def scale(xy):
+        return np.sqrt(np.array([density[t] for t, _ in locate(xy)]))  # metres per map unit
+
+    rings = sorted([Polygon(UV[L]).buffer(0) for L in loops], key=lambda p: -p.area)
+    outline = rings[0]
+    for r in rings[1:]:
+        outline = outline.difference(r)
+    minx, miny, maxx, maxy = outline.bounds
+
+    # 1. edge agents: one row along every boundary piece, every h, half of depth (free edge) or half of SUPPORT
+    #    (support) inside; they only slide along their row
+    rows = []
+    for r, closed, free in boundary_pieces(loops, S):
+        P = UV[r]
+        seg3 = np.linalg.norm(np.diff(V[r], axis=0), axis=1)
+        s = np.r_[0, np.cumsum(seg3)]
+        if s[-1] < 0.3 * h:
             continue
-        best = None
-        for j in tree_c.query(cells[i].buffer(1e-3)):
-            j = root(int(j))
-            if j == i:
+        n = max(1, int(round(s[-1] / h)))
+        for k in range(n):
+            t = (k + 0.5) * s[-1] / n
+            if t > s[-1] - (0.0 if closed else 0.3 * h):
+                if not closed:
+                    continue
+                t -= s[-1]
+            rows.append([P, s, seg3, closed, t, (depth if free else SUPPORT) / 2])
+
+    def place(row):
+        P, s, seg3, closed, t, dist = row
+        t = t % s[-1] if closed else min(max(t, 0.25 * h), s[-1] - 0.25 * h)
+        row[4] = t
+        i = min(np.searchsorted(s, t, side="right") - 1, len(P) - 2)
+        p = P[i] + (t - s[i]) / seg3[i] * (P[i + 1] - P[i])
+        d = (P[i + 1] - P[i]) / np.linalg.norm(P[i + 1] - P[i])
+        k = np.linalg.norm(P[i + 1] - P[i]) / seg3[i]
+        inward = np.array([-d[1], d[0]])
+        if not outline.buffer(1e-9).contains(Point(p + 0.05 * k * inward)):
+            inward = -inward
+        return p + dist * k * inward, d, k
+
+    edge, kept = [], []
+    for row in rows:
+        t = row[4]
+        q = place(row)[0]
+        row[4] = t
+        if outline.contains(Point(q)) and all(np.linalg.norm(q - e) * scale(q)[0] > 0.6 * h for e in edge):
+            edge.append(q)
+            kept.append(row)
+    rows, edge = kept, np.array(edge)
+    ne = len(edge)
+
+    # 2. inner agents: random by 3D area, as many as hexagons of width h fit in the area the rows leave
+    rng = np.random.default_rng(seed)
+    area3 = a3.sum() / 2
+    sample = rng.uniform(outline.bounds[:2], outline.bounds[2:], size=(60000, 2))
+    sample = sample[[outline.contains(Point(p)) for p in sample]]
+    w = scale(sample) ** 2
+    near, _ = cKDTree(edge).query(sample)
+    taken = w[near * scale(sample) < 0.5 * max(h, depth / 2 + 0.3)].sum() / w.sum()
+    n_inner = max(10, int(area3 * (1 - taken) / (0.866 * h * h)))
+    edge_tree = cKDTree(edge)
+    inner = []
+    while len(inner) < n_inner:
+        c = rng.uniform([minx, miny], [maxx, maxy], size=(4000, 2))
+        c = c[[outline.contains(Point(p)) for p in c]]
+        if not len(c):
+            continue
+        sc = scale(c)
+        keep = rng.uniform(0, density.max() ** 0.5 + 1e-9, len(c)) ** 2 < sc ** 2
+        c, sc = c[keep], sc[keep]
+        d, _ = edge_tree.query(c)
+        c = c[d * sc > 0.5 * h]
+        inner += list(c[: n_inner - len(inner)])
+    inner = np.array(inner)
+
+    def cells(seeds):
+        """Voronoi cells of the agents in the map, clipped to the outline."""
+        span = max(maxx - minx, maxy - miny)
+        far = np.array([[minx - 3 * span, miny - 3 * span], [maxx + 3 * span, miny - 3 * span],
+                        [maxx + 3 * span, maxy + 3 * span], [minx - 3 * span, maxy + 3 * span]])
+        vor = Voronoi(np.vstack([seeds, far]))
+        out = []
+        for i in range(len(seeds)):
+            region = vor.regions[vor.point_region[i]]
+            if -1 in region or not region:
+                out.append(None)
                 continue
-            L = geoms[i].buffer(1e-3).intersection(geoms[j]).area
-            if L > 0 and (best is None or geoms[j].area < best[1]):
-                best = (j, geoms[j].area)
-        if best:
-            j = best[0]
-            u = unary_union([geoms[j].buffer(2e-3), geoms[i].buffer(2e-3)]).buffer(-2e-3)
-            if u.geom_type == "Polygon":
-                geoms[j] = u
-                owner[i] = j
-                del geoms[i]
-    for i, g in geoms.items():
-        g = segmentize(g, 0.05)
-        tris = constrained_delaunay_triangles(g)
-        polys = []
-        for tr in tris.geoms:
-            c = np.array(tr.exterior.coords)[:-1]
-            pts, nrm = lift(c)
-            polys.append([(pts[k], None, nrm[k]) for k in range(3)])
-        m, l = solid(polys, thick)
-        blocks.append(("cell", m, l))
-    return V, blocks, n_arch
+            c = Polygon(vor.vertices[region]).intersection(outline)
+            if c.geom_type != "Polygon":
+                parts = [g for g in getattr(c, "geoms", []) if g.geom_type == "Polygon"]
+                c = max(parts, key=lambda g: g.area) if parts else None
+            out.append(c)
+        return out
+
+    def centroid(c):
+        """Centroid of a cell, weighted so the cells come out of equal 3D area (density squared)."""
+        num, den = np.zeros(2), 0.0
+        for g in constrained_delaunay_triangles(c).geoms:
+            m = np.array(g.exterior.coords)[:3].mean(0)
+            w = g.area * scale(m)[0] ** 4
+            num += w * m
+            den += w
+        return num / den if den > 0 else np.array(c.centroid.coords[0])
+
+    def area3_of(c):
+        return sum(g.area * scale(np.array(g.exterior.coords)[:3].mean(0))[0] ** 2
+                   for g in constrained_delaunay_triangles(c).geoms)
+
+    # 3. Lloyd relaxation of the inner agents (edge rows stay); the count is corrected twice to the hexagon area
+    target = 0.866 * h * h
+    for rnd in range(3):
+        for it in range(12 if rnd < 2 else LLOYD):
+            cs = cells(np.vstack([edge, inner]))
+            inner = np.array([centroid(c) if c is not None and c.area > 0 else p for c, p in zip(cs[ne:], inner)])
+        if rnd == 2:
+            break
+        cs = cells(np.vstack([edge, inner]))
+        A = np.array([area3_of(c) if c is not None else 0 for c in cs[ne:]])
+        want = int(round(A.sum() / target))
+        order = np.argsort(A)
+        if want < len(inner):
+            inner = np.delete(inner, order[: len(inner) - want], axis=0)
+        else:
+            extra = [np.array(cs[ne + i].representative_point().coords[0]) * 0.5 + inner[i] * 0.5
+                     for i in order[::-1][: want - len(inner)]]
+            inner = np.vstack([inner, extra]) if extra else inner
+
+    def joints(seeds, sc):
+        """Voronoi edges inside the outline as (agent, agent, 3D length)."""
+        vor = Voronoi(seeds)
+        out = []
+        for (i, j), rv in zip(vor.ridge_points, vor.ridge_vertices):
+            if -1 in rv:
+                continue
+            seg = outline.intersection(MultiPoint([vor.vertices[rv[0]], vor.vertices[rv[1]]]).convex_hull)
+            if not seg.is_empty and seg.length > 0:
+                out.append((i, j, seg.length * (sc[i] + sc[j]) / 2))
+        return out
+
+    # 4. agents: every step each agent collects one move per behaviour and goes to their weighted average:
+    #    to its cell's centroid; away from neighbours closer than h (half the overlap); toward the neighbour across
+    #    a joint shorter than SHORT (lengthens it); every joint toward the hexagon edge h / sqrt(3); a small cell
+    #    toward a bigger neighbour (grows). Edge agents only slide along their row.
+    seeds = np.vstack([edge, inner])
+    for it in range(AGENT_STEPS):
+        cs = cells(seeds)
+        sc = scale(seeds)
+        tree_s = cKDTree(seeds)
+        across = {}
+        for i, j, L in joints(seeds, sc):
+            across.setdefault(i, []).append((j, L))
+            across.setdefault(j, []).append((i, L))
+        A3 = np.array([area3_of(c) if c is not None and c.area > 0 else 0.0 for c in cs])
+        new = seeds.copy()
+        for i, p in enumerate(seeds):
+            moves, weights = [], []
+            if cs[i] is not None and cs[i].area > 0:
+                moves.append(centroid(cs[i]) - p)
+                weights.append(1.0)
+            for j in tree_s.query_ball_point(p, 1.5 * h / sc[i]):
+                v = p - seeds[j]
+                d3 = np.linalg.norm(v) * sc[i]
+                if j != i and 0 < d3 < h:
+                    moves.append(v / np.linalg.norm(v) * (h - d3) / 2 / sc[i])
+                    weights.append(1.0)
+            for j, L in across.get(i, []):
+                u = (seeds[j] - p) / np.linalg.norm(seeds[j] - p)
+                if L < SHORT:
+                    moves.append(u * (SHORT - L) / sc[i])
+                    weights.append(4.0)
+            for j, L in across.get(i, []):
+                moves.append((seeds[j] - p) / np.linalg.norm(seeds[j] - p) * (h / np.sqrt(3) - L) / 2 / sc[i])
+                weights.append(1.0)
+            if A3[i] > 0:
+                for j, L in across.get(i, []):
+                    if A3[j] > 0:
+                        moves.append((seeds[j] - p) * 0.25 * (A3[j] - A3[i]) / (A3[j] + A3[i]))
+                        weights.append(1.0)
+            if not moves:
+                continue
+            move = np.average(np.array(moves), axis=0, weights=weights)
+            if i < ne:
+                _, d, k = place(rows[i])
+                rows[i][4] += move @ d / k
+                new[i] = place(rows[i])[0]
+            else:
+                new[i] = p + move
+        seeds = new
+
+    # 5. final cells; a clipped piece smaller than 30 % of the median cell joins the neighbour it shares most with
+    cs = [c for c in cells(seeds) if c is not None and c.area > 1e-6]
+    median = np.median([c.area for c in cs])
+    cs.sort(key=lambda c: c.area)
+    final = list(cs)
+    for c in cs:
+        if c.area > 0.3 * median or c not in final:
+            continue
+        best = max((g for g in final if g is not c), key=lambda g: c.buffer(1e-4).intersection(g).area)
+        u = unary_union([best.buffer(1e-4), c.buffer(1e-4)]).buffer(-1e-4)
+        if u.geom_type == "Polygon":
+            final.remove(best)
+            final.remove(c)
+            final.append(u)
+    return V, planar_blocks(final, lift, thick)
 
 
 # 4. every vault: both tilings
@@ -881,10 +1037,10 @@ results = {}
 for name, url in VAULTS.items():
     X, faces, supports, force = load_thrust(url)
     V, blocks, courses = courses_type(X, faces, supports, THICK)
-    _, dual_blocks, arches = arch_dual(X, faces, supports, THICK, TARGET, ARCH, ARCH_LENGTH, LEVELS)
+    _, dual_blocks = uniform_blocks(X, faces, supports, THICK, CELL, EDGE_DEPTH, SEEDS[name], LEVELS)
     results[name] = V, blocks, dual_blocks
-    print(f"{name}: {courses} courses, {len(blocks)} voussoirs | {arches} arch voussoirs, {len(dual_blocks) - arches} dual blocks")
-# viewer: one column per vault, the staggered voussoirs above, the dual blocks with edge arches below
+    print(f"{name}: {courses} courses, {len(blocks)} voussoirs | {len(dual_blocks)} planar blocks")
+# viewer: one column per vault, the staggered voussoirs above, the uniform planar blocks below
 if SHOW:
     from compas.colors import Color
     from compas.geometry import Polyline
@@ -897,7 +1053,7 @@ if SHOW:
     x = 0.0
     for name, (V, blocks, dual_blocks) in results.items():
         middle = (V.min(0) + V.max(0)) / 2
-        for title, solids, y in (("staggered voussoirs", blocks, 12.0), ("dual blocks", dual_blocks, -12.0)):
+        for title, solids, y in (("staggered voussoirs", blocks, 12.0), ("planar blocks", dual_blocks, -12.0)):
             T = Translation.from_vector([x - V.min(0)[0], y - middle[1], 0.0])
             group = viewer.scene.add_group(name=f"{name}: {title}")
             for _, mesh, loops in solids:
