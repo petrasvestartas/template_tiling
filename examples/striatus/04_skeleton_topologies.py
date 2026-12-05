@@ -4,7 +4,8 @@ Step 3 turned the spine graph of Striatus into a form diagram with compas_skelet
 TNA. The same few lines of code take any graph of lines in plan: every leaf of the graph becomes a foot on the ground,
 every node with three or more lines a branch, and every closed loop of lines an opening. Six graphs here, each line
 cut into segments of about 1.5 m so the quads are even, the walkway 1.8 m wide, two creased subdivisions, supports on
-the end edges, the free edges relaxed as stiff cables to smooth arcs, horizontal equilibrium
+the end edges, the free edges relaxed as cables, stiff, the faces pulling harder near the nodes, so the edges run
+straight along the walkways and turn tightly at a node (no wide fans), horizontal equilibrium
 with the dual force diagram and vertical equilibrium for a 2.2 m rise. Self-weight only. A leaf may carry a height
 as its z: its foot is then a support at that height (step 6).
 
@@ -66,9 +67,52 @@ def split(lines, length=1.5):
     return segments
 
 
+PULL = 25.0  # how much harder the faces pull at a node of three or more lines than along a walkway
+STIFF = 80.0  # the force density of the free edges, against 1 inside
+
+
+WALK = 1.0  # the narrowest a walkway may be, before the bridge is scaled, in metres
+
+
+def narrowest(form, plan):
+    """How near the free edges come to the spine graph in plan, away from the feet: half the narrowest walkway."""
+    spans = [(np.array(line.start[:2]), np.array(line.end[:2])) for line in plan]
+    feet = [np.array(form.vertex_coordinates(v)[:2]) for v in form.vertices_where(is_support=True)]
+    near = []
+    for edge in form.edges_where(_is_edge=True):
+        if sum(1 for f in form.edge_faces(edge) if f is not None and form.face_attribute(f, "_is_loaded")) == 1:
+            for v in edge:
+                p = np.array(form.vertex_coordinates(v)[:2])
+                if min(np.linalg.norm(p - foot) for foot in feet) > 1.5:
+                    near.append(min(np.linalg.norm(p - a - np.clip((p - a) @ (b - a) / ((b - a) @ (b - a)), 0, 1) * (b - a)) for a, b in spans))
+    return min(near) if near else np.inf
+
+
+def relax(form, plan, pull, stiff):
+    """The free edges relaxed as stiff cables so they run straight along the walkways and turn tightly at a node.
+
+    A free edge, from foot to foot or around an opening, is a cable pulled in by the faces inside it. With the same
+    force density everywhere it bows to one wide arc from foot to foot and the deck fills the whole gap between two
+    legs. Here the faces pull `pull` times harder near a node of three or more lines, fading over 1.5 m, while the
+    cables stiff: so they stay straight where nothing pulls, along the walkways, and turn sharply only around the
+    node, which keeps the deck narrow there. `stiff` is the force density of the cables."""
+    ends = [tuple(np.round(p[:2], 6)) for line in plan for p in (line.start, line.end)]
+    nodes = [np.array(p) for p in set(ends) if ends.count(p) >= 3]
+    for edge in form.edges():
+        middle = np.array(form.edge_midpoint(edge)[:2])
+        near = min([np.linalg.norm(middle - node) for node in nodes] or [np.inf])
+        form.edge_attribute(edge, "q", 1.0 + pull * np.exp(-near / 1.5))
+    for edge in form.edges_where(_is_edge=True):
+        if sum(1 for f in form.edge_faces(edge) if f is not None and form.face_attribute(f, "_is_loaded")) == 1:
+            form.edge_attribute(edge, "q", stiff)
+    relax_boundary_openings(form, list(form.vertices_where(is_support=True)))
+
+
 def thrust_network(lines, zmax=2.2):
     """compas_skeleton pattern of the graph, then TNA as in step 3. Returns the skeleton, form, force and scale. The
-    height of every foot is the z of its leaf of the graph (0 on the ground), and `zmax` the height of the crown."""
+    height of every foot is the z of its leaf of the graph (0 on the ground), and `zmax` the height of the crown. Where
+    the pull at the nodes is too strong, for horizontal equilibrium (more than 5 degrees off) or for a walkway at least
+    WALK wide (or 60 % as wide as without the pull, around an opening), pull and cables are softened."""
     plan = [Line([*line.start[:2], 0], [*line.end[:2], 0]) for line in lines]
     skeleton = Skeleton(split(plan))
     skeleton.node_width = 0.9
@@ -85,19 +129,22 @@ def thrust_network(lines, zmax=2.2):
         if distance < 1.05:
             form.vertex_attributes(vertex, ["is_support", "z"], [True, feet[foot][2]])
     form.update_boundaries()
-    # free edges as stiff cables (20 times the force density inside), so they relax to smooth, shallow arcs and the
-    # quads stay even
-    for edge in form.edges_where(_is_edge=True):
-        if sum(1 for f in form.edge_faces(edge) if f is not None and form.face_attribute(f, "_is_loaded")) == 1:
-            form.edge_attribute(edge, "q", 20.0)
-    relax_boundary_openings(form, list(form.vertices_where(is_support=True)))
-    for edge in form.edges():
-        form.edge_attribute(edge, "q", 1.0)
-    force = ForceDiagram.from_formdiagram(form)
-    for edge in form.edges_where(_is_edge=True):
-        form.edge_attribute(edge, "lmin", 0.3 * form.edge_length(edge))
-    for _ in range(40):
-        horizontal_nodal(form, force, alpha=95, kmax=200)
+    pattern = form.copy()
+    plain = pattern.copy()  # the free edges relaxed as before, without the pull: how narrow the walkways are anyway
+    relax(plain, plan, 0.0, STIFF / 4)
+    walk = min(WALK / 2, 0.6 * narrowest(plain, plan))
+    for pull, stiff in ((PULL, STIFF), (PULL / 2, STIFF), (PULL / 4, STIFF), (PULL / 8, STIFF / 2), (0.0, STIFF / 4)):
+        form = pattern.copy()
+        relax(form, plan, pull, stiff)
+        for edge in form.edges():
+            form.edge_attribute(edge, "q", 1.0)
+        force = ForceDiagram.from_formdiagram(form)
+        for edge in form.edges_where(_is_edge=True):
+            form.edge_attribute(edge, "lmin", 0.3 * form.edge_length(edge))
+        for _ in range(40):
+            horizontal_nodal(form, force, alpha=95, kmax=200)
+        if max(form.edges_attribute("_a", keys=list(form.edges_where(_is_edge=True)))) < 5 and narrowest(form, plan) > walk:
+            break
     form, scale = vertical_from_zmax(form, zmax, density=15.0, kmax=300)
     return skeleton, form, force, scale
 
