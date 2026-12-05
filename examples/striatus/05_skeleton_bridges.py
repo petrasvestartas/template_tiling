@@ -13,7 +13,8 @@ Each topology of step 4 becomes a bridge in the way Striatus was materialised (B
    are held by the deck (Fig. 5). They are cut halfway between the deck joints along the edge, so the joints are
    staggered (Fig. 10c, the stride offset by two), and every block is lofted through its sections, its two end
    sections being its planar joints.
-3. Ties: tension ties on the ground along the lines of the graph from foot to foot, which take the outward thrust of
+3. Shoes and ties: every balustrade that reaches a foot ends in a steel shoe down to the ground, as on Striatus,
+   and tension ties on the ground along the lines of the graph from foot to foot, which take the outward thrust of
    the feet as on Striatus (Fig. 5e).
 
     pip install compas compas_tna compas_skeleton compas_viewer
@@ -142,14 +143,25 @@ def surface(skeleton, form, lines):
     def sectors(r):
         return max(3, math.ceil(2 * math.pi * (KEY / 2 + (r + 1) * SIZE) / SIZE))
 
-    for centre, p, rings in branches:
+    turn = {}  # the rays of every ring turned to lie as far as possible from the rays of the ring inside it and from
+    # the arms, so that every joint meets another in a T and never four at a point
+    for i, (centre, p, rings) in enumerate(branches):
+        arms = [math.atan2(*(np.array(b[:2]) - p)[::-1]) for line in lines for a, b in ((line.start, line.end), (line.end, line.start)) if np.allclose(a[:2], p)]
         for r in range(rings + 1):
             radius = KEY / 2 + r * SIZE
             cuts.append(("circle", centre, radius, box(centre - radius, centre + radius)))
+        inside = []
         for r in range(rings):
             count = sectors(r)
-            for s in range(count):
-                angle = 2 * math.pi * (s + 0.5 * (r % 2)) / count
+            avoid = inside + arms
+
+            def gap(offset):
+                rays = offset + 2 * math.pi * np.arange(count) / count
+                return min(abs((ray - a + math.pi) % (2 * math.pi) - math.pi) for ray in rays for a in avoid) if avoid else 0.0
+
+            turn[i, r] = max((2 * math.pi * k / (36 * count) for k in range(36)), key=gap)
+            inside = [turn[i, r] + 2 * math.pi * s / count for s in range(count)]
+            for angle in inside:
                 d = np.array([math.cos(angle), math.sin(angle)])
                 cuts.append(("line", centre, np.array([-d[1], d[0]]), box(centre + (KEY / 2 + r * SIZE) * d, centre + (KEY / 2 + (r + 1) * SIZE) * d)))
     radii = {tuple(p): KEY / 2 + rings * SIZE for _, p, rings in branches}
@@ -200,7 +212,7 @@ def surface(skeleton, form, lines):
             angles = np.arctan2(points[:, 1] - centre[1], points[:, 0] - centre[0])
             angles = angles[0] + (angles - angles[0] + math.pi) % (2 * math.pi) - math.pi
             angle = ((angles.min() + angles.max()) / 2) % (2 * math.pi)
-            return ("ring", i, r, int(angle / (2 * math.pi) * sectors(r) - 0.5 * (r % 2)) % sectors(r))
+            return ("ring", i, r, math.floor((angle - turn[i, r]) % (2 * math.pi) / (2 * math.pi) * sectors(r)) % sectors(r))
         c, sign = member[k]
         return ("walk", c, side * sign, sum(1 for point, t in joints[c, side * sign] if beyond((points - point) @ t)))
 
@@ -354,7 +366,7 @@ def free_edges(mesh, supports):
 def balustrade_blocks(mesh, chain, owner):
     """The wall on one free edge: a plumb section at every vertex, its tangent averaged over four edges, one side out
     of the deck for the whole edge, cut halfway between the deck joints along it so that the joints are staggered,
-    every block lofted through its sections."""
+    every block lofted through its sections; and the steel shoes at the feet where the wall ends."""
     points = np.array(mesh.vertices_attributes("xyz"))
     closed = chain[0] == chain[-1]
     n = len(chain)
@@ -371,7 +383,14 @@ def balustrade_blocks(mesh, chain, owner):
     inner = [np.mean([mesh.face_centroid(f) for f in mesh.vertex_faces(v)], axis=0) for v in chain]
     side = 1.0 if sum(out @ (points[v] - c) for (out, _), v, c in zip(frames, chain, inner)) > 0 else -1.0
     frames = [(side * out, z) for out, z in frames]
-    sections = [[points[v] + x * out + y * z for x, y in SECTION] for v, (out, z) in zip(chain, frames)]
+    # the inner face of the wall is the side face of the deck block, from its bottom to its top edge, so that wall
+    # and deck meet on one face and never overlap
+    s = np.concatenate([[0], np.cumsum(np.linalg.norm(np.diff(points[chain], axis=0), axis=1))])
+    sections = []
+    for v, (out, z) in zip(chain, frames):
+        normal = np.array(mesh.vertex_normal(v))
+        bottom, top = points[v] - 0.5 * DEPTH * normal, points[v] + 0.5 * DEPTH * normal
+        sections.append([bottom, bottom + SECTION[1][0] * out] + [points[v] + x * out + y * z for x, y in SECTION[2:-1]] + [top])
     # the deck block along every edge of the chain, and the joints where it changes
     face_of = {}
     for f, block in zip(mesh.faces(), owner):
@@ -379,7 +398,6 @@ def balustrade_blocks(mesh, chain, owner):
             face_of[a, b] = face_of[b, a] = block
     blocks = [face_of[a, b] for a, b in zip(chain, chain[1:])]
     joints = [0] + [i for i in range(1, len(blocks)) if blocks[i] != blocks[i - 1]] + [len(blocks)]
-    s = np.concatenate([[0], np.cumsum(np.linalg.norm(np.diff(points[chain], axis=0), axis=1))])
     middles = [int(np.argmin(np.abs(s - (s[a] + s[b]) / 2))) for a, b in zip(joints, joints[1:])]
     cuts = sorted({0, n - 1} | {c for c in middles if 0 < c < n - 1})
     cuts = [c for i, c in enumerate(cuts) if i == 0 or c == n - 1 or s[c] - s[cuts[i - 1]] > 0.3]
@@ -388,22 +406,41 @@ def balustrade_blocks(mesh, chain, owner):
     walls = []
     for start, end in zip(cuts, cuts[1:]):
         rings = sections[start : end + 1]
-        count = len(SECTION)
-        polygons = []
-        for r in range(len(rings) - 1):
-            p, q = r * count, (r + 1) * count
-            polygons += [[p + i, p + (i + 1) % count, q + (i + 1) % count, q + i] for i in range(count)]
-        polygons += [list(range(count))[::-1], list(range((len(rings) - 1) * count, len(rings) * count))]
-        walls.append(Mesh.from_vertices_and_faces([p.tolist() for ring in rings for p in ring], polygons))
-    return walls
+        walls.append(loft(rings))
+    # as on Striatus, a wall that reaches a foot ends in a steel shoe: a wedge from its end section down to the
+    # ground in front of the foot
+    shoes = []
+    if not closed:
+        for end, ring in ((0, sections[0]), (-1, sections[-1])):
+            ahead = points[chain[end]] - points[chain[1 if end == 0 else -2]]
+            ahead[2] = 0
+            ahead /= np.linalg.norm(ahead)
+            ground = points[chain[end]][2] - 0.5 * DEPTH
+            flat = [np.array([*(p[:2] + (p[2] - ground) * ahead[:2]), ground]) for p in ring]
+            shoes.append(loft([ring, flat] if end == -1 else [flat, ring]))
+    return walls, shoes
+
+
+def loft(rings):
+    """A closed mesh through a row of sections with the same number of points, capped at both ends."""
+    count = len(rings[0])
+    polygons = []
+    for r in range(len(rings) - 1):
+        p, q = r * count, (r + 1) * count
+        polygons += [[p + i, p + (i + 1) % count, q + (i + 1) % count, q + i] for i in range(count)]
+    polygons += [list(range(count))[::-1], list(range((len(rings) - 1) * count, len(rings) * count))]
+    return Mesh.from_vertices_and_faces([list(map(float, p)) for ring in rings for p in ring], polygons)
 
 
 def materialise(skeleton, form, lines):
-    """Deck and balustrade blocks of one thrust network, and its tension ties as lines on the ground."""
+    """Deck and balustrade blocks of one thrust network, the steel shoes of its balustrades, and its tension ties as
+    lines on the ground."""
     mesh, owner, supports = surface(skeleton, form, lines)
+    edges = [balustrade_blocks(mesh, chain, owner) for chain in free_edges(mesh, supports)]
     return {
         "deck": deck_blocks(mesh, owner),
-        "balustrades": [block for chain in free_edges(mesh, supports) for block in balustrade_blocks(mesh, chain, owner)],
+        "balustrades": [block for walls, _ in edges for block in walls],
+        "shoes": [shoe for _, shoes in edges for shoe in shoes],
         "ties": [Line([*line.start[:2], 0.0], [*line.end[:2], 0.0]) for line in lines],
     }
 
@@ -419,7 +456,7 @@ def show(bridges, spacing=22.0, columns=3, view=None):
     for k, (name, parts) in enumerate(bridges.items()):
         move = Translation.from_vector([spacing * (k % columns), -spacing * (k // columns), 0])
         group = viewer.scene.add_group(name=name)
-        for key, shade in (("deck", 70), ("balustrades", 45)):
+        for key, shade in (("deck", 70), ("balustrades", 45), ("shoes", 15)):
             for block in parts[key]:
                 group.add(block.transformed(move), facecolor=Color.grey().lightened(shade), show_lines=False)
                 for edge in block.edges():
