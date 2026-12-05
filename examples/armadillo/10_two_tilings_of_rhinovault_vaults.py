@@ -774,7 +774,8 @@ def planar_blocks(cells, lift, thick):
         m = len(K)
         faces = [list(range(m)), [m + k for k in range(m)][::-1]]
         faces += [[(k + 1) % m, k, m + k, m + (k + 1) % m] for k in range(m)]
-        blocks.append(("cell", Mesh.from_vertices_and_faces(np.vstack([top, bottom]).tolist(), faces), [top]))
+        edges = [top, bottom] + [np.array([top[k], bottom[k]]) for k in range(m)]   # top, bottom, side edges
+        blocks.append(("cell", Mesh.from_vertices_and_faces(np.vstack([top, bottom]).tolist(), faces), edges))
     return blocks
 
 
