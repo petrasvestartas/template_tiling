@@ -2,8 +2,9 @@
 
 Step 3 turned the spine graph of Striatus into a form diagram with compas_skeleton and found its thrust network with
 TNA. The same few lines of code take any graph of lines in plan: every leaf of the graph becomes a foot on the ground,
-every node with three or more lines a branch, and every closed loop of lines an opening. Six graphs here, each with
-the walkway 1.8 m wide, two creased subdivisions, supports on the end edges, relaxed free edges, horizontal equilibrium
+every node with three or more lines a branch, and every closed loop of lines an opening. Six graphs here, each line
+cut into segments of about 1.5 m so the quads are even, the walkway 1.8 m wide, two creased subdivisions, supports on
+the end edges, the free edges relaxed as stiff cables to smooth arcs, horizontal equilibrium
 with the dual force diagram and vertical equilibrium for a 2.2 m rise. Self-weight only.
 
 - Y: three arms, one branch.
@@ -54,9 +55,19 @@ graphs = {
 }
 
 
+def split(lines, length=1.5):
+    """Every line cut into segments of about `length`, so that the pattern has rows of even size along the walkway."""
+    segments = []
+    for line in lines:
+        count = max(1, round(line.length / length))
+        points = [line.point_at(i / count) for i in range(count + 1)]
+        segments += [Line(a, b) for a, b in zip(points, points[1:])]
+    return segments
+
+
 def thrust_network(lines):
     """compas_skeleton pattern of the graph, then TNA as in step 3. Returns the skeleton, form, force and scale."""
-    skeleton = Skeleton(lines)
+    skeleton = Skeleton(split(lines))
     skeleton.node_width = 0.9
     skeleton.leaf_angle = 0
     skeleton.density = 2
@@ -70,7 +81,14 @@ def thrust_network(lines):
         if min(np.linalg.norm(foot - xy) for foot in feet) < 1.05:
             form.vertex_attribute(vertex, "is_support", True)
     form.update_boundaries()
+    # free edges as stiff cables (20 times the force density inside), so they relax to smooth, shallow arcs and the
+    # quads stay even
+    for edge in form.edges_where(_is_edge=True):
+        if sum(1 for f in form.edge_faces(edge) if f is not None and form.face_attribute(f, "_is_loaded")) == 1:
+            form.edge_attribute(edge, "q", 20.0)
     relax_boundary_openings(form, list(form.vertices_where(is_support=True)))
+    for edge in form.edges():
+        form.edge_attribute(edge, "q", 1.0)
     force = ForceDiagram.from_formdiagram(form)
     for edge in form.edges_where(_is_edge=True):
         form.edge_attribute(edge, "lmin", 0.3 * form.edge_length(edge))
