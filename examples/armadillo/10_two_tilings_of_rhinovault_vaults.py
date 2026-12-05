@@ -22,11 +22,13 @@ Tiling 2, uniform planar blocks (the dual cells of RhinoVAULT's Materialization 
 1. the smooth thrust surface (LEVELS) mapped flat by a least squares conformal map, which keeps the 3D area per map
    area (the drop-downs vault folds over itself in plan, so the plan cannot be used);
 2. agents: one row along every boundary piece, every CELL along it, half of EDGE_DEPTH inside (half of SUPPORT on a
-   support), sliding along their row only; inside, as many agents as hexagons of width CELL fit, placed at random
+   support), sliding along their row only; one fixed agent in every corner sharper than CORNER (a tip sharper than
+   TIP chamfered CHAMFER from its end); inside, as many agents as hexagons of width CELL fit, placed at random
    and relaxed to the centroids of their Voronoi cells (centroids weighted so the cells come out of equal 3D area);
 3. AGENT_STEPS steps in which every agent goes to the weighted average of its behaviours' moves: to its cell's
    centroid, away from neighbours closer than CELL, toward the neighbour across a joint shorter than SHORT, every
-   joint toward the hexagon edge CELL / sqrt(3), a small cell toward a bigger neighbour; SEEDS picks, per vault,
+   joint toward the hexagon edge CELL / sqrt(3), a small cell toward a bigger neighbour, and an edge agent midway
+   between its two nearest inner agents (STAGGER: edge blocks become pentagons, not rectangles); SEEDS picks, per vault,
    the random start with the fewest pentagons and heptagons;
 4. the cells clipped to the outline and lifted onto the surface; joints still shorter than COLLAPSE close;
 5. planar blocks: top and bottom = the cell's average plane offset by half of THICK; every joint one plane through
@@ -68,6 +70,10 @@ AGENT_STEPS = 40                                      # agent steps
 SHORT = 0.30                                          # m, joints shorter than this are pulled longer
 COLLAPSE = 0.12                                       # m, joints still shorter close to one vertex
 TURN = 25.0                                           # degrees, outline turn that starts a new block side
+CORNER = 110.0                                        # degrees, interior angle below which the outline has a corner
+TIP = 50.0                                            # degrees, corners sharper than this are chamfered
+STAGGER = 8.0                                         # weight of the stagger behaviour of the edge agents
+CHAMFER = 0.15                                        # m, chamfer distance from a sharp tip
 SEEDS = {"creases": 0, "drop-downs": 0, "lips": 0, "calgary": 1}  # random start per vault
 ASSETS = "https://raw.githubusercontent.com/BlockResearchGroup/compas-RV/main/gitbook/.gitbook/assets/"
 VAULTS = {
@@ -834,6 +840,54 @@ def uniform_blocks(X, faces, supports, thick, h, depth, seed, levels):
     outline = rings[0]
     for r in rings[1:]:
         outline = outline.difference(r)
+    # corners: outline points where the boundary turns sharply (interior angle below CORNER, measured in the map,
+    # which keeps angles, over 0.3 m of edge both ways); a tip sharper than TIP is chamfered square to its bisector,
+    # CHAMFER from the tip; every corner gets one fixed agent on its bisector, half of EDGE_DEPTH from both sides
+    corners = []
+    for L in loops:
+        n_ = len(L)
+        seg = np.linalg.norm(V[L] - V[np.roll(L, -1)], axis=1)
+        found = []
+        for i in range(n_):
+            ends = []
+            for step in (-1, 1):
+                j, acc = i, 0.0
+                while acc < 0.3:
+                    acc += seg[j if step > 0 else (j - 1) % n_]
+                    j = (j + step) % n_
+                ends.append(j)
+            p = UV[L[i]]
+            u, w = UV[L[ends[0]]] - p, UV[L[ends[1]]] - p
+            u, w = u / np.linalg.norm(u), w / np.linalg.norm(w)
+            ang = np.degrees(np.arccos(np.clip(u @ w, -1, 1)))
+            bis = u + w
+            if np.linalg.norm(bis) < 1e-9:
+                continue
+            bis /= np.linalg.norm(bis)
+            k = 1 / scale(p)[0]
+            if not outline.contains(Point(p + 0.05 * k * bis)):
+                bis, ang = -bis, 360 - ang
+            if ang < CORNER:
+                found.append((ang, i, p, bis, k))
+        for ang, i, p, bis, k in sorted(found):            # sharpest first, one corner per 0.6 m of edge
+            if all(np.linalg.norm(p - q) / k > 0.6 for _, _, q, _, _ in corners):
+                corners.append((ang, i, p, bis, k))
+    for ang, i, p, bis, k in corners:
+        if ang < TIP:
+            perp = np.array([-bis[1], bis[0]])
+            c = p + CHAMFER * k * bis
+            cut = Polygon([c + 5 * perp * k, c + 5 * perp * k - 5 * bis * k, c - 5 * perp * k - 5 * bis * k, c - 5 * perp * k])
+            outline = outline.difference(cut.intersection(Point(p).buffer(3 * CHAMFER * k)))
+            if outline.geom_type != "Polygon":
+                outline = max(outline.geoms, key=lambda g: g.area)
+    corner_agents = []
+    for ang, i, p, bis, k in corners:
+        r = min(depth / 2 / np.sin(np.radians(ang) / 2), 0.8 * h)
+        if ang < TIP:
+            r = max(r, CHAMFER + depth / 4)
+        q = p + r * k * bis
+        if outline.contains(Point(q)):
+            corner_agents.append(q)
     minx, miny, maxx, maxy = outline.bounds
 
     # 1. edge agents: one row along every boundary piece, every h, half of depth (free edge) or half of SUPPORT
@@ -872,10 +926,11 @@ def uniform_blocks(X, faces, supports, thick, h, depth, seed, levels):
         t = row[4]
         q = place(row)[0]
         row[4] = t
-        if outline.contains(Point(q)) and all(np.linalg.norm(q - e) * scale(q)[0] > 0.6 * h for e in edge):
+        if outline.contains(Point(q)) and all(np.linalg.norm(q - e) * scale(q)[0] > 0.6 * h for e in edge) \
+                and all(np.linalg.norm(q - e) * scale(q)[0] > 0.75 * h for e in corner_agents):
             edge.append(q)
             kept.append(row)
-    rows, edge = kept, np.array(edge)
+    rows, edge = kept + [None] * len(corner_agents), np.array(edge + corner_agents)
     ne = len(edge)
 
     # 2. inner agents: random by 3D area, as many as hexagons of width h fit in the area the rows leave
@@ -1005,9 +1060,20 @@ def uniform_blocks(X, faces, supports, thick, h, depth, seed, levels):
                     if A3[j] > 0:
                         moves.append((seeds[j] - p) * 0.25 * (A3[j] - A3[i]) / (A3[j] + A3[i]))
                         weights.append(1.0)
+            if i < ne and rows[i] is not None:
+                # stagger: an edge agent sits midway between its two nearest inner agents, so its block meets two
+                # inner blocks (a pentagon, not a rectangle)
+                inn = sorted((np.linalg.norm(seeds[j] - p), j) for j in tree_s.query_ball_point(p, 1.6 * h / sc[i]) if j >= ne)[:2]
+                if len(inn) == 2:
+                    _, d, k = place(rows[i])
+                    mid = (seeds[inn[0][1]] + seeds[inn[1][1]]) / 2
+                    moves.append(((mid - p) @ d) * d)
+                    weights.append(STAGGER)
             if not moves:
                 continue
             move = np.average(np.array(moves), axis=0, weights=weights)
+            if i < ne and rows[i] is None:                      # corner agents stay
+                continue
             if i < ne:
                 _, d, k = place(rows[i])
                 rows[i][4] += move @ d / k
