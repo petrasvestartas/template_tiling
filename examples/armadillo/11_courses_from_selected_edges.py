@@ -7,14 +7,13 @@ field whose level lines are the courses changes:
 
 1. the outline cut at its corners into edges (CORNER_TURN, measured over CORNER_REACH, pieces shorter than
    MIN_EDGE joined); a vault whose outer boundary is supported all round (drop-downs) has its edges on the opening;
-2. the selected edges E and the far edges R (the edges touching none of the selected ones; for an opening, the
-   other boundary): phi = dE / (dE + dR), heat-method distances, then diffused DIFFUSION steps with E held at 0 and
-   R at 1, so the courses run parallel to E and bend smoothly where the distances to two far edges meet;
-   when every edge touches a selected one (both sides of a vault, all its supports), the selected edges that touch
-   each other form groups; for two groups phi = 2 d1 / (d1 + d2), d1 and d2 the distances to the nearer and the
-   farther group, so the courses of each run parallel to it and end exactly on the ridge where both are equally far
-   (phi = 1); for one group or three and more phi = dE / max dE (the courses meet in ridges); diffused only
-   RIDGE_DIFFUSION steps (E held at 0);
+2. the selected edges E: phi = dE, the heat-method distance from them, so the courses are offsets of E, keep their
+   height everywhere and never run together in a far corner (a share dE / (dE + dR) towards the far edges fanned
+   the last courses into its corners); where the selected edges form two groups (edges that touch act as one),
+   phi = 2 d1 / (d1 + d2), d1 and d2 the distances to the nearer and the farther group, so the courses of each end
+   exactly on the ridge where both are equally far; for three groups and more phi = the soft minimum of their
+   distances (SOFT), which rounds the ridges where their courses meet; then DIFFUSION smoothing steps with E held at 0. Half of an
+   opening on its own spirals round the opening, so a vault with only two edges runs them together only;
 3. courses every COURSE of mean height, cut into voussoirs THICK thick (step 10); the head joints of every course
    are placed by dynamic programming along its middle line (2 cm steps): each voussoir between SHORTEST and LONGEST
    times LENGTH long, as close to LENGTH as possible, and every joint as close as possible to half a voussoir away
@@ -24,8 +23,9 @@ field whose level lines are the courses changes:
    neighbours still share every edge; the vault's outline stays as cut. The polygon is triangulated flat between its
    corners and offset by half of THICK to both sides along the surface normal.
 
-ONE_EDGE runs every edge of every vault on its own; SEVERAL_EDGES the combinations that suit each vault: on its
-supports or its free edges, or for the creases vault, which stands on points, on two opposite sides or all of them.
+ONE_EDGE runs every edge of every vault on its own; SEVERAL_EDGES the combinations that suit each vault: all its free
+edges (lips, Calgary), its supports (lips), the whole opening (drop-downs), or for the creases vault, which stands on
+points, two opposite sides or all of them.
 
     pip install compas compas_viewer scipy potpourri3d shapely matplotlib
     python 11_courses_from_selected_edges.py
@@ -50,8 +50,8 @@ SMOOTHING = step10["SMOOTHING"]                       # heat-method time step (x
 CORNER_TURN = 40.0                                    # degrees, plan turn that makes a corner
 CORNER_REACH = 0.6                                    # m, the turn is measured this far to both sides
 MIN_EDGE = 1.0                                        # m, shorter edges are joined to their neighbours
-DIFFUSION = 300                                       # smoothing steps of the field
-RIDGE_DIFFUSION = int(globals().get("RIDGE_DIFFUSION", 40))  # fewer when the courses meet in ridges (keeps the ridges)
+SOFT = float(globals().get("SOFT", 0.3))               # m, rounding of the ridges where three or more groups meet
+DIFFUSION = 40                                        # smoothing steps of the field (more open holes at the ridges)
 SHORTEST, LONGEST = 0.6, 1.4                          # voussoir length range (x LENGTH); 0.35 - 1.4 at the ends of a course
 STAGGER = 2.0                                         # weight of the half-bond offset against an even voussoir length
 STRAIGHT = True                                       # also the voussoirs with straight edges
@@ -67,7 +67,7 @@ SEVERAL_EDGES = {                                     # edge indices, "supports"
     "creases": [(2, 5), "all"],
     "drop-downs": ["all"],
     "lips": ["supports", "free"],
-    "calgary": ["supports", "free"],
+    "calgary": ["free"],
 }
 SHOW = globals().get("SHOW", True)
 
@@ -130,18 +130,10 @@ def outline_edges(V, loops, supported):
 
 # 2. the field from the selected edges
 def edge_field(V, T, loops, edges, selected):
-    """phi = 0 on the selected edges, rising to 1 on the far edges (or to the ridge where their courses meet)."""
+    """phi = 0 on the selected edges, rising with the distance from them (or to the ridge where their courses meet):
+    courses are offsets of the selected edges, so they keep their height and never run together in a far corner."""
     n = len(edges)
     E = sorted({v for e in selected for v in edges[e][0]})
-    if n <= 2:                                        # an opening's two halves: the far side is the other boundary
-        own = {v for vs, _ in edges for v in vs}
-        R = [v for L in loops if not own & set(L) for v in L]
-    else:
-        near = {i for e in selected for i in (e - 1, e, e + 1)}
-        R = [v for i, (vs, _) in enumerate(edges) if i % n not in {j % n for j in near} for v in vs]
-        if not R and len(selected) == 1:              # a three-sided vault: the corner opposite
-            R = [edges[(selected[0] + 1) % n][0][-1]]
-    R = sorted(set(R) - set(E))
     solver = pp3d.MeshHeatMethodDistanceSolver(V, T, t_coef=SMOOTHING)
     dE = solver.compute_distance_multisource(E)
     groups = []                                       # selected edges that touch each other act as one
@@ -152,11 +144,14 @@ def edge_field(V, T, loops, edges, selected):
             groups.append([e])
     if len(groups) > 1 and (groups[0][0] - groups[-1][-1]) % n == 1:
         groups[0] = groups.pop() + groups[0]
-    if R:
-        phi = np.clip(dE / (dE + solver.compute_distance_multisource(R) + 1e-12), 0, 1)
-    elif len(groups) == 2:                            # two groups: courses meet where both are equally far
+    if len(groups) == 2:                              # two groups: courses meet where both are equally far
         d = np.sort([solver.compute_distance_multisource(sorted({v for e in g for v in edges[e][0]})) for g in groups], axis=0)
         phi = np.clip(2 * d[0] / (d[0] + d[1] + 1e-12), 0, 1)
+    elif len(groups) > 2:                             # three and more: a soft minimum rounds the ridges where they meet
+        d = np.array([solver.compute_distance_multisource(sorted({v for e in g for v in edges[e][0]})) for g in groups])
+        d = np.clip(d - d.min(1, keepdims=True), 0, None)
+        phi = -SOFT * np.log(np.exp(-(d - d.min(0)) / SOFT).sum(0)) + d.min(0)
+        phi = np.clip(phi, 0, None) / np.ptp(phi)
     else:
         phi = np.clip(dE - dE[E].mean(), 0, None) / np.ptp(dE)
     I = sp.csr_matrix((np.ones(T.size), (np.repeat(np.arange(len(T)), 3), T.ravel())), shape=(len(T), len(V)))
@@ -166,10 +161,8 @@ def edge_field(V, T, loops, edges, selected):
     degree = np.asarray(A.sum(1)).ravel()
     fixed = np.zeros(len(V), bool)
     fixed[E] = True
-    fixed[R] = True
     phi[E] = 0.0
-    phi[R] = 1.0
-    for _ in range(DIFFUSION if R else RIDGE_DIFFUSION):
+    for _ in range(DIFFUSION):                         # a few smoothing steps take the sliver off the selected edges
         phi = np.where(fixed, phi, (A @ phi) / np.maximum(degree, 1))
     return phi / phi.max()
 
@@ -393,7 +386,7 @@ for name, url in VAULTS.items():
     T = np.array([[f[0], f[i], f[i + 1]] for f in Q for i in range(1, len(f) - 1)])
     loops = boundary_loops(Q)
     edges = outline_edges(V, loops, set(sources(X, supports, V, loops)))
-    cases = [(e,) for e in range(len(edges))] if ONE_EDGE else []
+    cases = [(e,) for e in range(len(edges))] if ONE_EDGE and len(edges) > 2 else []   # half an opening spirals round it
     cases += [pick(edges, c) for c in SEVERAL_EDGES.get(name, [])]
     results[name] = V, edges, [(sel, courses_from_edges(V, T, loops, edges, sel)) for sel in cases]
     print(name, f"{len(edges)} edges:", ", ".join(f"{sel} {len(curved)}" for sel, (curved, _) in results[name][2]))
