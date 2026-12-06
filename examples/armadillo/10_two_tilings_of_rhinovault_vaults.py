@@ -486,7 +486,10 @@ def mindist(pts, prev):
     return d.min()
 
 
-def course_voussoirs(V, T, phi, levels, H, W, thick, boundary):
+def course_voussoirs(V, T, phi, levels, H, W, thick, boundary, place=None, collect=None):
+    """Voussoirs of the courses between the levels of phi. place(L, closed, below, W) may give the head joints of a
+    course (arc lengths along its middle line, below = those of the course below on it); collect, a list, gathers
+    every voussoir's clipped surface triangles (course, polygons)."""
     bset = np.zeros(len(V), bool)
     bset[list(boundary)] = True
     a, b, c = V[T[:, 0]], V[T[:, 1]], V[T[:, 2]]
@@ -525,6 +528,9 @@ def course_voussoirs(V, T, phi, levels, H, W, thick, boundary):
             keystone = k == nb - 1 and closed and not bset[np.unique(T[tt])].any()
             if L < 1.3 * W or keystone:
                 cuts = []
+            elif place is not None:
+                s_below, d_below, _ = project(prev_joints, P) if len(prev_joints) else (np.zeros(0), np.zeros(0), L)
+                cuts = list(place(L, closed, s_below[d_below < 2.0 * H], W))
             elif closed:
                 n = max(3, int(round(L / W)))
                 sp = L / n
@@ -597,6 +603,8 @@ def course_voussoirs(V, T, phi, levels, H, W, thick, boundary):
             for polys in pieces:
                 if polys:
                     mesh, loops = solid(polys, thick)
+                    if collect is not None:
+                        collect.append((k, polys))
                     blocks.append((len(blocks), mesh, loops))
         prev_joints = np.vstack(new_joints) if new_joints else np.zeros((0, 3))
     return blocks
