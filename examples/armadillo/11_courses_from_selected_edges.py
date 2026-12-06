@@ -18,10 +18,14 @@ field whose level lines are the courses changes:
    are placed by dynamic programming along its middle line (2 cm steps): each voussoir between SHORTEST and LONGEST
    times LENGTH long, as close to LENGTH as possible, and every joint as close as possible to half a voussoir away
    from the joints of the course below (a running bond), so no two joints of neighbouring courses line up;
-4. straight edges (STRAIGHT): every voussoir redrawn as a polygon through its corners only, its own corners (turns
-   of its outline sharper than 30 degrees) and the corners of its neighbours that lie on its sides (T-junctions), so
-   neighbours still share every edge; the vault's outline stays as cut. The polygon is triangulated flat between its
-   corners and offset by half of THICK to both sides along the surface normal.
+4. straight edges (STRAIGHT), the voussoirs redrawn on their junctions: the pieces' outlines become loops of shared
+   nodes (a node on the side of a neighbour is a T-junction of it); holes the cutting leaves at support tips, pieces
+   smaller than SMALL of a voussoir or thinner than THIN join the neighbour that gives the widest union; then every
+   vertex of valence 2 goes, so each edge runs straight from one junction of three or more voussoirs (or a joint's
+   end on the outline) to the next; the outline keeps only the points a chord would miss by more than OUTLINE_TOL. Agents move the
+   junctions (AGENT_STEPS): a T-junction slides only along its straight bed line, a Y-junction on a ridge only off a
+   short joint, until no joint is shorter than MIN_JOINT; the courses keep their height and their half bond. Each
+   loop is triangulated flat and offset by half of THICK to both sides along the surface normal.
 
 ONE_EDGE runs every edge of every vault on its own; SEVERAL_EDGES the combinations that suit each vault: all its free
 edges (lips, Calgary), its supports (lips), the whole opening (drop-downs), or for the creases vault, which stands on
@@ -54,7 +58,14 @@ SOFT = float(globals().get("SOFT", 0.3))               # m, rounding of the ridg
 DIFFUSION = 40                                        # smoothing steps of the field (more open holes at the ridges)
 SHORTEST, LONGEST = 0.6, 1.4                          # voussoir length range (x LENGTH); 0.35 - 1.4 at the ends of a course
 STAGGER = 2.0                                         # weight of the half-bond offset against an even voussoir length
-STRAIGHT = True                                       # also the voussoirs with straight edges
+STRAIGHT = globals().get("STRAIGHT", True)            # also the voussoirs redrawn on their junctions, straight edges
+MIN_JOINT = 0.15                                      # m, shortest joint between two junctions
+SMALL = 0.35                                          # pieces under this share of COURSE x LENGTH join a neighbour
+THIN = 0.18                                           # m, so do pieces thinner than this (area / length along their long axis)
+SPLIT = 1.6                                           # pieces larger than this share of COURSE x LENGTH are cut in two
+BIGGEST = 2.5                                         # no union larger than this share of COURSE x LENGTH
+OUTLINE_TOL = 0.02                                    # m, the outline keeps a point only where a chord would miss it by more
+AGENT_STEPS = 60                                      # steps of the junction agents
 ASSETS = "https://raw.githubusercontent.com/BlockResearchGroup/compas-RV/main/gitbook/.gitbook/assets/"
 VAULTS = globals().get("VAULTS", {
     "creases": ASSETS + "examples_creases_8.json",
@@ -257,28 +268,6 @@ def piece_outline(polys):
     return X[loop], N[loop]
 
 
-def outline_corners(P, reach=0.04, angle=30.0):
-    """Indices of the corners of an outline: turns sharper than angle over reach, the sharpest of any close ones."""
-    n = len(P)
-    seg = np.linalg.norm(np.roll(P, -1, 0) - P, axis=1)
-    cum = np.concatenate([[0], np.cumsum(seg)])
-    total = cum[-1]
-    turn = np.zeros(n)
-    for i in range(n):
-        a = int(np.searchsorted(cum, (cum[i] - reach) % total, side="right") - 1) % n
-        b = int(np.searchsorted(cum, (cum[i] + reach) % total)) % n
-        u, w = P[i] - P[a], P[b] - P[i]
-        if np.linalg.norm(u) > 1e-9 and np.linalg.norm(w) > 1e-9:
-            turn[i] = np.degrees(np.arccos(np.clip(u @ w / np.linalg.norm(u) / np.linalg.norm(w), -1, 1)))
-    kept = []
-    for i in np.argsort(-turn):
-        if turn[i] <= angle:
-            break
-        if all(min(abs(cum[i] - cum[j]), total - abs(cum[i] - cum[j])) > reach for j in kept):
-            kept.append(i)
-    return kept
-
-
 def ear_clip(uv):
     """Triangles (index triples) of a simple polygon given by its 2D points, by ear clipping."""
     idx = list(range(len(uv)))
@@ -305,58 +294,261 @@ def ear_clip(uv):
     return tris + [idx]
 
 
-def straight_voussoirs(pieces, V, boundary, thick=THICK, tol=0.015):
-    """The voussoirs with straight edges between their corners (T-junctions included), the outline kept as cut."""
-    outlines = [piece_outline(polys) for _, polys in pieces]
-    found = np.array([P[i] for P, _ in outlines for i in outline_corners(P)])
-    corner, used = [], np.zeros(len(found), bool)
-    for i, group in enumerate(cKDTree(found).query_ball_point(found, tol)):
-        if not used[i]:
-            used[group] = True
-            corner.append(found[group].mean(0))
-    corner = np.array(corner)
-    corners, rim = cKDTree(corner), cKDTree(V[boundary])
-    blocks = []
-    for label, (P, N) in enumerate(outlines):
-        n = len(P)
-        seg = np.linalg.norm(np.roll(P, -1, 0) - P, axis=1)
-        cum = np.concatenate([[0], np.cumsum(seg)])
-        on_rim = rim.query(P)[0] < 0.01
-        dc, ic = corners.query(P)
-        kept = [(cum[i], P[i] if on_rim[i] else corner[ic[i]], N[i]) for i in range(n) if on_rim[i] or dc[i] < tol]
-        A, AB = P, np.roll(P, -1, 0) - P
-        for r in corners.query_ball_point(P.mean(0), np.linalg.norm(P - P.mean(0), axis=1).max() + tol):
-            t = np.clip(((corner[r] - A) * AB).sum(1) / np.maximum((AB ** 2).sum(1), 1e-18), 0, 1)
-            d = np.linalg.norm(A + t[:, None] * AB - corner[r], axis=1)
-            j = int(np.argmin(d))
-            if d[j] < tol:                                     # a neighbour's corner on this side: a T-junction
-                kept.append((cum[j] + t[j] * seg[j], corner[r], N[j]))
-        Q, M = [], []
-        for _, q, normal in sorted(kept, key=lambda k: k[0]):
-            if not Q or np.linalg.norm(q - Q[-1]) >= 0.005:
-                Q.append(q)
-                M.append(normal)
-        if len(Q) > 1 and np.linalg.norm(Q[0] - Q[-1]) < 0.005:
-            Q.pop()
-            M.pop()
-        if len(Q) < 3:
+def merge_faces(A, B):
+    """Union of two node loops that share one run of edges (None if they share none or several)."""
+    shared = {(B[i], B[(i + 1) % len(B)]) for i in range(len(B))}
+    n = len(A)
+    on = [i for i in range(n) if (A[(i + 1) % n], A[i]) in shared]
+    first = [i for i in on if (i - 1) % n not in on]
+    if len(first) != 1:
+        return None
+    A = A[first[0]:] + A[:first[0]]
+    u, w = A[0], A[len(on)]
+    j = B.index(u)
+    B = B[j:] + B[:j]
+    new = A[len(on):] + B[:B.index(w)]
+    return new if len(new) >= 3 and len(set(new)) == len(new) else None
+
+
+def junction_blocks(pieces, V, T, loops, edges, thick=THICK, tol=0.005):
+    """The voussoirs redrawn on their junctions only: every vertex is shared by three or more voussoirs (or is a joint's
+    end on the outline, or a corner of the outline), every edge between two of them straight. Agents then slide the
+    T-junctions along their straight bed lines until no joint is shorter than MIN_JOINT; flat-triangulated blocks."""
+    outlines = [piece_outline(polys)[0] for _, polys in pieces]
+    course = [k for k, _ in pieces]
+    normal = np.zeros_like(V)                                   # the surface, for projecting moved junctions back
+    for j in range(3):
+        np.add.at(normal, T[:, j], np.cross(V[T[:, 1]] - V[T[:, 0]], V[T[:, 2]] - V[T[:, 0]]))
+    normal /= np.linalg.norm(normal, axis=1)[:, None]
+    surface = cKDTree(V)
+    RA = np.array([V[L[i]] for L in loops for i in range(len(L))])
+    RB = np.array([V[L[(i + 1) % len(L)]] for L in loops for i in range(len(L))])
+
+    def outline_distance(Q):
+        out = np.empty(len(Q))
+        for k in range(0, len(Q), 2000):
+            q = Q[k:k + 2000, None]
+            t = np.clip(((q - RA) * (RB - RA)).sum(-1) / ((RB - RA) ** 2).sum(-1).clip(1e-18), 0, 1)
+            out[k:k + 2000] = np.linalg.norm(RA + t[..., None] * (RB - RA) - q, axis=-1).min(1)
+        return out
+
+    # 1. the pieces' outlines as loops of shared nodes
+    P = np.vstack(outlines)
+    node = -np.ones(len(P), int)
+    X = []
+    for i, group in enumerate(cKDTree(P).query_ball_point(P, tol)):
+        if node[i] < 0:
+            node[group] = len(X)
+            X.append(P[group].mean(0))
+    X = np.array(X)
+    faces, start = [], 0
+    for Q in outlines:
+        f = []
+        for v in node[start:start + len(Q)]:
+            if not f or f[-1] != v:
+                f.append(int(v))
+        if len(f) > 1 and f[0] == f[-1]:
+            f.pop()
+        faces.append(f)
+        start += len(Q)
+    rim = outline_distance(X) < 0.01
+    near = cKDTree(X)
+    for fi, f in enumerate(faces):                              # T-junctions: a node on a side of a piece joins it
+        out = []
+        for i in range(len(f)):
+            a, b = f[i], f[(i + 1) % len(f)]
+            out.append(a)
+            L = np.linalg.norm(X[b] - X[a])
+            if L < 1e-9:
+                continue
+            hits = []
+            for c in near.query_ball_point((X[a] + X[b]) / 2, L / 2 + tol):
+                t = (X[c] - X[a]) @ (X[b] - X[a]) / L ** 2
+                if c not in (a, b) and 0 < t < 1 and np.linalg.norm(X[a] + t * (X[b] - X[a]) - X[c]) < tol:
+                    hits.append((t, c))
+            out += [c for _, c in sorted(hits)]
+        faces[fi] = out
+    def owners(faces):
+        own = {}
+        for fi, f in enumerate(faces):
+            for v in f:
+                own.setdefault(v, set()).add(fi)
+        return own
+
+    def area(f):
+        m = X[f].mean(0)
+        return 0.5 * np.linalg.norm(sum(np.cross(X[f[i]] - m, X[f[(i + 1) % len(f)]] - m) for i in range(len(f))))
+
+    def axis(f):
+        Q = X[f] - X[f].mean(0)
+        return np.linalg.svd(Q, full_matrices=False)[2][0]
+
+    def width(f):                                               # mean height across the long axis
+        s = (X[f] - X[f].mean(0)) @ axis(f)
+        return area(f) / max(np.ptp(s), 1e-9)
+
+    count = {}                                                  # holes left by the cutting (tips at supports)
+    for f in faces:
+        for i in range(len(f)):
+            count[(f[i], f[(i + 1) % len(f)])] = 1
+    back = {b: a for (a, b) in count if (b, a) not in count and not (rim[a] and rim[b])}
+    seen, into = set(), set(back.values())
+    for v0 in [v for v in back if v not in into] + list(back):
+        hole, v = [], v0
+        while v not in seen:
+            seen.add(v)
+            hole.append(v)
+            if v not in back:
+                break
+            v = back[v]
+        if len(hole) >= 3 and area(hole) < 2 * COURSE * LENGTH:
+            faces.append(hole)
+            course.append(-1)
+    corners = {int(np.argmin(np.linalg.norm(X - V[end], axis=1))) for vs, _ in edges for end in (vs[0], vs[-1])}
+
+    # 2. holes, small and thin pieces join the neighbour that gives the widest union (same course first)
+    stuck = set()
+    while True:
+        bad = [i for i, f in enumerate(faces) if f and i not in stuck
+               and (course[i] == -1 or area(f) < SMALL * COURSE * LENGTH or width(f) < THIN)]
+        if not bad:
+            break
+        i = min(bad, key=lambda i: area(faces[i]))
+        own = owners(faces)
+        best = None
+        for j in {j for v in faces[i] for j in own[v]} - {i}:
+            union = merge_faces(faces[j], faces[i])
+            if union is not None and area(union) < BIGGEST * COURSE * LENGTH:
+                score = width(union) + (0.1 if course[j] == course[i] else 0.0)
+                if best is None or score > best[0]:
+                    best = (score, j, union)
+        if best is None:
+            stuck.add(i)
             continue
-        Q, M = np.array(Q), np.array(M)
-        M /= np.linalg.norm(M, axis=1)[:, None]
+        faces[best[1]], faces[i] = best[2], []
+        if area(best[2]) >= SMALL * COURSE * LENGTH:            # a union is never merged again
+            stuck.add(best[1])
+    faces = [f for f in faces if f]
+
+    # big pieces (ridge turns, merged pairs) are cut in two square to their long axis, between two of their nodes
+    for _ in range(4):
+        cut = False
+        for fi in range(len(faces)):
+            f = faces[fi]
+            if area(f) < SPLIT * COURSE * LENGTH:
+                continue
+            e = axis(f)
+            s = (X[f] - X[f].mean(0)) @ e
+            n = len(f)
+            change = [i for i in range(n) if (s[i] < 0) != (s[(i + 1) % n] < 0)]
+            if len(change) != 2:
+                continue
+            i, j = [k if abs(s[k]) < abs(s[(k + 1) % n]) else (k + 1) % n for k in change]
+            one = [f[(i + m) % n] for m in range((j - i) % n + 1)]
+            two = [f[(j + m) % n] for m in range((i - j) % n + 1)]
+            if min(area(one), area(two)) < SMALL * COURSE * LENGTH:
+                continue
+            faces[fi] = one
+            faces.append(two)
+            course.append(course[fi])
+            cut = True
+        if not cut:
+            break
+
+    # 3. only junctions stay: no vertex of valence 2, inside or on the outline (corners of the outline excepted)
+    own = owners(faces)
+    keep = {v for v, fs in own.items() if len(fs) >= 3 or (rim[v] and len(fs) >= 2) or v in corners}
+    def douglas_peucker(run):
+        a, b = X[run[0]], X[run[-1]]
+        if len(run) < 3:
+            return []
+        ab = b - a
+        t = np.clip((X[run[1:-1]] - a) @ ab / max(ab @ ab, 1e-18), 0, 1)
+        d = np.linalg.norm(a + t[:, None] * ab - X[run[1:-1]], axis=1)
+        i = int(np.argmax(d)) + 1
+        return douglas_peucker(run[:i + 1]) + [run[i]] + douglas_peucker(run[i:]) if d[i - 1] > OUTLINE_TOL else []
+
+    for f in faces:                                             # the outline between them: as few points as follow it
+        n = len(f)
+        starts = [i for i, v in enumerate(f) if v in keep]
+        for k, i in enumerate(starts):
+            j = starts[(k + 1) % len(starts)]
+            run = [f[(i + m) % n] for m in range(((j - i) % n or n) + 1)]
+            if all(rim[v] for v in run):
+                keep.update(douglas_peucker(run))
+    faces = [g for g in ([v for v in f if v in keep] for f in faces) if len(g) >= 3]
+
+    # a junction closer than MIN_JOINT / 2 to a joint's end on the outline is that end (one vertex on the outline)
+    for _ in range(3):
+        swap, sides = {}, {}
+        for f in faces:
+            for i in range(len(f)):
+                sides[frozenset((f[i], f[(i + 1) % len(f)]))] = sides.get(frozenset((f[i], f[(i + 1) % len(f)])), 0) + 1
+        for f in faces:
+            for i in range(len(f)):
+                a, b = f[i], f[(i + 1) % len(f)]
+                joint = sides[frozenset((a, b))] > 1
+                if (rim[a] or rim[b]) and (rim[a] != rim[b] or joint) and np.linalg.norm(X[a] - X[b]) < MIN_JOINT / 2:
+                    inner, outer = (b, a) if outline_distance(X[[a]])[0] < outline_distance(X[[b]])[0] else (a, b)
+                    if inner not in swap and outer not in swap:
+                        swap[inner] = outer
+        if not swap:
+            break
+        faces = [[swap.get(v, v) for v in f] for f in faces]
+        faces = [[v for i, v in enumerate(f) if v != f[i - 1]] for f in faces]
+        faces = [f for f in faces if len(f) >= 3]
+
+    # 4. agents: every T-junction slides along its straight bed line, apart from any joint shorter than MIN_JOINT
+    own = owners(faces)
+    links = {}
+    for f in faces:
+        for i, v in enumerate(f):
+            links.setdefault(v, set()).update({f[i - 1], f[(i + 1) % len(f)]})
+    agents = [v for v in links if not rim[v]]
+    start = {v: X[v].copy() for v in agents}
+    for _ in range(AGENT_STEPS):
+        moves = {}
+        for v in agents:
+            N = list(links[v])
+            d = X[N] - X[v]
+            L = np.linalg.norm(d, axis=1)
+            u = d / L[:, None].clip(1e-9)
+            pairs = [(u[a] @ u[b], a, b) for a in range(len(N)) for b in range(a + 1, len(N)) if L[a] > 0.03 and L[b] > 0.03]
+            c, a, b = min(pairs) if pairs else (1.0, 0, 0)
+            if c < -0.75:                                       # T-junction: the bed line runs straight through
+                t = (X[N[b]] - X[N[a]]) / np.linalg.norm(X[N[b]] - X[N[a]])
+                push = [(1.0 if (X[v] - X[q]) @ t > 1e-3 or ((X[v] - X[q]) @ t > -1e-3 and v < q) else -1.0) * (MIN_JOINT - l) * t
+                        for q, l in zip(N, L) if l < MIN_JOINT]
+            else:                                               # Y-junction on a ridge: away from the short joint
+                push = [(MIN_JOINT - l) / 2 * ((X[v] - X[q]) / l if l > 1e-3 else (X[v] - X[N].mean(0)) / max(np.linalg.norm(X[v] - X[N].mean(0)), 1e-9))
+                        for q, l in zip(N, L) if l < MIN_JOINT]
+            if push:
+                moves[v] = np.mean(push, axis=0)
+        if not moves:
+            break
+        for v, m in moves.items():
+            x = X[v] + 0.5 * m
+            _, i = surface.query(x)
+            x = x - ((x - V[i]) @ normal[i]) * normal[i]
+            if np.linalg.norm(x - start[v]) < MIN_JOINT and outline_distance(x[None])[0] > MIN_JOINT / 3:
+                X[v] = x                                        # never far from where it was cut, never off the vault
+
+    # 5. blocks: each loop triangulated flat between its straight edges, offset to both sides along the surface normal
+    blocks = []
+    for label, f in enumerate(faces):
+        Q = X[f]
+        M = normal[surface.query(Q)[1]]
         middle = Q.mean(0)
-        normal = sum(np.cross(Q[i] - middle, Q[(i + 1) % len(Q)] - middle) for i in range(len(Q)))
-        normal = normal / np.linalg.norm(normal)                # Newell normal: the plane the outline is seen in
-        e1 = np.cross(normal, [0.0, 0.0, 1.0] if abs(normal[2]) < 0.9 else [1.0, 0.0, 0.0])
+        n = len(Q)
+        z = sum(np.cross(Q[i] - middle, Q[(i + 1) % n] - middle) for i in range(n))
+        z /= np.linalg.norm(z)
+        e1 = np.cross(z, [0.0, 0.0, 1.0] if abs(z[2]) < 0.9 else [1.0, 0.0, 0.0])
         e1 /= np.linalg.norm(e1)
-        uv = (Q - middle) @ np.array([e1, np.cross(normal, e1)]).T
-        tris = [t if np.cross(Q[t[1]] - Q[t[0]], Q[t[2]] - Q[t[0]]) @ normal > 0 else t[::-1] for t in ear_clip(uv)]
-        m = len(Q)
-        turning = sum(np.cross(Q[i] - middle, Q[(i + 1) % m] - middle) for i in range(m)) @ normal
-        order = list(range(m)) if turning > 0 else list(range(m))[::-1]
+        uv = (Q - middle) @ np.array([e1, np.cross(z, e1)]).T
+        tris = [t if np.cross(Q[t[1]] - Q[t[0]], Q[t[2]] - Q[t[0]]) @ z > 0 else t[::-1] for t in ear_clip(uv)]
         top, bottom = Q + M * thick / 2, Q - M * thick / 2
-        faces = tris + [[v + m for v in t[::-1]] for t in tris]
-        faces += [[order[(i + 1) % m], order[i], order[i] + m, order[(i + 1) % m] + m] for i in range(m)]
-        blocks.append((label, Mesh.from_vertices_and_faces(np.vstack([top, bottom]).tolist(), faces), [top]))
+        faces3 = tris + [[v + n for v in t[::-1]] for t in tris] + [[(i + 1) % n, i, i + n, (i + 1) % n + n] for i in range(n)]
+        blocks.append((label, Mesh.from_vertices_and_faces(np.vstack([top, bottom]).tolist(), faces3), [top]))
     return blocks
 
 
@@ -367,7 +559,7 @@ def courses_from_edges(V, T, loops, edges, selected, thick=THICK):
     boundary = [v for L in loops for v in L]
     pieces = []
     curved = course_voussoirs(V, T, phi, levels, COURSE, LENGTH, thick, boundary, place=staggered_cuts, collect=pieces)
-    return curved, straight_voussoirs(pieces, V, boundary, thick) if STRAIGHT else None
+    return curved, junction_blocks(pieces, V, T, loops, edges, thick) if STRAIGHT else None
 
 
 def pick(edges, choice):
