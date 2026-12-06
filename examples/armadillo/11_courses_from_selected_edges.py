@@ -465,24 +465,26 @@ def junction_blocks(pieces, V, T, loops, edges, thick=THICK, even=False, tol=0.0
             break
 
     # no triangles: a piece with fewer than four junctions joins the neighbour that gives the widest union
-    stuck = set()
-    for _ in range(len(faces)):
-        own = owners(faces)
-        junction = lambda v: len(own[v]) >= 3 or (rim[v] and len(own[v]) >= 2) or v in corners
-        few = [i for i, f in enumerate(faces) if f and i not in stuck and sum(junction(v) for v in f) < 4]
-        if not few:
-            break
-        i = min(few, key=lambda i: area(faces[i]))
-        best = None
-        for j in {j for v in faces[i] for j in own[v]} - {i}:
-            union = merge_faces(faces[j], faces[i])
-            if union is not None and (best is None or width(union) > best[0]):
-                best = (width(union), j, union)
-        if best is None:
-            stuck.add(i)
-            continue
-        faces[best[1]], faces[i] = best[2], []
-    faces = [f for f in faces if f]
+    def no_triangles(faces):
+        stuck = set()
+        for _ in range(len(faces)):
+            own = owners(faces)
+            junction = lambda v: len(own[v]) >= 3 or (rim[v] and len(own[v]) >= 2) or v in corners
+            few = [i for i, f in enumerate(faces) if f and i not in stuck and sum(junction(v) for v in f) < 4]
+            if not few:
+                break
+            i = min(few, key=lambda i: area(faces[i]))
+            best = None
+            for j in {j for v in faces[i] for j in own[v]} - {i}:
+                union = merge_faces(faces[j], faces[i])
+                if union is not None and (best is None or width(union) > best[0]):
+                    best = (width(union), j, union)
+            if best is None:
+                stuck.add(i)
+                continue
+            faces[best[1]], faces[i] = best[2], []
+        return [f for f in faces if f]
+    faces = no_triangles(faces)
 
     # 3. only junctions stay: no vertex of valence 2, inside or on the outline (corners of the outline excepted)
     own = owners(faces)
@@ -526,6 +528,9 @@ def junction_blocks(pieces, V, T, loops, edges, thick=THICK, even=False, tol=0.0
         faces = [[swap.get(v, v) for v in f] for f in faces]
         faces = [[v for i, v in enumerate(f) if v != f[i - 1]] for f in faces]
         faces = [f for f in faces if len(f) >= 3]
+    faces = no_triangles(faces)                                 # a collapse can leave a triangle: merge it as well
+    own = owners(faces)
+    faces = [[v for v in f if len(own[v]) != 2 or rim[v] or v in corners] for f in faces]
 
     # 4. shapes: every block pulled toward an even shape of one voussoir's area, a quad toward its best-fit rectangle,
     # any other toward the regular polygon on its best-fit circle (its corners only: a vertex on a straight side stays
