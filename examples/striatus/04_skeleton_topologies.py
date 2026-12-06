@@ -136,11 +136,10 @@ def relax(form, plan, pull, stiff):
     relax_boundary_openings(form, list(form.vertices_where(is_support=True)))
 
 
-def thrust_network(lines, zmax=2.2):
-    """compas_skeleton pattern of the graph, then TNA as in step 3. Returns the skeleton, form, force and scale. The
-    height of every foot is the z of its leaf of the graph (0 on the ground), and `zmax` the height of the crown. Where
-    the pull at the nodes is too strong, for horizontal equilibrium (more than 5 degrees off) or for a walkway at least
-    WALK wide (or 60 % as wide as without the pull, around an opening), pull and cables are softened."""
+def form_diagram(lines):
+    """The compas_skeleton pattern of the graph as a form diagram, its plan as designed: walkways WIDTH to each side of
+    the lines. The height of every foot is the z of its leaf of the graph (0 on the ground). Returns the skeleton and
+    the form diagram."""
     plan = [Line([*line.start[:2], 0], [*line.end[:2], 0]) for line in lines]
     skeleton = Skeleton(split(plan))
     skeleton.node_width = WIDTH
@@ -157,7 +156,16 @@ def thrust_network(lines, zmax=2.2):
         if distance < WIDTH + 0.15:  # the end edge of the walkway
             form.vertex_attributes(vertex, ["is_support", "z"], [True, feet[foot][2]])
     form.update_boundaries()
-    pattern = form.copy()
+    return skeleton, form
+
+
+def thrust_network(lines, zmax=2.2):
+    """compas_skeleton pattern of the graph, then TNA as in step 3. Returns the skeleton, form, force and scale. The
+    height of every foot is the z of its leaf of the graph (0 on the ground), and `zmax` the height of the crown. Where
+    the pull at the nodes is too strong, for horizontal equilibrium (more than 5 degrees off) or for a walkway at least
+    WALK wide (or 60 % as wide as without the pull, around an opening), pull and cables are softened."""
+    plan = [Line([*line.start[:2], 0], [*line.end[:2], 0]) for line in lines]
+    skeleton, pattern = form_diagram(lines)
     plain = pattern.copy()  # the free edges relaxed as before, without the pull: how narrow the walkways are anyway
     relax(plain, plan, 0.0, STIFF / 4)
     walk = min(WALK / 2, 0.6 * narrowest(plain, plan))
