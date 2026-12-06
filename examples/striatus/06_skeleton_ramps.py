@@ -1,20 +1,15 @@
 """Step 6 of the Striatus bridge: stairs between floors, from the same skeleton pipeline with feet at different heights.
 
 In vertical equilibrium the supports of the thrust network need not lie on one level. Here every leaf of the graph
-carries its height as its z, and the compression-only network keeps those supports where they are. Here a stair climbs between two buildings facing each other across a 14 m gap, one
-floor (3.5 m) per flight: a flight starts on a floor of one building, branches soon after it, 4 m out, and its
-branches climb across the gap to the next floor of the other building; the next flight starts
-where one branch lands and jumps back, mirrored, so the stair zigzags up as one walkway.
-Every floor of both buildings is a flat slab.
+carries its height as its z, and the compression-only network keeps those supports where they are. A single stair
+climbs between two buildings facing each other across a 14 m gap, one floor (3.5 m) per flight: each flight is one
+walkway from a floor of one building diagonally across the gap to the next floor of the other, and the next flight
+starts where it lands and crosses back, so the stair zigzags up without a break, as in an atrium. Every floor of both
+buildings is a flat slab, and every walkway ends flush on the edge of its slab.
 
-Each flight is found with compas_tna alone, as the bridges of step 4: a coarse form diagram from the skeleton,
-its free edges relaxed as stiff cables pulled in at the node, the force diagram, horizontal equilibrium and the heights
-from the crown height, a few seconds a flight. Only the deck blocks are shown, no balustrades yet. Every walkway ends
-flush on the edge of its slab.
-
-- Y: one way up, branching into two.
-- lambda: two ways up, joining into one.
-- X: two ways up, two ways out.
+Each flight is found with compas_tna alone: a coarse form diagram from the skeleton, its free edges relaxed as very
+stiff cables so the walkway stays wide, the force diagram made parallel to it, and the heights for a crown 0.8 m
+above the upper floor. The shell is 0.4 m thick. Only the deck blocks are shown, no balustrades yet.
 
     pip install compas compas_tna compas_skeleton compas_viewer
     python 06_skeleton_ramps.py
@@ -28,6 +23,7 @@ from compas.geometry import Frame
 from compas.geometry import Line
 from compas.geometry import Scale
 from compas.geometry import Translation
+from compas_tna.equilibrium import vertical_from_q
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SHOW_RAMPS = globals().get("SHOW", True)
@@ -54,18 +50,16 @@ def floors(span, levels, depth=2.5, thickness=0.3):
 # of its leaf), in metres. The lower feet land on a floor on one side (y = -GAP / 2), the higher on the next floor on
 # the other side (y = GAP / 2); the branch point is near the lower floor
 HOP = 3.5  # the height of a floor
+DEPTH = 0.4  # the shell thickness of the stair, thicker than the 0.16 m deck of the bridges
 FLOORS = 3  # flights, one floor each
 GAP = 14.0  # between the faces of the two buildings
-WIDTH = 1.4  # walkways 2.8 m wide
+WIDTH = 1.6  # walkways 3.2 m wide at the floors, about 2.4 m in the middle where the free edges sag
 DENSITY = 1  # a coarse form diagram: a few seconds a flight
-STIFF = 80.0  # the free edges relaxed as stiff cables, as on the bridges, so the walkways keep their width
+STIFF = 2000.0  # the free edges relaxed as very stiff cables, so the walkway keeps its width
 CROWN = 0.8  # the crown this much above the upper floor
 a, b = -GAP / 2, GAP / 2
-n = [0, a + 4.0, 0]  # the branch point, 4 m out from the lower floor: a short stem, then the long branches
-flights = {  # (lines, pitch): the next flight starts where one leg of this one lands, `pitch` further along the gap
-    "Y": ([Line([-1, a, 0], n), Line(n, [-6, b, HOP]), Line(n, [8, b, HOP])], 9.0),  # one way up, branching into two
-    "lambda": ([Line([-5, a, 0], n), Line([4, a, 0], n), Line(n, [3, b, HOP])], 8.0),  # two ways up, joining into one
-    "X": ([Line([-5, a, 0], n), Line([4, a, 0], n), Line(n, [-5, b, HOP]), Line(n, [7, b, HOP])], 12.0),  # two up, two out
+flights = {  # (lines, pitch): each flight one walkway from floor to floor, the next starting where it lands
+    "stair": ([Line([-4, a, 0], [4, b, HOP])], 8.0),
 }
 
 
@@ -78,25 +72,43 @@ def landed(skeleton, form):
 
 
 def stair(lines):
-    """TNA for one flight, with compas_tna as for the bridges of step 4: the skeleton pattern with its ends on the slabs
-    as the form diagram, its free edges relaxed as stiff cables pulled in at the node, the force diagram, horizontal
-    equilibrium (until every edge is within a degree of its force), then the heights from the crown height. Returns
-    the skeleton, the form diagram and the largest angle between form and force, in degrees."""
+    """TNA for one flight, with compas_tna: the skeleton pattern with its ends on the slabs as the form diagram, its
+    free edges relaxed as very stiff cables, the force diagram made parallel to the form (until every edge is within a
+    degree of its force), then the heights for the crown height. Returns the skeleton, the form diagram and the largest
+    angle between form and force, in degrees."""
     plan = [Line([*line.start[:2], 0], [*line.end[:2], 0]) for line in lines]
     skeleton, form = landed(*form_diagram(lines))
-    relax(form, plan, PULL, STIFF)
-    for edge in form.edges():
-        form.edge_attribute(edge, "q", 1.0)
+    relax(form, plan, 0.0, STIFF)  # the free edges as stiff cables: they sag only a little, the walkway stays wide
     force = ForceDiagram.from_formdiagram(form)
     edges = list(form.edges_where(_is_edge=True))
-    for edge in edges:
-        form.edge_attribute(edge, "lmin", 0.3 * form.edge_length(edge))
-    for _ in range(40):
-        horizontal_nodal(form, force, alpha=95, kmax=200)
+    for _ in range(60):
+        horizontal_nodal(form, force, alpha=100, kmax=300)  # the relaxed form held, the force diagram made parallel
         if max(form.edges_attribute("_a", keys=edges)) < 1.0:
             break  # parallel enough
-    form, scale = vertical_from_zmax(form, HOP + CROWN, density=15.0, kmax=300)
+    crown(form, HOP + CROWN)
     return skeleton, form, max(form.edges_attribute("_a", keys=edges))
+
+
+def crown(form, zmax):
+    """The heights for the crown height `zmax`, with compas_tna's vertical_from_q: the scale of the horizontal forces
+    found by bisection. vertical_from_zmax assumes the heights fall with the scale from supports at 0, which the feet
+    one floor apart are not; a scale too low lets the self-weight run away, which counts as too high."""
+    low, high, best = 1.0, 1e3, None  # the higher the scale, the flatter the network
+    for _ in range(20):
+        scale = (low * high) ** 0.5
+        trial = form.copy()
+        try:
+            vertical_from_q(trial, scale, density=15.0, kmax=300)
+            z = max(trial.vertices_attribute("z"))
+        except ValueError:
+            z = float("inf")
+        if z > zmax or z != z:
+            low = scale
+        else:
+            high, best = scale, trial
+    for vertex in form.vertices():
+        form.vertex_attribute(vertex, "z", best.vertex_attribute(vertex, "z"))
+    return high
 
 
 # 2. one thrust network per flight with compas_tna, then its deck blocks (no balustrades on
@@ -119,6 +131,6 @@ for name, (skeleton, form, angle) in results.items():
     built[name]["floors"] = floors((-10.0, pitch * (FLOORS - 1) + 10.0), [HOP * k for k in range(FLOORS + 1)])
     print(f"6. {name}: largest angle {results[name][2]:.2f} deg, {len(deck)} deck blocks a flight, {FLOORS} flights")
 
-# viewer: the three stairs side by side, each between its floors, as the bridges of step 5
+# viewer: the stair between its floors, as the bridges of step 5
 if SHOW_RAMPS:
-    show(built, spacing=40.0, columns=1, view=([10, -40, 5], [-35, -90, 50]))  # from above, along the gap: the three side by side
+    show(built, spacing=40.0, columns=1, view=([8, 0, 5], [-12, -13, 17]))  # from above, along the gap
