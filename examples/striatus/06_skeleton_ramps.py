@@ -10,7 +10,7 @@ Each flight is first designed, then fitted, as Striatus was (Dell'Endice et al. 
 gives the plan, walkways 2.8 m wide, and the target is a smooth ramp over it, level across the walkway and raised a
 little in the middle so that it arches. The compression-only network closest to that ramp is then found by fitting the
 force densities of a coarse form diagram, without trial loops: a few seconds a flight. Only the deck blocks are shown,
-no balustrades yet.
+no balustrades yet. Every walkway ends flush on the edge of its slab.
 
 - Y: one way up, two ways out.
 - lambda: two ways up, one way out.
@@ -71,6 +71,14 @@ flights = {
     "lambda": [Line([0, 0, 0], [-6, a, 0]), Line([0, 0, 0], [5, a, 0]), Line([0, 0, 0], [2, b, HOP])],  # two ways up, one way out
     "X": [Line([0, 0, 0], [-6, a, 0]), Line([0, 0, 0], [4, a, 0]), Line([0, 0, 0], [-4, b, HOP]), Line([0, 0, 0], [6, b, HOP])],  # two up, two out
 }
+
+
+def landed(skeleton, form):
+    """The end of every walkway on the edge of its slab: the supports moved across onto the face of the building, so
+    the corners cut by the skeleton are squared off and the end lies flush along the slab."""
+    for vertex in form.vertices_where(is_support=True):
+        form.vertex_attribute(vertex, "y", math.copysign(GAP / 2, form.vertex_attribute(vertex, "y")))
+    return skeleton, form
 
 def best_fit(form, rise, plan=1.0, iterations=40):
     """Best-fit TNA as for Striatus (Dell'Endice et al. 2023, sec. 2.2): the deck is first designed as a target, then
@@ -147,7 +155,7 @@ def best_fit(form, rise, plan=1.0, iterations=40):
 # the stairs for now). The flight is repeated from floor to floor: one floor higher, PITCH further along and turned
 # half round each time, so that the stair jumps from one side of the gap to the other
 RISE = 0.6  # the ramp raised by this much in the middle, in metres, so that it arches
-results = {name: form_diagram(lines) for name, lines in flights.items()}
+results = {name: landed(*form_diagram(lines)) for name, lines in flights.items()}
 fits = {name: best_fit(form, RISE) for name, (skeleton, form) in results.items()}
 climb = [Translation.from_vector([PITCH * k, 0, HOP * k]) * Rotation.from_axis_and_angle([0, 0, 1], math.pi * k) for k in range(FLOORS)]
 built = {}
