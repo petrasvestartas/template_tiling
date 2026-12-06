@@ -27,6 +27,13 @@ field whose level lines are the courses changes:
    short joint, until no joint is shorter than MIN_JOINT; the courses keep their height and their half bond. Each
    loop is triangulated flat and offset by half of THICK to both sides along the surface normal.
 
+5. regularized (the third tiling): before the agents, every block is pulled toward an even shape of one voussoir's
+   area (SHAPE_STEPS): a quad toward its best-fit rectangle, any other toward the regular polygon on its best-fit
+   circle, all its junctions taken as corners; each vertex goes to the mean of its targets and back onto the surface
+   (outline vertices back onto the outline), never further than SHAPE_REACH from where it was cut. The staggered
+   courses become even hexagons along the course direction. In both straight tilings no block has fewer than four
+   junctions (no triangles).
+
 ONE_EDGE runs every edge of every vault on its own; SEVERAL_EDGES the combinations that suit each vault: all its free
 edges (lips, Calgary), its supports (lips), the whole opening (drop-downs), or for the creases vault, which stands on
 points, two opposite sides or all of them.
@@ -65,6 +72,8 @@ THIN = 0.18                                           # m, so do pieces thinner 
 SPLIT = 1.6                                           # pieces larger than this share of COURSE x LENGTH are cut in two
 BIGGEST = 2.5                                         # no union larger than this share of COURSE x LENGTH
 OUTLINE_TOL = 0.02                                    # m, the outline keeps a point only where a chord would miss it by more
+SHAPE_STEPS = 60                                      # steps toward even block shapes
+SHAPE_REACH = 0.25                                    # m, no vertex moves further from where it was cut
 AGENT_STEPS = 60                                      # steps of the junction agents
 ASSETS = "https://raw.githubusercontent.com/BlockResearchGroup/compas-RV/main/gitbook/.gitbook/assets/"
 VAULTS = globals().get("VAULTS", {
@@ -310,7 +319,7 @@ def merge_faces(A, B):
     return new if len(new) >= 3 and len(set(new)) == len(new) else None
 
 
-def junction_blocks(pieces, V, T, loops, edges, thick=THICK, tol=0.005):
+def junction_blocks(pieces, V, T, loops, edges, thick=THICK, even=False, tol=0.005):
     """The voussoirs redrawn on their junctions only: every vertex is shared by three or more voussoirs (or is a joint's
     end on the outline, or a corner of the outline), every edge between two of them straight. Agents then slide the
     T-junctions along their straight bed lines until no joint is shorter than MIN_JOINT; flat-triangulated blocks."""
@@ -455,6 +464,26 @@ def junction_blocks(pieces, V, T, loops, edges, thick=THICK, tol=0.005):
         if not cut:
             break
 
+    # no triangles: a piece with fewer than four junctions joins the neighbour that gives the widest union
+    stuck = set()
+    for _ in range(len(faces)):
+        own = owners(faces)
+        junction = lambda v: len(own[v]) >= 3 or (rim[v] and len(own[v]) >= 2) or v in corners
+        few = [i for i, f in enumerate(faces) if f and i not in stuck and sum(junction(v) for v in f) < 4]
+        if not few:
+            break
+        i = min(few, key=lambda i: area(faces[i]))
+        best = None
+        for j in {j for v in faces[i] for j in own[v]} - {i}:
+            union = merge_faces(faces[j], faces[i])
+            if union is not None and (best is None or width(union) > best[0]):
+                best = (width(union), j, union)
+        if best is None:
+            stuck.add(i)
+            continue
+        faces[best[1]], faces[i] = best[2], []
+    faces = [f for f in faces if f]
+
     # 3. only junctions stay: no vertex of valence 2, inside or on the outline (corners of the outline excepted)
     own = owners(faces)
     keep = {v for v, fs in own.items() if len(fs) >= 3 or (rim[v] and len(fs) >= 2) or v in corners}
@@ -497,6 +526,64 @@ def junction_blocks(pieces, V, T, loops, edges, thick=THICK, tol=0.005):
         faces = [[swap.get(v, v) for v in f] for f in faces]
         faces = [[v for i, v in enumerate(f) if v != f[i - 1]] for f in faces]
         faces = [f for f in faces if len(f) >= 3]
+
+    # 4. shapes: every block pulled toward an even shape of one voussoir's area, a quad toward its best-fit rectangle,
+    # any other toward the regular polygon on its best-fit circle (its corners only: a vertex on a straight side stays
+    # on it); every vertex goes to the mean of its targets and back onto the surface (on the outline: onto the outline)
+    def outline_point(x):
+        t = np.clip(((x - RA) * (RB - RA)).sum(1) / ((RB - RA) ** 2).sum(1).clip(1e-18), 0, 1)
+        Q = RA + t[:, None] * (RB - RA)
+        return Q[np.argmin(np.linalg.norm(Q - x, axis=1))]
+
+    def even_shape(Q, grow):
+        m = Q.mean(0)
+        z = sum(np.cross(Q[i] - m, Q[(i + 1) % len(Q)] - m) for i in range(len(Q)))
+        z /= max(np.linalg.norm(z), 1e-12)
+        e1 = Q[0] - m - ((Q[0] - m) @ z) * z
+        e1 /= max(np.linalg.norm(e1), 1e-12)
+        E = np.array([e1, np.cross(z, e1)])
+        p = (Q - m) @ E.T
+        if len(p) == 4:
+            d = np.roll(p, -1, 0) - p
+            theta = np.angle((np.hypot(*d.T) * np.exp(4j * np.arctan2(d[:, 1], d[:, 0]))).sum()) / 4
+            u, w = np.array([np.cos(theta), np.sin(theta)]), np.array([-np.sin(theta), np.cos(theta)])
+            a, b = p @ u, p @ w
+            if len({(np.sign(x), np.sign(y)) for x, y in zip(a, b)}) == 4:
+                return m + grow * (np.sign(a)[:, None] * np.abs(a).mean() * u + np.sign(b)[:, None] * np.abs(b).mean() * w) @ E
+        step = 2 * np.pi * np.arange(len(p)) / len(p)
+        phase = np.angle(np.exp(1j * (np.arctan2(p[:, 1], p[:, 0]) - step)).sum())
+        r = grow * np.linalg.norm(p, axis=1).mean()
+        return m + r * np.stack([np.cos(phase + step), np.sin(phase + step)], 1) @ E
+
+    own = owners(faces)
+    cut_at = {v: X[v].copy() for f in faces for v in f}
+    for _ in range(SHAPE_STEPS if even else 0):
+        pull = {}
+        for f in faces:
+            n = len(f)
+            Q = X[f]
+            corner = np.array([len(own[v]) > 1 for v in f])    # every junction is a corner of the even shape
+            if corner.sum() >= 3:
+                grow = np.clip(np.sqrt(COURSE * LENGTH / max(area(f), 1e-9)), 0.85, 1.15)
+                for v, t in zip(np.array(f)[corner], even_shape(Q[corner], grow)):
+                    pull.setdefault(v, []).append(t)
+            for i in np.flatnonzero(~corner):
+                A, B = Q[i - 1], Q[(i + 1) % n]
+                t = np.clip((Q[i] - A) @ (B - A) / max((B - A) @ (B - A), 1e-12), 0, 1)
+                pull.setdefault(f[i], []).append(A + t * (B - A))
+        for v, targets in pull.items():
+            if rim[v] and len(own[v]) == 1:
+                continue                                        # the outline's own corners stay
+            x = X[v] + 0.5 * (np.mean(targets, axis=0) - X[v])
+            if rim[v]:
+                x = outline_point(x)
+            else:
+                _, i = surface.query(x)
+                x = x - ((x - V[i]) @ normal[i]) * normal[i]
+                if outline_distance(x[None])[0] < MIN_JOINT / 3:
+                    continue
+            if np.linalg.norm(x - cut_at[v]) < SHAPE_REACH:
+                X[v] = x
 
     # 4. agents: every T-junction slides along its straight bed line, apart from any joint shorter than MIN_JOINT
     own = owners(faces)
@@ -553,13 +640,16 @@ def junction_blocks(pieces, V, T, loops, edges, thick=THICK, tol=0.005):
 
 
 def courses_from_edges(V, T, loops, edges, selected, thick=THICK):
-    """Staggered voussoirs of the courses from the selected edges, and the same with straight edges (or None)."""
+    """Staggered voussoirs of the courses from the selected edges, the same with straight edges between junctions, and
+    those relaxed toward regular polygons of one size (or None, None)."""
     phi = edge_field(V, T, loops, edges, list(selected))
     levels, _ = even_levels(V, T, phi, COURSE)
     boundary = [v for L in loops for v in L]
     pieces = []
     curved = course_voussoirs(V, T, phi, levels, COURSE, LENGTH, thick, boundary, place=staggered_cuts, collect=pieces)
-    return curved, junction_blocks(pieces, V, T, loops, edges, thick) if STRAIGHT else None
+    if not STRAIGHT:
+        return curved, None, None
+    return curved, junction_blocks(pieces, V, T, loops, edges, thick), junction_blocks(pieces, V, T, loops, edges, thick, even=True)
 
 
 def pick(edges, choice):
@@ -581,9 +671,10 @@ for name, url in VAULTS.items():
     cases = [(e,) for e in range(len(edges))] if ONE_EDGE and len(edges) > 2 else []   # half an opening spirals round it
     cases += [pick(edges, c) for c in SEVERAL_EDGES.get(name, [])]
     results[name] = V, edges, [(sel, courses_from_edges(V, T, loops, edges, sel)) for sel in cases]
-    print(name, f"{len(edges)} edges:", ", ".join(f"{sel} {len(curved)}" for sel, (curved, _) in results[name][2]))
+    print(name, f"{len(edges)} edges:", ", ".join(f"{sel} {len(tilings[0])}" for sel, tilings in results[name][2]))
 
-# viewer: one row per vault, the selected edges in red; the straight-edged voussoirs in the row below
+# viewer: per vault a row of curved voussoirs, the selected edges in red, below it the straight-edged ones, then the
+# regularized ones
 if SHOW:
     from compas.colors import Color
     from compas.geometry import Polyline
@@ -595,11 +686,11 @@ if SHOW:
     black, grey, red = Color.black(), Color.grey().lightened(70), Color.from_rgb255(200, 30, 30)
     y = 0.0
     for name, (V, edges, variants) in results.items():
-        for kind in (0, 1) if STRAIGHT else (0,):
+        for kind in (0, 1, 2) if STRAIGHT else (0,):
             x = 0.0
             for sel, solids in variants:
                 T = Translation.from_vector([x - V.min(0)[0], y - V.min(0)[1], 0.0])
-                group = viewer.scene.add_group(name=f"{name} {sel} {'straight' if kind else 'curved'}")
+                group = viewer.scene.add_group(name=f"{name} {sel} {('curved', 'straight', 'regular')[kind]}")
                 for _, mesh, loops in solids[kind]:
                     group.add(mesh.transformed(T), facecolor=grey, show_lines=False)
                     for L in loops:
