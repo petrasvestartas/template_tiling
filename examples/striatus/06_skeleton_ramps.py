@@ -7,33 +7,27 @@ branches climb across the gap to the next floor of the other building; the next 
 where one branch lands and jumps back, mirrored, so the stair zigzags up as one walkway.
 Every floor of both buildings is a flat slab.
 
-Each flight is first designed, then fitted, as Striatus was (Dell'Endice et al. 2023, sec. 2): the skeleton pattern
-gives the plan, walkways 2.8 m wide, and the target is a smooth ramp over it, level across the walkway and raised a
-little in the middle so that it arches. The compression-only network closest to that ramp is then found by fitting the
-force densities of a coarse form diagram, without trial loops: a few seconds a flight. Only the deck blocks are shown,
-no balustrades yet. Every walkway ends flush on the edge of its slab.
+Each flight is found with compas_tna alone, as the bridges of step 4: a coarse form diagram from the skeleton,
+its free edges relaxed as stiff cables pulled in at the node, the force diagram, horizontal equilibrium and the heights
+from the crown height, a few seconds a flight. Only the deck blocks are shown, no balustrades yet. Every walkway ends
+flush on the edge of its slab.
 
 - Y: one way up, branching into two.
 - lambda: two ways up, joining into one.
 - X: two ways up, two ways out.
 
-    pip install compas compas_tna compas_skeleton compas_viewer scipy
+    pip install compas compas_tna compas_skeleton compas_viewer
     python 06_skeleton_ramps.py
 """
 import math
 import os
 
-import numpy as np
 from compas.datastructures import Mesh
 from compas.geometry import Box
 from compas.geometry import Frame
 from compas.geometry import Line
 from compas.geometry import Scale
 from compas.geometry import Translation
-from compas.matrices import connectivity_matrix
-from scipy.sparse import diags
-from scipy.sparse.linalg import splu
-from scipy.sparse.linalg import spsolve
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SHOW_RAMPS = globals().get("SHOW", True)
@@ -64,7 +58,8 @@ FLOORS = 3  # flights, one floor each
 GAP = 14.0  # between the faces of the two buildings
 WIDTH = 1.4  # walkways 2.8 m wide
 DENSITY = 1  # a coarse form diagram: a few seconds a flight
-STIFF = 5.0  # softer free edges than on the bridges: the thrust spreads across the walkway, which stays level like a ramp
+STIFF = 80.0  # the free edges relaxed as stiff cables, as on the bridges, so the walkways keep their width
+CROWN = 0.8  # the crown this much above the upper floor
 a, b = -GAP / 2, GAP / 2
 n = [0, a + 4.0, 0]  # the branch point, 4 m out from the lower floor: a short stem, then the long branches
 flights = {  # (lines, pitch): the next flight starts where one leg of this one lands, `pitch` further along the gap
@@ -81,85 +76,35 @@ def landed(skeleton, form):
         form.vertex_attribute(vertex, "y", math.copysign(GAP / 2, form.vertex_attribute(vertex, "y")))
     return skeleton, form
 
-def best_fit(form, rise, plan=1.0, iterations=40):
-    """Best-fit TNA as for Striatus (Dell'Endice et al. 2023, sec. 2.2): the deck is first designed as a target, then
-    the compression-only network closest to it is found. The target keeps the plan of the form diagram and, for the
-    heights, a ramp: the smooth (harmonic) surface through the feet, level across the walkway because its free edges
-    are natural boundaries, raised in the middle by `rise` (a Poisson bump) so that it can arch. Every positive set of
-    force densities q is an exact compression network under the self-weight, with the plan from the same q; q is
-    fitted (as log q, so it stays positive) by damped Gauss-Newton to the target heights and, weighted by `plan`, to the
-    target plan. Returns the RMS distance in height from the target."""
-    k_i = form.vertex_index()
-    vertices = list(form.vertices())
+
+def stair(lines):
+    """TNA for one flight, with compas_tna as for the bridges of step 4: the skeleton pattern with its ends on the slabs
+    as the form diagram, its free edges relaxed as stiff cables pulled in at the node, the force diagram, horizontal
+    equilibrium (until every edge is within a degree of its force), then the heights from the crown height. Returns
+    the skeleton, the form diagram and the largest angle between form and force, in degrees."""
+    plan = [Line([*line.start[:2], 0], [*line.end[:2], 0]) for line in lines]
+    skeleton, form = landed(*form_diagram(lines))
+    relax(form, plan, PULL, STIFF)
+    for edge in form.edges():
+        form.edge_attribute(edge, "q", 1.0)
+    force = ForceDiagram.from_formdiagram(form)
     edges = list(form.edges_where(_is_edge=True))
-    C = connectivity_matrix([(k_i[u], k_i[v]) for u, v in edges], "csr")
-    fixed = [k_i[v] for v in form.vertices_where(is_support=True)]
-    free = [i for i in range(len(vertices)) if i not in set(fixed)]
-    Ci, Cf = C[:, free], C[:, fixed]
-    X = np.array(form.vertices_attributes("xyz"))
-    # 1. the target ramp
-    L = (C.T @ C).tocsr()
-    Lff, Lfs = L[free][:, free].tocsc(), L[free][:, fixed]
-    bump = spsolve(Lff, np.ones(len(free)))
-    target = X[free].copy()
-    target[:, 2] = spsolve(Lff, -Lfs @ X[fixed, 2]) + rise * bump / bump.max()
-    # 2. the self-weight of the deck on every free node: its share of the plan area of the faces around it
-    area = np.zeros(len(vertices))
-    for face in form.faces_where(_is_loaded=True):
-        loop = form.face_vertices(face)
-        x, y = X[[k_i[v] for v in loop], :2].T
-        for v in loop:
-            area[k_i[v]] += 0.5 * abs(np.dot(x, np.roll(y, -1)) - np.dot(y, np.roll(x, -1))) / len(loop)
-    load = np.zeros((len(free), 3))
-    load[:, 2] = area[free] * DEPTH * 24.0  # kN, concrete
-    weight = np.array([plan, plan, 1.0])
-
-    def network(q):
-        lu = splu((Ci.T @ diags(q) @ Ci).tocsc())
-        return np.column_stack([lu.solve(load[:, j] - Ci.T @ (q * (Cf @ X[fixed, j]))) for j in range(3)]), lu
-
-    def residual(lq):
-        return ((network(np.exp(lq))[0] - target) * weight).ravel(order="F")
-
-    def jacobian(lq):
-        q = np.exp(lq)
-        x, lu = network(q)
-        full = X.copy()
-        full[free] = x
-        return np.vstack([-weight[j] * lu.solve((Ci.T @ diags(C @ full[:, j])).toarray()) * q[None, :] for j in range(3)])
-
-    lq = np.zeros(len(edges))  # q = 1 inside, STIFF on the free edges, to start
-    for k, edge in enumerate(edges):
-        if sum(1 for f in form.edge_faces(edge) if f is not None and form.face_attribute(f, "_is_loaded")) == 1:
-            lq[k] = np.log(STIFF)
-    r, damping = residual(lq), 1.0
-    for _ in range(iterations):
-        J = jacobian(lq)
-        JtJ, g = J.T @ J + 1e-4 * np.eye(len(lq)), J.T @ r
-        while damping < 1e8:
-            step = np.linalg.solve(JtJ + damping * np.diag(np.diag(JtJ)), -g)
-            r_new = residual(lq + step)
-            if r_new @ r_new < r @ r:
-                lq, r, damping = lq + step, r_new, max(damping / 3, 1e-7)
-                break
-            damping *= 4
-    x, _ = network(np.exp(lq))
-    for i, xyz in zip(free, x):
-        form.vertex_attributes(vertices[i], "xyz", [float(c) for c in xyz])
-    for edge, q in zip(edges, np.exp(lq)):
-        form.edge_attribute(edge, "q", float(q))
-    off = np.abs(x[:, 2] - target[:, 2])
-    return float(np.sqrt(np.mean(off**2))), float(off.max())
+    for edge in edges:
+        form.edge_attribute(edge, "lmin", 0.3 * form.edge_length(edge))
+    for _ in range(40):
+        horizontal_nodal(form, force, alpha=95, kmax=200)
+        if max(form.edges_attribute("_a", keys=edges)) < 1.0:
+            break  # parallel enough
+    form, scale = vertical_from_zmax(form, HOP + CROWN, density=15.0, kmax=300)
+    return skeleton, form, max(form.edges_attribute("_a", keys=edges))
 
 
-# 2. one thrust network per flight as the start, then the best fit to its ramp, then its deck blocks (no balustrades on
+# 2. one thrust network per flight with compas_tna, then its deck blocks (no balustrades on
 # the stairs for now). The flight is repeated from floor to floor: one floor higher, `pitch` further along and mirrored
 # across the gap each time, so that it starts where the last flight landed and zigzags from side to side
-RISE = 0.6  # the ramp raised by this much in the middle, in metres, so that it arches
-results = {name: landed(*form_diagram(lines)) for name, (lines, pitch) in flights.items()}
-fits = {name: best_fit(form, RISE) for name, (skeleton, form) in results.items()}
+results = {name: stair(lines) for name, (lines, pitch) in flights.items()}
 built = {}
-for name, (skeleton, form) in results.items():
+for name, (skeleton, form, angle) in results.items():
     lines, pitch = flights[name]
     mesh, owner, supports, _ = surface(skeleton, form, lines)
     deck = deck_blocks(mesh, owner)
@@ -172,7 +117,7 @@ for name, (skeleton, form) in results.items():
                 block.flip_cycles()  # the mirror turns the faces inside out
             built[name]["deck"].append(block)
     built[name]["floors"] = floors((-10.0, pitch * (FLOORS - 1) + 10.0), [HOP * k for k in range(FLOORS + 1)])
-    print(f"6. {name}: best fit {100 * fits[name][0]:.0f} cm RMS, at most {100 * fits[name][1]:.0f} cm from the ramp, {len(deck)} deck blocks a flight, {FLOORS} flights")
+    print(f"6. {name}: largest angle {results[name][2]:.2f} deg, {len(deck)} deck blocks a flight, {FLOORS} flights")
 
 # viewer: the three stairs side by side, each between its floors, as the bridges of step 5
 if SHOW_RAMPS:
