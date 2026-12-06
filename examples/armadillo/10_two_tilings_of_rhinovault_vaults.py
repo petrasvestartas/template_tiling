@@ -94,12 +94,12 @@ MERGE = 0.55                                          # blocks smaller than this
 STAGGER = 8.0                                         # weight of the stagger behaviour of the edge agents
 SEEDS = {"creases": 0, "drop-downs": 0, "lips": 0, "calgary": 1}  # random start per vault
 ASSETS = "https://raw.githubusercontent.com/BlockResearchGroup/compas-RV/main/gitbook/.gitbook/assets/"
-VAULTS = {
+VAULTS = globals().get("VAULTS", {                    # a later step passes {} to use the functions alone
     "creases": ASSETS + "examples_creases_8.json",
     "drop-downs": ASSETS + "examples_dropdowns_5.json",
     "lips": ASSETS + "examples_lips_7.json",
     "calgary": ASSETS + "rhinovault_session.json",
-}
+})
 SHOW = globals().get("SHOW", True)
 
 
