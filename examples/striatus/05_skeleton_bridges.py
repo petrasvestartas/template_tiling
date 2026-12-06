@@ -462,7 +462,11 @@ def balustrade_blocks(mesh, chain, owner):
     for v, (out, z) in zip(chain, frames):
         sections.append([points[v] + x * out + y * z for x, y in SECTION])
     # the printed walls of the profile, as on Striatus: its outline and the zigzag ribs inside, each a thin strip
-    strips = [(SECTION[i], SECTION[(i + 1) % len(SECTION)]) for i in range(len(SECTION))] + [tuple(rib) for rib in RIBS]
+    ribs = []
+    for a, b in RIBS:  # each rib stops at the inside of the walls it joins, so nothing shows through them
+        d = (b - a) / np.linalg.norm(b - a)
+        ribs.append((a + 0.6 * WALL * d, b - 0.6 * WALL * d))
+    strips = [(SECTION[i], SECTION[(i + 1) % len(SECTION)]) for i in range(len(SECTION))] + ribs
     strips2d = []
     for a, b in strips:
         across = np.array([b[1] - a[1], a[0] - b[0]]) / np.linalg.norm(b - a) * 0.5 * WALL
