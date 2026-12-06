@@ -2,8 +2,8 @@
 
 In vertical equilibrium the supports of the thrust network need not lie on one level. Here every leaf of the graph
 carries its height as its z, and the compression-only network keeps those supports where they are. Here a stair climbs between two buildings facing each other across a 14 m gap, one
-floor (3.5 m) per flight: a flight starts on a floor of one building, meets a landing in the middle of the gap, the
-middle station, and goes on to the next floor of the other building; the next flight turns half round and jumps back.
+floor (3.5 m) per flight: a flight starts on a floor of one building, branches soon after it, 4 m out, and its
+branches climb across the gap to the next floor of the other building; the next flight turns half round and jumps back.
 Every floor of both buildings is a flat slab.
 
 Each flight is first designed, then fitted, as Striatus was (Dell'Endice et al. 2023, sec. 2): the skeleton pattern
@@ -12,8 +12,8 @@ little in the middle so that it arches. The compression-only network closest to 
 force densities of a coarse form diagram, without trial loops: a few seconds a flight. Only the deck blocks are shown,
 no balustrades yet. Every walkway ends flush on the edge of its slab.
 
-- Y: one way up, two ways out.
-- lambda: two ways up, one way out.
+- Y: one way up, branching into two.
+- lambda: two ways up, joining into one.
 - X: two ways up, two ways out.
 
     pip install compas compas_tna compas_skeleton compas_viewer scipy
@@ -57,7 +57,7 @@ def floors(span, levels, depth=2.5, thickness=0.3):
 
 # 1. one flight between two floors across the gap between two buildings: (lines with the height of every foot as the z
 # of its leaf), in metres. The lower feet land on a floor on one side (y = -GAP / 2), the higher on the next floor on
-# the other side (y = GAP / 2); the node in the middle of the gap is the landing half way, the middle station
+# the other side (y = GAP / 2); the branch point is near the lower floor
 HOP = 3.5  # the height of a floor
 FLOORS = 3  # flights, one floor each
 GAP = 14.0  # between the faces of the two buildings
@@ -66,10 +66,11 @@ WIDTH = 1.4  # walkways 2.8 m wide
 DENSITY = 1  # a coarse form diagram: a few seconds a flight
 STIFF = 5.0  # softer free edges than on the bridges: the thrust spreads across the walkway, which stays level like a ramp
 a, b = -GAP / 2, GAP / 2
+n = [0, a + 4.0, 0]  # the branch point, 4 m out from the lower floor: a short stem, then the long branches
 flights = {
-    "Y": [Line([0, 0, 0], [-3, a, 0]), Line([0, 0, 0], [-6, b, HOP]), Line([0, 0, 0], [5, b, HOP])],  # one way up, two ways out
-    "lambda": [Line([0, 0, 0], [-6, a, 0]), Line([0, 0, 0], [5, a, 0]), Line([0, 0, 0], [2, b, HOP])],  # two ways up, one way out
-    "X": [Line([0, 0, 0], [-6, a, 0]), Line([0, 0, 0], [4, a, 0]), Line([0, 0, 0], [-4, b, HOP]), Line([0, 0, 0], [6, b, HOP])],  # two up, two out
+    "Y": [Line([-1, a, 0], n), Line(n, [-7, b, HOP]), Line(n, [6, b, HOP])],  # one way up, branching into two
+    "lambda": [Line([-5, a, 0], n), Line([4, a, 0], n), Line(n, [1, b, HOP])],  # two ways up, joining into one
+    "X": [Line([-5, a, 0], n), Line([4, a, 0], n), Line(n, [-6, b, HOP]), Line(n, [6, b, HOP])],  # two up, two out
 }
 
 
