@@ -169,7 +169,7 @@ def surface(skeleton, form, lines):
             break
         into = max(shared, key=shared.get)
         owner = [into if o == small else o for o in owner]
-    # 7. every joint straight in the plan between the two corners where it ends, the faces around it following
+    # 7. every joint a straight line between the two corners where it ends, in space, the faces around it following
     block_of = dict(zip(mesh.faces(), owner))
     spokes = {}
     for u, v in mesh.edges():
@@ -189,16 +189,16 @@ def surface(skeleton, form, lines):
                 onward = next(w for w in spokes[chain[-1]] if w != chain[-2])
                 done.add(frozenset((chain[-1], onward)))
                 chain.append(onward)
-            xy = np.array([mesh.vertex_coordinates(v)[:2] for v in chain])
-            t = np.concatenate([[0], np.cumsum(np.linalg.norm(np.diff(xy, axis=0), axis=1))])
+            xyz = np.array([mesh.vertex_coordinates(v) for v in chain])
+            t = np.concatenate([[0], np.cumsum(np.linalg.norm(np.diff(xyz[:, :2], axis=0), axis=1))])
             t /= t[-1]
             for v, s in zip(chain[1:-1], t[1:-1]):
-                mesh.vertex_attributes(v, "xy", (1 - s) * xy[0] + s * xy[-1])
+                mesh.vertex_attributes(v, "xyz", (1 - s) * xyz[0] + s * xyz[-1])
                 fixed.add(v)
     free = [v for v in mesh.vertices() if v not in fixed and not mesh.is_vertex_on_boundary(v)]
-    for _ in range(20):  # the faces inside a block evened out between its straight joints and its free edges
+    for _ in range(40):  # the faces inside a block evened out between its straight joints and its free edges
         for v in free:
-            mesh.vertex_attributes(v, "xy", np.mean([mesh.vertex_coordinates(w)[:2] for w in mesh.vertex_neighbors(v)], axis=0))
+            mesh.vertex_attributes(v, "xyz", np.mean([mesh.vertex_coordinates(w) for w in mesh.vertex_neighbors(v)], axis=0))
     return mesh, owner, supports, scale
 
 
