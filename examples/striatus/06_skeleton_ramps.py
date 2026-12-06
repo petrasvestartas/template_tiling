@@ -3,7 +3,8 @@
 In vertical equilibrium the supports of the thrust network need not lie on one level. Here every leaf of the graph
 carries its height as its z, and the compression-only network keeps those supports where they are. Here a stair climbs between two buildings facing each other across a 14 m gap, one
 floor (3.5 m) per flight: a flight starts on a floor of one building, branches soon after it, 4 m out, and its
-branches climb across the gap to the next floor of the other building; the next flight turns half round and jumps back.
+branches climb across the gap to the next floor of the other building; the next flight starts
+where one branch lands and jumps back, mirrored, so the stair zigzags up as one walkway.
 Every floor of both buildings is a flat slab.
 
 Each flight is first designed, then fitted, as Striatus was (Dell'Endice et al. 2023, sec. 2): the skeleton pattern
@@ -27,7 +28,7 @@ from compas.datastructures import Mesh
 from compas.geometry import Box
 from compas.geometry import Frame
 from compas.geometry import Line
-from compas.geometry import Rotation
+from compas.geometry import Scale
 from compas.geometry import Translation
 from compas.matrices import connectivity_matrix
 from scipy.sparse import diags
@@ -61,16 +62,15 @@ def floors(span, levels, depth=2.5, thickness=0.3):
 HOP = 3.5  # the height of a floor
 FLOORS = 3  # flights, one floor each
 GAP = 14.0  # between the faces of the two buildings
-PITCH = 16.0  # each flight further along the gap than the last
 WIDTH = 1.4  # walkways 2.8 m wide
 DENSITY = 1  # a coarse form diagram: a few seconds a flight
 STIFF = 5.0  # softer free edges than on the bridges: the thrust spreads across the walkway, which stays level like a ramp
 a, b = -GAP / 2, GAP / 2
 n = [0, a + 4.0, 0]  # the branch point, 4 m out from the lower floor: a short stem, then the long branches
-flights = {
-    "Y": [Line([-1, a, 0], n), Line(n, [-7, b, HOP]), Line(n, [6, b, HOP])],  # one way up, branching into two
-    "lambda": [Line([-5, a, 0], n), Line([4, a, 0], n), Line(n, [1, b, HOP])],  # two ways up, joining into one
-    "X": [Line([-5, a, 0], n), Line([4, a, 0], n), Line(n, [-6, b, HOP]), Line(n, [6, b, HOP])],  # two up, two out
+flights = {  # (lines, pitch): the next flight starts where one leg of this one lands, `pitch` further along the gap
+    "Y": ([Line([-1, a, 0], n), Line(n, [-6, b, HOP]), Line(n, [8, b, HOP])], 9.0),  # one way up, branching into two
+    "lambda": ([Line([-5, a, 0], n), Line([4, a, 0], n), Line(n, [3, b, HOP])], 8.0),  # two ways up, joining into one
+    "X": ([Line([-5, a, 0], n), Line([4, a, 0], n), Line(n, [-5, b, HOP]), Line(n, [7, b, HOP])], 12.0),  # two up, two out
 }
 
 
@@ -153,20 +153,27 @@ def best_fit(form, rise, plan=1.0, iterations=40):
 
 
 # 2. one thrust network per flight as the start, then the best fit to its ramp, then its deck blocks (no balustrades on
-# the stairs for now). The flight is repeated from floor to floor: one floor higher, PITCH further along and turned
-# half round each time, so that the stair jumps from one side of the gap to the other
+# the stairs for now). The flight is repeated from floor to floor: one floor higher, `pitch` further along and mirrored
+# across the gap each time, so that it starts where the last flight landed and zigzags from side to side
 RISE = 0.6  # the ramp raised by this much in the middle, in metres, so that it arches
-results = {name: landed(*form_diagram(lines)) for name, lines in flights.items()}
+results = {name: landed(*form_diagram(lines)) for name, (lines, pitch) in flights.items()}
 fits = {name: best_fit(form, RISE) for name, (skeleton, form) in results.items()}
-climb = [Translation.from_vector([PITCH * k, 0, HOP * k]) * Rotation.from_axis_and_angle([0, 0, 1], math.pi * k) for k in range(FLOORS)]
 built = {}
 for name, (skeleton, form) in results.items():
-    mesh, owner, supports, _ = surface(skeleton, form, flights[name])
+    lines, pitch = flights[name]
+    mesh, owner, supports, _ = surface(skeleton, form, lines)
     deck = deck_blocks(mesh, owner)
-    built[name] = {"deck": [block.transformed(move) for move in climb for block in deck], "ties": []}
-    built[name]["floors"] = floors((-10.0, PITCH * (FLOORS - 1) + 10.0), [HOP * k for k in range(FLOORS + 1)])
+    built[name] = {"deck": [], "ties": []}
+    for k in range(FLOORS):  # one floor up and `pitch` along each time, mirrored across the gap: a zigzag
+        move = Translation.from_vector([pitch * k, 0, HOP * k]) * Scale.from_factors([1, (-1) ** k, 1])
+        for block in deck:
+            block = block.transformed(move)
+            if k % 2:
+                block.flip_cycles()  # the mirror turns the faces inside out
+            built[name]["deck"].append(block)
+    built[name]["floors"] = floors((-10.0, pitch * (FLOORS - 1) + 10.0), [HOP * k for k in range(FLOORS + 1)])
     print(f"6. {name}: best fit {100 * fits[name][0]:.0f} cm RMS, at most {100 * fits[name][1]:.0f} cm from the ramp, {len(deck)} deck blocks a flight, {FLOORS} flights")
 
 # viewer: the three stairs side by side, each between its floors, as the bridges of step 5
 if SHOW_RAMPS:
-    show(built, spacing=40.0, columns=1, view=([PITCH, -40, 5], [PITCH - 45, -90, 50]))  # from above, along the gap: the three side by side
+    show(built, spacing=40.0, columns=1, view=([10, -40, 5], [-35, -90, 50]))  # from above, along the gap: the three side by side
