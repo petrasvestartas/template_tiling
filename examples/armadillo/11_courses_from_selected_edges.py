@@ -377,6 +377,20 @@ def junction_blocks(pieces, V, T, loops, edges, thick=THICK, even=False, tol=0.0
                     hits.append((t, c))
             out += [c for _, c in sorted(hits)]
         faces[fi] = out
+
+    def simple(f):                                              # a loop through one node twice: two loops
+        for i, v in enumerate(f):
+            if v in f[i + 1:]:
+                j = f.index(v, i + 1)
+                return simple(f[i:j]) + simple(f[:i] + f[j:])
+        return [f] if len(f) >= 3 else []
+    loops2, course2 = [], []
+    for f, k in zip(faces, course):
+        for g in simple(f):
+            loops2.append(g)
+            course2.append(k)
+    faces, course = loops2, course2
+
     def owners(faces):
         own = {}
         for fi, f in enumerate(faces):
@@ -562,6 +576,25 @@ def junction_blocks(pieces, V, T, loops, edges, thick=THICK, even=False, tol=0.0
 
     own = owners(faces)
     cut_at = {v: X[v].copy() for f in faces for v in f}
+    def untangled(f, Q=None):                                   # no two sides of the block cross (in its own plane)
+        Q = X[f] if Q is None else Q
+        Q = Q - Q.mean(0)
+        n = len(f)
+        z = sum(np.cross(Q[i], Q[(i + 1) % n]) for i in range(n))
+        e1 = np.cross(z, [0.0, 0.0, 1.0] if abs(z[2]) < 0.9 * np.linalg.norm(z) else [1.0, 0.0, 0.0])
+        P = Q @ np.array([e1 / np.linalg.norm(e1), np.cross(z, e1) / np.linalg.norm(np.cross(z, e1))]).T
+        u, w = np.roll(P, 1, 0) - P, np.roll(P, -1, 0) - P
+        needle = (u * w).sum(1) > np.cos(np.radians(12)) * np.linalg.norm(u, axis=1) * np.linalg.norm(w, axis=1)
+        if needle.any():
+            return False                                        # a side folded back onto the next one
+        side = lambda a, b, c: np.sign((b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]))
+        for i in range(n):
+            for j in range(i + 2, n - (i == 0)):
+                a, b, c, d = P[i], P[(i + 1) % n], P[j], P[(j + 1) % n]
+                if side(a, b, c) * side(a, b, d) < 0 and side(c, d, a) * side(c, d, b) < 0:
+                    return False
+        return True
+
     for _ in range(SHAPE_STEPS if even else 0):
         pull = {}
         for f in faces:
@@ -576,6 +609,7 @@ def junction_blocks(pieces, V, T, loops, edges, thick=THICK, even=False, tol=0.0
                 A, B = Q[i - 1], Q[(i + 1) % n]
                 t = np.clip((Q[i] - A) @ (B - A) / max((B - A) @ (B - A), 1e-12), 0, 1)
                 pull.setdefault(f[i], []).append(A + t * (B - A))
+        moved = {}
         for v, targets in pull.items():
             if rim[v] and len(own[v]) == 1:
                 continue                                        # the outline's own corners stay
@@ -588,7 +622,17 @@ def junction_blocks(pieces, V, T, loops, edges, thick=THICK, even=False, tol=0.0
                 if outline_distance(x[None])[0] < MIN_JOINT / 3:
                     continue
             if np.linalg.norm(x - cut_at[v]) < SHAPE_REACH:
-                X[v] = x
+                moved[v] = x
+        old = {v: X[v].copy() for v in moved}
+        for v, x in moved.items():
+            X[v] = x
+        for _ in range(5):                                      # a move that folds a block is taken back
+            folded = [f for f in {i for v in moved for i in own[v]} if not untangled(faces[f])]
+            back = {v for i in folded for v in faces[i] if v in moved}
+            if not back:
+                break
+            for v in back:
+                X[v] = old[v]
 
     # 4. agents: every T-junction slides along its straight bed line, apart from any joint shorter than MIN_JOINT
     own = owners(faces)
@@ -638,6 +682,8 @@ def junction_blocks(pieces, V, T, loops, edges, thick=THICK, even=False, tol=0.0
         e1 /= np.linalg.norm(e1)
         uv = (Q - middle) @ np.array([e1, np.cross(z, e1)]).T
         tris = [t if np.cross(Q[t[1]] - Q[t[0]], Q[t[2]] - Q[t[0]]) @ z > 0 else t[::-1] for t in ear_clip(uv)]
+        if not untangled(f, Q + M * thick / 2) or not untangled(f, Q - M * thick / 2):
+            M = np.tile(z, (n, 1))                              # steep support tip: one normal, else the faces cross
         top, bottom = Q + M * thick / 2, Q - M * thick / 2
         faces3 = tris + [[v + n for v in t[::-1]] for t in tris] + [[(i + 1) % n, i, i + n, (i + 1) % n + n] for i in range(n)]
         blocks.append((label, Mesh.from_vertices_and_faces(np.vstack([top, bottom]).tolist(), faces3), [top]))
