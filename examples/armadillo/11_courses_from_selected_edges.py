@@ -6,13 +6,14 @@ sharp turn of the outline. The vaults, the smooth surface and the voussoirs are 
 field whose level lines are the courses changes:
 
 1. the outline cut at its corners into edges (CORNER_TURN, measured over CORNER_REACH, pieces shorter than
-   MIN_EDGE joined); a vault whose outer boundary is supported all round (drop-downs) has its edges on the opening;
+   MIN_EDGE joined); a vault whose outer boundary has no corners (drop-downs) has its edges on the opening, and the
+   whole outer boundary as one more, closed edge;
 2. the selected edges E: phi = dE, the heat-method distance from them, so the courses are offsets of E, keep their
    height everywhere and never run together in a far corner (a share dE / (dE + dR) towards the far edges fanned
    the last courses into its corners); where the selected edges form two groups (edges that touch act as one),
-   phi = 2 d1 / (d1 + d2), d1 and d2 the distances to the nearer and the farther group, so the courses of each end
-   exactly on the ridge where both are equally far; for three groups and more phi = the soft minimum of their
-   distances (SOFT), which rounds the ridges where their courses meet; then DIFFUSION smoothing steps with E held at 0. Half of an
+   phi = d1 / (d1 + d2), 0 on one group and 1 on the other, so a whole number of courses blends from one edge into
+   the other with no thin last strip where they meet; for three groups and more phi = the soft minimum of their
+   distances (SOFT), which rounds the ridges where their courses meet; then DIFFUSION smoothing steps with E held. Half of an
    opening on its own spirals round the opening, so a vault with only two edges runs them together only;
 3. courses every COURSE of mean height, cut into voussoirs THICK thick (step 10); the head joints of every course
    are placed by dynamic programming along its middle line (2 cm steps): each voussoir between SHORTEST and LONGEST
@@ -157,22 +158,23 @@ def outline_edges(V, loops, supported):
 # 2. the field from the selected edges
 def edge_field(V, T, loops, edges, selected):
     """phi = 0 on the selected edges, rising with the distance from them (or to the ridge where their courses meet):
-    courses are offsets of the selected edges, so they keep their height and never run together in a far corner."""
-    n = len(edges)
+    courses are offsets of the selected edges, so they keep their height and never run together in a far corner. Two
+    groups of edges: phi = d1 / (d1 + d2), 0 on one and 1 on the other, so the courses blend from one into the other."""
     E = sorted({v for e in selected for v in edges[e][0]})
     solver = pp3d.MeshHeatMethodDistanceSolver(V, T, t_coef=SMOOTHING)
     dE = solver.compute_distance_multisource(E)
     groups = []                                       # selected edges that touch each other act as one
     for e in sorted(selected):
-        if groups and (e - groups[-1][-1]) % n == 1:
-            groups[-1].append(e)
-        else:
-            groups.append([e])
-    if len(groups) > 1 and (groups[0][0] - groups[-1][-1]) % n == 1:
-        groups[0] = groups.pop() + groups[0]
-    if len(groups) == 2:                              # two groups: courses meet where both are equally far
-        d = np.sort([solver.compute_distance_multisource(sorted({v for e in g for v in edges[e][0]})) for g in groups], axis=0)
-        phi = np.clip(2 * d[0] / (d[0] + d[1] + 1e-12), 0, 1)
+        touch = [g for g in groups if any({edges[e][0][0], edges[e][0][-1]} & {edges[f][0][0], edges[f][0][-1]} for f in g)]
+        for g in touch:
+            groups.remove(g)
+        groups.append(sorted([e] + [f for g in touch for f in g]))
+    target = np.zeros(len(E))
+    if len(groups) == 2:                              # two groups: courses blend from one to the other, a whole number
+        G = [sorted({v for e in g for v in edges[e][0]}) for g in groups]      # of them, no thin last strip between
+        d = [solver.compute_distance_multisource(g) for g in G]
+        phi = d[0] / (d[0] + d[1] + 1e-12)
+        target = np.isin(E, G[1]).astype(float)
     elif len(groups) > 2:                             # three and more: a soft minimum rounds the ridges where they meet
         d = np.array([solver.compute_distance_multisource(sorted({v for e in g for v in edges[e][0]})) for g in groups])
         d = np.clip(d - d.min(1, keepdims=True), 0, None)
@@ -187,7 +189,7 @@ def edge_field(V, T, loops, edges, selected):
     degree = np.asarray(A.sum(1)).ravel()
     fixed = np.zeros(len(V), bool)
     fixed[E] = True
-    phi[E] = 0.0
+    phi[E] = target
     for _ in range(DIFFUSION):                         # a few smoothing steps take the sliver off the selected edges
         phi = np.where(fixed, phi, (A @ phi) / np.maximum(degree, 1))
     return phi / phi.max()
