@@ -26,9 +26,9 @@ struct QuadBrickSizes {
 /// One family of cells: its kind ("brick": two quads, six vertices, the shared edge first; "half": a quad; "closer":
 /// a triangle or a pentagon), a row of vertex indices per cell and the template the cell is matched to.
 struct QuadBrickCells {
-    std::string kind;
-    Eigen::MatrixXi cells;
-    Eigen::MatrixXd tmpl;
+    std::string kind;       // "brick", "half" or "closer"
+    Eigen::MatrixXi cells;  // (m, k) the vertex indices of every cell, rows of X
+    Eigen::MatrixXd tmpl;   // (k, 2) the cell's ideal shape in the plane, joints included (m)
 };
 
 /// Flat tiles laid on the cells of a quad mesh paired into bricks, on the layer surface `surf` above the tiles of
@@ -46,20 +46,24 @@ public:
                    const std::vector<TileCpp>& lower, double gap = 0.005, int iters = 400,
                    const std::vector<PolyWithHoles2D>& held = {}, const QuadBrickSizes& sizes = QuadBrickSizes());
 
+    /// The tiles laid, in the order they were made.
     const std::vector<TileCpp>& tiles() const { return _tiles; }
+
+    /// The kind of every tile: "brick", "half", "fitted" (cut to its cell at a singular point) or "closer".
     const std::vector<std::string>& kinds() const { return _kinds; }
 
     // the steps' inputs, kept as they were given
-    const Eigen::MatrixXd X;
-    const std::vector<QuadBrickCells> groups;
-    const std::vector<PolyWithHoles2D> region;
-    const SmoothOffsetGridCpp& surf;
-    const std::vector<TileCpp>& lower;
-    const double gap;
-    const int iters;
-    const std::vector<PolyWithHoles2D> held;
-    const QuadBrickSizes sizes;
+    const Eigen::MatrixXd X;                    // (n, 3) the vertices of the cells, on the layer surface
+    const std::vector<QuadBrickCells> groups;   // the cells, one family per kind
+    const std::vector<PolyWithHoles2D> region;  // the plan region tiled: every tile is cut exactly at its outline
+    const SmoothOffsetGridCpp surf;             // the layer surface the tiles lie on
+    const std::vector<TileCpp> lower;           // the tiles of the layer below, seated on
+    const double gap;                           // the joint the tiles are settled into (m)
+    const int iters;                            // the settling iterations
+    const std::vector<PolyWithHoles2D> held;    // a plan region whose tiles are kept where they are laid
+    const QuadBrickSizes sizes;                 // the tile and its limits
 
+private:
     /// A tile's frame and outline in it (u along ex, v along ey), as laid on its cell before it is made.
     struct Laid {
         std::string kind;
@@ -78,7 +82,6 @@ public:
         std::vector<Eigen::Vector2d> ring;
     };
 
-private:
     std::vector<bool> compute_singular() const;
     std::vector<QuadBrickCells> compute_split(const std::vector<bool>& singular) const;
     std::vector<Laid> compute_laid(const std::vector<QuadBrickCells>& cells, const std::vector<bool>& singular) const;
@@ -102,11 +105,5 @@ private:
     std::vector<TileCpp> _tiles;
     std::vector<std::string> _kinds;
 };
-
-/// The layer laid by QuadBrickLayer: its tiles and their kinds ("brick", "half", "fitted", "closer").
-std::pair<std::vector<TileCpp>, std::vector<std::string>> lay_quad_bricks_cpp(
-    const Eigen::MatrixXd& X, const std::vector<QuadBrickCells>& groups, const std::vector<PolyWithHoles2D>& region,
-    const SmoothOffsetGridCpp& surf, const std::vector<TileCpp>& lower, double gap, int iters,
-    const std::vector<PolyWithHoles2D>& held, const QuadBrickSizes& sizes);
 
 }  // namespace mada

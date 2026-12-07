@@ -9,30 +9,32 @@
 
 namespace mada {
 
-// Polygon component in 2D: (outer_ring_xy, list_of_hole_rings_xy)
+/// A plan polygon: its outer ring (k, 2) and its hole rings, each (k, 2), in metres.
 using PolyWithHoles2D = std::pair<Eigen::MatrixXd, std::vector<Eigen::MatrixXd>>;
 
+/// One flat tile (or a piece cut from one) as a closed polyhedron, with the frame it was laid in.
 struct TileCpp {
-    Eigen::Vector3d c = Eigen::Vector3d::Zero();
-    Eigen::Vector3d ex = Eigen::Vector3d::UnitX();
-    Eigen::Vector3d ey = Eigen::Vector3d::UnitY();
-    Eigen::Vector3d ez = Eigen::Vector3d::UnitZ();
-    Eigen::Vector3d center = Eigen::Vector3d::Zero();
-    double radius = 0.0;
+    Eigen::Vector3d c = Eigen::Vector3d::Zero();        // the middle of the whole tile, half its thickness up
+    Eigen::Vector3d ex = Eigen::Vector3d::UnitX();      // along the tile's length
+    Eigen::Vector3d ey = Eigen::Vector3d::UnitY();      // along its width
+    Eigen::Vector3d ez = Eigen::Vector3d::UnitZ();      // its face normal, out of the surface
+    Eigen::Vector3d center = Eigen::Vector3d::Zero();   // the middle of its bounding sphere
+    double radius = 0.0;                                // the bounding sphere's radius
 
-    Eigen::MatrixXd verts;                   // (m, 3)
-    std::vector<std::vector<int>> faces;     // closed polyhedron faces
-    std::vector<Eigen::MatrixXd> parts;      // convex prism parts for exact 3D GJK
+    Eigen::MatrixXd verts;                   // (m, 3) the polyhedron's vertices
+    std::vector<std::vector<int>> faces;     // its faces, closed, as vertex indices
+    std::vector<Eigen::MatrixXd> parts;      // its convex prisms (each (k, 3)), for exact 3D GJK distances
 
-    bool is_cut = false;
-    bool outline_cut = false;
-    bool floor_cut = false;
-    int layer = 0;
-    int course = -1;
-    double s_course = 0.0;
-    std::string group;
+    bool is_cut = false;                     // cut anywhere (not a whole tile)
+    bool outline_cut = false;                // cut at the plan outline
+    bool floor_cut = false;                  // cut at the floor plane z = 0
+    int layer = 0;                           // the layer it belongs to, from 1 at the bottom
+    int course = -1;                         // its course, -1 when not laid in courses
+    double s_course = 0.0;                   // its position along the course (m)
+    std::string group;                       // the family or patch it was laid in
 };
 
+/// A tile set measured: its counts, the 3D gaps to the nearest neighbour (mm) and the clashes.
 struct TileEvalStatsCpp {
     int total = 0;
     int whole = 0;
@@ -53,6 +55,7 @@ struct TileEvalStatsCpp {
     std::vector<int> clashing_indices;
 };
 
+/// The beds between three layers: the smallest 3D distance between layers 1-2 and 2-3 (mm) and their clashes.
 struct InterLayerAuditCpp {
     double min_bed_12_mm = 0.0;
     int collisions_12 = 0;
@@ -60,6 +63,8 @@ struct InterLayerAuditCpp {
     int collisions_23 = 0;
 };
 
+/// A layer surface: the shell offset along its normal by `h_base` plus a smooth lift sampled on a plan grid (so it
+/// clears the tiles of the layer below), optionally lowered in z by a sink grid.
 class SmoothOffsetGridCpp {
 public:
     const SmoothShellCpp* shell = nullptr;
@@ -76,6 +81,8 @@ public:
     /// This surface lowered in z by `sink` (m), sampled on the plan grid from (x0, y0) in steps dx, dy; zero outside.
     SmoothOffsetGridCpp with_sink(double x0, double y0, double dx, double dy, const Eigen::MatrixXd& sink) const;
 
+    /// The shell offset by `h_nominal`, lifted where needed so it stays `min_bed` above `lower_tiles` inside the plan
+    /// box (x_min, x_max, y_min, y_max), or inside `domain_polys` when given.
     static SmoothOffsetGridCpp build_cleared(
         const SmoothShellCpp& shell,
         double h_nominal,
@@ -85,17 +92,22 @@ public:
         const std::vector<PolyWithHoles2D>& domain_polys = {}
     );
 
+    /// The offset at plan point (x, y): h_base plus the lift there.
     double h_at(double x, double y) const;
+    /// The surface point and unit normal above plan point (x, y).
     void eval_point_and_normal(double x, double y, Eigen::Vector3d& pt, Eigen::Vector3d& nrm) const;
+    /// The surface points (n, 3) above plan points xy (n, 2).
     Eigen::MatrixXd offset_point(const Eigen::MatrixXd& xy) const;
+    /// The unit normals (n, 3) above plan points xy (n, 2).
     Eigen::MatrixXd offset_normal(const Eigen::MatrixXd& xy) const;
 };
 
-// Exact 3D GJK distance between two convex point clouds P (m, 3) and Q (n, 3)
+/// The exact 3D distance between the convex hulls of P (m, 3) and Q (n, 3), by GJK; 0 where they overlap.
 double gjk_distance_3d(const Eigen::MatrixXd& P, const Eigen::MatrixXd& Q);
+/// The exact 3D distance between two tiles: the smallest GJK distance between their convex parts.
 double tile_distance_3d(const TileCpp& a, const TileCpp& b);
 
-// Create 3D tile(s) at (c, ex, ey, ez) clipped against 2D domain polygons, z >= 0 floor, and x >= 0 wall
+/// Create 3D tile(s) at (c, ex, ey, ez) clipped against 2D domain polygons, z >= 0 floor, and x >= 0 wall
 std::vector<TileCpp> make_tile_cpp(
     const Eigen::Vector3d& c,
     const Eigen::Vector3d& ex,
@@ -109,7 +121,7 @@ std::vector<TileCpp> make_tile_cpp(
     bool clip_wall = true
 );
 
-// Layer 1 crosswise rib tiling along a spine (xy_uni, tang_uni)
+/// Layer 1 crosswise rib tiling along a spine (xy_uni, tang_uni)
 std::vector<TileCpp> tile_rib_chain_layer1_cpp(
     const SmoothShellCpp& shell,
     double h_off,
@@ -120,7 +132,7 @@ std::vector<TileCpp> tile_rib_chain_layer1_cpp(
     int chain_id
 );
 
-// Layer 2 two staggered lengthwise rib rows along a spine (xy_uni, tang_uni) on SmoothOffsetGridCpp
+/// Layer 2 two staggered lengthwise rib rows along a spine (xy_uni, tang_uni) on SmoothOffsetGridCpp
 std::vector<TileCpp> tile_rib_chain_layer2_cpp(
     const SmoothOffsetGridCpp& surf,
     const Eigen::MatrixXd& xy_uni,
@@ -131,7 +143,7 @@ std::vector<TileCpp> tile_rib_chain_layer2_cpp(
     const std::vector<TileCpp>& lower_tiles = {}
 );
 
-// Hole-free, collision-free Signed Heat course-band running-bond tiler (Layers 2 & 3)
+/// Hole-free, collision-free Signed Heat course-band running-bond tiler (Layers 2 & 3)
 std::vector<TileCpp> tile_field_domain_cpp(
     const SmoothOffsetGridCpp& surf,
     const Eigen::MatrixXd& V_mesh,
@@ -144,7 +156,7 @@ std::vector<TileCpp> tile_field_domain_cpp(
     const std::vector<TileCpp>& lower_tiles = {}
 );
 
-// Place and 3D-bevel-trim a course-aligned closer tile over any small residual boundary/funnel pocket
+/// Place and 3D-bevel-trim a course-aligned closer tile over any small residual boundary/funnel pocket
 std::vector<TileCpp> close_residual_pocket_cpp(
     const SmoothOffsetGridCpp& surf,
     const Eigen::Vector3d& c,
@@ -160,7 +172,7 @@ std::vector<TileCpp> close_residual_pocket_cpp(
     double W = 0.075
 );
 
-// Naive fixed-step curve tiler for Deliverable 5 controlled test ('on_curve' vs 'plain_offset_between')
+/// Naive fixed-step curve tiler for Deliverable 5 controlled test ('on_curve' vs 'plain_offset_between')
 std::vector<TileCpp> lay_naive_along_curves_cpp(
     const SmoothShellCpp& shell,
     double h_off,
@@ -171,7 +183,7 @@ std::vector<TileCpp> lay_naive_along_curves_cpp(
     const std::string& mode
 );
 
-// Map 2D BFF UV points + Jacobians back to 3D tiles for Deliverable 6
+/// Map 2D BFF UV points + Jacobians back to 3D tiles for Deliverable 6
 std::vector<TileCpp> map_bff_grid_to_3d_cpp(
     const SmoothShellCpp& shell,
     double h_off,
@@ -183,12 +195,14 @@ std::vector<TileCpp> map_bff_grid_to_3d_cpp(
     std::vector<int>& kept_cand_indices
 );
 
-// Exact 3D GJK evaluation & inter-layer audit
+/// A tile set measured by exact 3D GJK: counts, nearest-neighbour gaps and clashes; coverage of `domain_area` (m2)
+/// when given.
 TileEvalStatsCpp evaluate_tile_set_cpp(
     const std::vector<TileCpp>& tiles,
     double domain_area = 0.0
 );
 
+/// The beds between layers l1-l2 and l2-l3, by exact 3D GJK.
 InterLayerAuditCpp audit_inter_layer_cpp(
     const std::vector<TileCpp>& l1,
     const std::vector<TileCpp>& l2,

@@ -21,7 +21,7 @@ def load_mada_cpp():
     cpp_dir = os.path.join(HERE, "cpp")
 
     def fresh():
-        built = [os.path.join(HERE, f) for f in os.listdir(HERE) if f.startswith("_mada_cpp.")]
+        built = [os.path.join(HERE, f) for f in os.listdir(HERE) if f.startswith("_mada_cpp.") and not f.endswith(".pyi")]
         sources = [os.path.join(cpp_dir, f) for f in os.listdir(cpp_dir) if os.path.isfile(os.path.join(cpp_dir, f))]
         return bool(built) and max(map(os.path.getmtime, sources)) <= min(map(os.path.getmtime, built))
 

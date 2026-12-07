@@ -6,6 +6,7 @@
 
 namespace mada {
 
+/// A scalar course field on a triangle mesh: its vertex values and per-face gradient, normal and area.
 struct SignedHeatFieldCpp {
     Eigen::VectorXd phi;        // (nV)
     Eigen::MatrixXd G;          // (nF, 3) 3D tangent gradient per face
@@ -14,6 +15,7 @@ struct SignedHeatFieldCpp {
     Eigen::VectorXd grad_norm;  // (nF) ||G||
 };
 
+/// A mesh split along the course lines into its even and odd stripes.
 struct StripeMeshesCpp {
     Eigen::MatrixXd even_V;
     Eigen::MatrixXi even_F;
@@ -21,6 +23,7 @@ struct StripeMeshesCpp {
     Eigen::MatrixXi odd_F;
 };
 
+/// A patch flattened by Boundary First Flattening, with its distortion per face and in summary.
 struct BffResultCpp {
     Eigen::MatrixXd UV;               // (nV, 2) physical metres (u|_dM = 0)
     Eigen::VectorXi b_verts;          // ordered CCW boundary vertex indices
@@ -35,8 +38,8 @@ struct BffResultCpp {
     int flipped_triangles = 0;
 };
 
-// Direct wrapper around geometry-central's SignedHeatSolver (Feng & Crane, ACM TOG 2024)
-// + optional Crouzeix-Raviart screened-eikonal curl polishing on ManifoldSurfaceMesh.
+/// Direct wrapper around geometry-central's SignedHeatSolver (Feng & Crane, ACM TOG 2024)
+/// + optional Crouzeix-Raviart screened-eikonal curl polishing on ManifoldSurfaceMesh.
 SignedHeatFieldCpp solve_signed_heat_curves_gc(
     const Eigen::MatrixXd& V,
     const Eigen::MatrixXi& F,
@@ -47,9 +50,9 @@ SignedHeatFieldCpp solve_signed_heat_curves_gc(
     int eikonal_iters = 3
 );
 
-// Guided Signed Heat Method using geometry-central's Crouzeix-Raviart connection Laplacian,
-// mass matrix, and cotan Laplacian with arbitrary 3D guide vectors on boundary/interior edges
-// (supports V-tip foot springings and transverse ribs cleanly).
+/// Guided Signed Heat Method using geometry-central's Crouzeix-Raviart connection Laplacian,
+/// mass matrix, and cotan Laplacian with arbitrary 3D guide vectors on boundary/interior edges
+/// (supports V-tip foot springings and transverse ribs cleanly).
 SignedHeatFieldCpp solve_guided_signed_heat_gc(
     const Eigen::MatrixXd& V,
     const Eigen::MatrixXi& F,
@@ -63,21 +66,21 @@ SignedHeatFieldCpp solve_guided_signed_heat_gc(
     int eikonal_iters = 4
 );
 
-// Exact polyhedral MMP geodesic distance via geometry-central's GeodesicAlgorithmExact.
+/// Exact polyhedral MMP geodesic distance via geometry-central's GeodesicAlgorithmExact.
 Eigen::VectorXd exact_geodesic_distance_gc(
     const Eigen::MatrixXd& V,
     const Eigen::MatrixXi& F,
     const std::vector<int>& source_verts
 );
 
-// Compute per-face 3D tangent gradient & normals for any vertex scalar field phi.
+/// Compute per-face 3D tangent gradient & normals for any vertex scalar field phi.
 SignedHeatFieldCpp evaluate_scalar_field_gradients(
     const Eigen::MatrixXd& V,
     const Eigen::MatrixXi& F,
     const Eigen::VectorXd& phi
 );
 
-// Exact ordered 3D iso-contour polylines {phi = level} oriented along (N_f x G_f).
+/// Exact ordered 3D iso-contour polylines {phi = level} oriented along (N_f x G_f).
 std::vector<Eigen::MatrixXd> extract_course_curves_cpp(
     const Eigen::MatrixXd& V,
     const Eigen::MatrixXi& F,
@@ -87,7 +90,7 @@ std::vector<Eigen::MatrixXd> extract_course_curves_cpp(
     const Eigen::MatrixXd& N_face
 );
 
-// Split triangle mesh along {phi = k * pitch} into even and odd course stripe meshes.
+/// Split triangle mesh along {phi = k * pitch} into even and odd course stripe meshes.
 StripeMeshesCpp build_stripe_meshes_cpp(
     const Eigen::MatrixXd& V,
     const Eigen::MatrixXi& F,
@@ -95,7 +98,7 @@ StripeMeshesCpp build_stripe_meshes_cpp(
     double pitch
 );
 
-// Boundary First Flattening via upstream GeometryCollective C++ BFF + Distortion.
+/// Boundary First Flattening via upstream GeometryCollective C++ BFF + Distortion.
 BffResultCpp flatten_patch_bff_cpp(
     const Eigen::MatrixXd& V,
     const Eigen::MatrixXi& F

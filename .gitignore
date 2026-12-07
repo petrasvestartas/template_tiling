@@ -5,3 +5,4 @@ __pycache__/
 *.so
 *.pyd
 *.dylib
+tools/tiling/mada/_mada_cpp.pyi

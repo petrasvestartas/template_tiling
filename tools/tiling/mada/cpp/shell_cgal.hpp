@@ -6,6 +6,7 @@
 
 namespace mada {
 
+/// A triangle mesh of a plan region lifted onto a shell, with the outline and holes resampled at the mesh size.
 struct MeshData {
     Eigen::MatrixXd V;              // (nV, 3)
     Eigen::MatrixXi F;              // (nF, 3)
@@ -13,6 +14,7 @@ struct MeshData {
     std::vector<Eigen::MatrixXd> holes_resampled;
 };
 
+/// The shell surface z = f(x, y) as a clamped cubic tensor-product B-spline: knots ku, kv and control heights C.
 class SmoothShellCpp {
 public:
     Eigen::VectorXd ku;
@@ -22,6 +24,8 @@ public:
     SmoothShellCpp() = default;
     SmoothShellCpp(const Eigen::VectorXd& ku_, const Eigen::VectorXd& kv_, const Eigen::MatrixXd& C_);
 
+    /// The shell fitted by least squares to the supports, the closed edges, the interior nodes and the ribs, bent
+    /// along the principal directions `prin_d` given at `prin_xy`, on knots `h_knot` apart over `all_X` padded 0.5 m.
     static SmoothShellCpp fit(
         const Eigen::MatrixXd& sup_xy, const Eigen::VectorXd& sup_z,
         const Eigen::MatrixXd& close_xy, const Eigen::VectorXd& close_z,
@@ -51,6 +55,8 @@ public:
     Eigen::VectorXd geodesic_torsion(const Eigen::MatrixXd& xy, const Eigen::MatrixXd& d2) const;
 };
 
+/// A CGAL Delaunay mesh of the plan polygon (outer_xy, holes_xy) at size h_mesh (h_edge along the outline), lifted
+/// onto the shell offset by `offset` along its normal.
 MeshData mesh_polygon_cgal(
     const Eigen::MatrixXd& outer_xy,
     const std::vector<Eigen::MatrixXd>& holes_xy,

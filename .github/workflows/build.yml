@@ -78,3 +78,25 @@ jobs:
           "$exe" > /dev/null || failed="$failed $name"
         done
         if [ -n "$failed" ]; then echo "failed:$failed"; exit 1; fi
+
+  # the MADA C++ engine (tools/tiling/mada/cpp) built as the Python extension and checked from Python
+  mada-cpp:
+    runs-on: ubuntu-24.04
+    name: MADA C++ engine (Python)
+    steps:
+    - uses: actions/checkout@v4
+
+    - uses: actions/setup-python@v5
+      with:
+        python-version: '3.12'
+
+    - name: Dependencies
+      run: |
+        sudo apt-get update -q && sudo apt-get install -y -q libboost-dev
+        pip install nanobind numpy pytest
+
+    - name: Build
+      run: python -c "import sys; sys.path.insert(0, 'tools/tiling/mada'); import cpp_ext"
+
+    - name: Tests
+      run: pytest -q tests/test_mada_cpp.py

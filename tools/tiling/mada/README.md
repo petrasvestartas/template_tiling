@@ -72,3 +72,21 @@ into wedges where the course or the surface curves.
 **Collisions.** Every tile pair that could touch is measured exactly with GJK on the two prisms (checked against a
 small quadratic programme); a pair too close in one layer is cut, a pair too close between layers is lifted, until no
 pair fails.
+
+## The C++ engine (`_mada_cpp`)
+
+Every heavy loop runs in C++ (`cpp/`), exposed to Python through nanobind only as its final result. `import cpp_ext`
+builds the module with CMake on first use, and again when a file in `cpp/` is newer than the built module; the build
+also writes `_mada_cpp.pyi`, the typed signatures (numpy shapes and dtypes) and docstrings for editors and `help()`.
+CGAL needs the Boost headers (`apt install libboost-dev`, `brew install boost`).
+
+| header | binding | what it holds |
+|---|---|---|
+| `shell_cgal.hpp` | `bind_shell.cpp` | `SmoothShellCpp` (z = f(x, y) as a cubic B-spline), `mesh_polygon_cgal` |
+| `shm_bff_bridge.hpp` | `bind_fields.cpp` | Signed Heat course fields, exact geodesics, course curves, stripes, BFF |
+| `tiler_gjk.hpp` | `bind_tiles.cpp` | `TileCpp`, layer surfaces (`SmoothOffsetGridCpp`), course tilers, exact GJK measures |
+| `nurbs_catalan.hpp` | `bind_nurbs.cpp` | `NurbsSurface3DCpp` and the Catalan NURBS tilers |
+| `quad_brick_layer.hpp` | `bind_quad_bricks.cpp` | `QuadBrickLayer`: the top layer laid on a quad mesh paired into bricks |
+
+A class that computes something does it in its constructor and is read afterwards (`QuadBrickLayer(...).tiles`,
+`.kinds`); the GIL is released while it runs. `tests/test_mada_cpp.py` checks the API from Python.

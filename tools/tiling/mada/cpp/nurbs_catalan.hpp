@@ -8,6 +8,7 @@
 
 namespace mada {
 
+/// A triangle mesh of a NURBS surface region, in 3D and in its parameter space.
 struct NurbsMeshData {
     Eigen::MatrixXd V;              // (nV, 3) in 3D at normal offset
     Eigen::MatrixXd UV;             // (nV, 2) in parameter space
@@ -16,7 +17,7 @@ struct NurbsMeshData {
     std::vector<Eigen::MatrixXd> holes_uv;
 };
 
-// General 3D rational tensor-product NURBS surface S(u, v) of arbitrary degrees (p, q)
+/// General 3D rational tensor-product NURBS surface S(u, v) of arbitrary degrees (p, q)
 class NurbsSurface3DCpp {
 public:
     int p = 3;
@@ -52,6 +53,8 @@ public:
     Eigen::MatrixXd eval_offset_normals(const Eigen::MatrixXd& uv, double h) const;
 };
 
+/// A CGAL Delaunay mesh of the parameter polygon (outer_uv, holes_uv) at size h_uv (h_edge_uv along the outline),
+/// mapped onto the surface offset by `offset` along its normal.
 NurbsMeshData mesh_nurbs_uv_cgal(
     const NurbsSurface3DCpp& surf,
     const Eigen::MatrixXd& outer_uv,
@@ -61,7 +64,7 @@ NurbsMeshData mesh_nurbs_uv_cgal(
     double h_edge_uv = 0.02
 );
 
-// General C++20 Catalan / Guastavino masonry tiler on arbitrary 3D rational NURBS surfaces
+/// General C++20 Catalan / Guastavino masonry tiler on arbitrary 3D rational NURBS surfaces
 std::vector<TileCpp> tile_nurbs_courses_cpp(
     const NurbsSurface3DCpp& surf,
     double h_off,
@@ -85,7 +88,7 @@ std::vector<TileCpp> tile_nurbs_courses_cpp(
     const std::string& group_name = "catalan_nurbs"
 );
 
-// Lay crosswise or lengthwise tiles along a 2D UV spine curve on a 3D NURBS surface (ribs, arch lips, collars)
+/// Lay crosswise or lengthwise tiles along a 2D UV spine curve on a 3D NURBS surface (ribs, arch lips, collars)
 std::vector<TileCpp> tile_nurbs_spine_rib_cpp(
     const NurbsSurface3DCpp& surf,
     double h_off,
@@ -106,8 +109,8 @@ std::vector<TileCpp> tile_nurbs_spine_rib_cpp(
     const std::string& group_name = "nurbs_rib"
 );
 
-// Build exact 3D clipped masonry blocks (horizontal treads, vertical risers, curved-soffit spandrel bricks)
-// with exact 3D GJK collision clearance against prior same-layer blocks and lower vault layers
+/// Build exact 3D clipped masonry blocks (horizontal treads, vertical risers, curved-soffit spandrel bricks)
+/// with exact 3D GJK collision clearance against prior same-layer blocks and lower vault layers
 std::vector<TileCpp> build_clipped_masonry_blocks_cpp(
     const Eigen::MatrixXd& centers,
     const Eigen::MatrixXd& exs,
@@ -123,7 +126,7 @@ std::vector<TileCpp> build_clipped_masonry_blocks_cpp(
     const std::string& group_name = "stair_masonry"
 );
 
-// Audit arbitrary multi-layer tile lists via exact 3D GJK
+/// Audit arbitrary multi-layer tile lists via exact 3D GJK
 std::vector<std::pair<double, int>> audit_multi_layers_cpp(
     const std::vector<std::vector<TileCpp>>& layers
 );

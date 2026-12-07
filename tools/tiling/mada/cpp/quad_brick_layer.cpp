@@ -1669,12 +1669,4 @@ void QuadBrickLayer::compute_loose(std::vector<TileCpp>& tiles, std::vector<std:
     kinds = std::move(kept_kinds);
 }
 
-std::pair<std::vector<TileCpp>, std::vector<std::string>> lay_quad_bricks_cpp(
-    const Eigen::MatrixXd& X, const std::vector<QuadBrickCells>& groups, const std::vector<PolyWithHoles2D>& region,
-    const SmoothOffsetGridCpp& surf, const std::vector<TileCpp>& lower, double gap, int iters,
-    const std::vector<PolyWithHoles2D>& held, const QuadBrickSizes& sizes) {
-    const QuadBrickLayer layer(X, groups, region, surf, lower, gap, iters, held, sizes);
-    return {layer.tiles(), layer.kinds()};
-}
-
 }  // namespace mada

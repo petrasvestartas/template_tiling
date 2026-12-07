@@ -597,15 +597,14 @@ def lay_tiles(X, groups, region, surf, lower, gap=0.005, iters=400, held=None):
     mortar, and closers that cannot lie in their pocket left out. Laid in C++ (QuadBrickLayer in cpp/quad_brick_layer.cpp) on the C++ layer surface `surf`;
     sizes and limits follow the module's constants (CELL, TILE_L, TILE_W, HALF_L, ROCK, FIT_CUT, CLOSER_WIDTH,
     EDGE_WIDTH, LIE_TILT, LIE_LIFT). Returns the tiles and their kinds."""
-    sizes = _mada_cpp.QuadBrickSizes()
-    sizes.tile_l, sizes.tile_w, sizes.tile_t, sizes.half_l, sizes.cell = TILE_L, TILE_W, TILE_T, HALF_L, CELL
-    sizes.rock, sizes.fit_cut, sizes.closer_width, sizes.edge_width = ROCK, FIT_CUT, CLOSER_WIDTH, EDGE_WIDTH
-    sizes.lie_tilt, sizes.lie_lift = LIE_TILT, LIE_LIFT
+    sizes = _mada_cpp.QuadBrickSizes(tile_l=TILE_L, tile_w=TILE_W, tile_t=TILE_T, half_l=HALF_L, cell=CELL, rock=ROCK,
+                                     fit_cut=FIT_CUT, closer_width=CLOSER_WIDTH, edge_width=EDGE_WIDTH,
+                                     lie_tilt=LIE_TILT, lie_lift=LIE_LIFT)
     cells = [_mada_cpp.QuadBrickCells(kind, np.asarray(cl, dtype=np.int32).reshape(len(cl), -1),
                                       np.asarray(template, dtype=float)) for kind, cl, template in groups]
-    tiles, kinds = _mada_cpp.lay_quad_bricks_cpp(np.asarray(X, dtype=float), cells, shapely_to_cpp_polys(region), surf,
-                                                 lower, gap, iters, shapely_to_cpp_polys(held), sizes)
-    return list(tiles), list(kinds)
+    layer = _mada_cpp.QuadBrickLayer(np.asarray(X, dtype=float), cells, shapely_to_cpp_polys(region), surf, lower, gap,
+                                     iters, shapely_to_cpp_polys(held), sizes)
+    return layer.tiles, layer.kinds
 
 
 # ----------------------------------------------------------------------------------------------------------------------

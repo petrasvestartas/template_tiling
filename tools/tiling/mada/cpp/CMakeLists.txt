@@ -46,6 +46,14 @@ endif()
 # 3. CGAL (header-only) & Boost headers
 set(CGAL_INCLUDE_DIR "" CACHE PATH "Path to CGAL include directory")
 set(BOOST_INCLUDE_DIR "" CACHE PATH "Path to Boost include directory")
+if(NOT BOOST_INCLUDE_DIR)
+    find_path(BOOST_HEADERS_DIR boost/config.hpp)
+    set(BOOST_INCLUDE_DIR "${BOOST_HEADERS_DIR}")
+endif()
+if(NOT BOOST_INCLUDE_DIR)
+    message(FATAL_ERROR "CGAL needs the Boost headers: install them (apt install libboost-dev, brew install boost) "
+                        "or pass -DBOOST_INCLUDE_DIR=<path>")
+endif()
 if(NOT CGAL_INCLUDE_DIR)
     FetchContent_Declare(
         cgal_hdr
@@ -139,6 +147,11 @@ nanobind_add_module(
     "${CLIPPER2_DIR}/src/clipper.offset.cpp"
     "${CLIPPER2_DIR}/src/clipper.rectclip.cpp"
     bindings.cpp
+    bind_shell.cpp
+    bind_fields.cpp
+    bind_tiles.cpp
+    bind_nurbs.cpp
+    bind_quad_bricks.cpp
 )
 target_compile_definitions(_mada_cpp PRIVATE
     CGAL_HEADER_ONLY=1
@@ -171,4 +184,13 @@ endif()
 
 set_target_properties(_mada_cpp PROPERTIES
     LIBRARY_OUTPUT_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/.."
+)
+
+# 8. typed stubs beside the module (_mada_cpp.pyi): signatures with numpy shapes and docstrings for editors and help()
+nanobind_add_stub(
+    _mada_cpp_stub
+    MODULE _mada_cpp
+    OUTPUT "${CMAKE_CURRENT_SOURCE_DIR}/../_mada_cpp.pyi"
+    PYTHON_PATH "${CMAKE_CURRENT_SOURCE_DIR}/.."
+    DEPENDS _mada_cpp
 )
