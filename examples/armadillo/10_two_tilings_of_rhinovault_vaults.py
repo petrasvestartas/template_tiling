@@ -146,11 +146,10 @@ def from_mesh(mesh):
 # 2. smooth surface (as in step 9)
 def catmull_clark_step(V, faces, corner_angle):
     nv = len(V)
-    edge_faces, nxt = {}, {}
+    edge_faces = {}
     for fi, f in enumerate(faces):
         for a, b in zip(f, f[1:] + f[:1]):
             edge_faces.setdefault((min(a, b), max(a, b)), []).append(fi)
-            nxt[(a, b)] = True
     fp = np.array([V[f].mean(0) for f in faces])
     boundary = {e for e, fs in edge_faces.items() if len(fs) == 1}
     # boundary chains, oriented
@@ -211,8 +210,6 @@ def catmull_clark_step(V, faces, corner_angle):
     return new, out
 
 
-
-
 def smooth(X, faces, levels=2):
     """Catmull-Clark (interpolating boundary) of the network, with the parent face of every child face."""
     V, F = X, [list(f) for f in faces]
@@ -224,7 +221,6 @@ def smooth(X, faces, levels=2):
         V, F = catmull_clark_step(np.asarray(V, float), F, 35.0)
         parent = newp
     return np.asarray(V), F, parent
-
 
 
 # 3. tiling 1: smooth courses and staggered voussoirs
@@ -343,7 +339,8 @@ def project(Q, P):
     AB = B - A
     L = np.linalg.norm(AB, axis=1)
     cum = np.concatenate([[0], np.cumsum(L)])
-    s_out = np.empty(len(Q)); d_out = np.empty(len(Q))
+    s_out = np.empty(len(Q))
+    d_out = np.empty(len(Q))
     for i0 in range(0, len(Q), 400):
         q = Q[i0:i0 + 400]
         AQ = q[:, None, :] - A[None]
@@ -380,7 +377,9 @@ def solid(polys, thick):
         for x, _, n in poly:
             k = tuple(np.round(x, 4))
             if k not in key:
-                key[k] = len(V); V.append(x); N.append(np.zeros(3))
+                key[k] = len(V)
+                V.append(x)
+                N.append(np.zeros(3))
             N[key[k]] = N[key[k]] + n
             if not f or f[-1] != key[k]:
                 f.append(key[k])
@@ -388,7 +387,8 @@ def solid(polys, thick):
             f.pop()
         if len(set(f)) >= 3:
             F.append(f)
-    V = np.array(V); N = np.array(N)
+    V = np.array(V)
+    N = np.array(N)
     N /= np.linalg.norm(N, axis=1)[:, None].clip(1e-12)
     count = {}
     for f in F:
@@ -405,7 +405,9 @@ def solid(polys, thick):
             continue
         loop, v = [], a
         while v not in seen and v in nxt:
-            seen.add(v); loop.append(v); v = nxt[v]
+            seen.add(v)
+            loop.append(v)
+            v = nxt[v]
         loops.append(loop)
     n = len(V)
     top, bot = V + N * thick / 2, V - N * thick / 2
@@ -416,10 +418,9 @@ def solid(polys, thick):
 
 
 def smooth_vertex(f, tris, iters):
-    import scipy.sparse as sp
     n = len(f)
-    I = sp.csr_matrix((np.ones(tris.size), (np.repeat(np.arange(len(tris)), 3), tris.ravel())), shape=(len(tris), n))
-    A = (I.T @ I).tocsr()
+    incidence = sp.csr_matrix((np.ones(tris.size), (np.repeat(np.arange(len(tris)), 3), tris.ravel())), shape=(len(tris), n))
+    A = (incidence.T @ incidence).tocsr()
     deg = np.asarray(A.sum(1)).ravel()
     used = deg > 0
     g = f.copy()
@@ -437,8 +438,6 @@ def poly_area(poly):
 def smooth_s(vs, s, d, tris, L, jump=2.5):
     """Arc length on the band: the closest-point projection onto the midline, except where it jumps (the midline
     bends tighter than the band is wide); there the values are filled in harmonically from the reliable ones."""
-    import scipy.sparse as sp
-    import scipy.sparse.linalg as sla
     loc = {v: i for i, v in enumerate(vs.tolist())}
     E = set()
     for t in tris:
@@ -451,10 +450,12 @@ def smooth_s(vs, s, d, tris, L, jump=2.5):
     bad = np.zeros(len(vs), bool)
     elen = np.median(np.abs(diff - off)) + 1e-9
     j = np.abs(diff - off) > jump * max(elen, 0.02) * 3
-    bad[E[j, 0]] = True; bad[E[j, 1]] = True
+    bad[E[j, 0]] = True
+    bad[E[j, 1]] = True
     for _ in range(2):                                   # grow the unreliable zone by two rings
         g = bad[E[:, 0]] | bad[E[:, 1]]
-        bad[E[g, 0]] = True; bad[E[g, 1]] = True
+        bad[E[g, 0]] = True
+        bad[E[g, 1]] = True
     if not bad.any() or bad.all():
         return s
     n = len(vs)
@@ -493,7 +494,8 @@ def course_voussoirs(V, T, phi, levels, H, W, thick, boundary, place=None, colle
     bset = np.zeros(len(V), bool)
     bset[list(boundary)] = True
     a, b, c = V[T[:, 0]], V[T[:, 1]], V[T[:, 2]]
-    nt = np.cross(b - a, c - a); nt /= np.linalg.norm(nt, axis=1)[:, None]
+    nt = np.cross(b - a, c - a)
+    nt /= np.linalg.norm(nt, axis=1)[:, None]
     nt[nt[:, 2] < 0] *= -1
     pmin, pmax = phi[T].min(1), phi[T].max(1)
     blocks, prev_joints = [], np.zeros((0, 3))
@@ -533,10 +535,10 @@ def course_voussoirs(V, T, phi, levels, H, W, thick, boundary, place=None, colle
                 cuts = list(place(L, closed, s_below[d_below < 2.0 * H], W, P))
             elif closed:
                 n = max(3, int(round(L / W)))
-                sp = L / n
+                step = L / n
                 best = None
-                for o in np.linspace(0, sp, 24, endpoint=False):
-                    js = o + sp * np.arange(n)
+                for o in np.linspace(0, step, 24, endpoint=False):
+                    js = o + step * np.arange(n)
                     pts = pts_at(P, js)
                     sc = mindist(pts, prev_joints)
                     if best is None or sc > best[0]:
@@ -544,11 +546,11 @@ def course_voussoirs(V, T, phi, levels, H, W, thick, boundary, place=None, colle
                 cuts = list(best[1])
             else:
                 n = max(1, int(round(L / W)))
-                sp = L / n
+                step = L / n
                 best = None
-                for o in np.linspace(0, sp, 24, endpoint=False):
-                    js = o + sp * np.arange(n + 1)
-                    js = js[(js > 0.45 * sp) & (js < L - 0.45 * sp)]
+                for o in np.linspace(0, step, 24, endpoint=False):
+                    js = o + step * np.arange(n + 1)
+                    js = js[(js > 0.45 * step) & (js < L - 0.45 * step)]
                     if len(js) == 0:
                         continue
                     sc = mindist(pts_at(P, js), prev_joints)
@@ -599,7 +601,10 @@ def course_voussoirs(V, T, phi, levels, H, W, thick, boundary, place=None, colle
                     nbs = [j for j in nbs if area[j] > 0]
                     if nbs:
                         j = min(nbs, key=lambda j: area[j])
-                        pieces[j] = pieces[j] + pieces[i]; area[j] += area[i]; pieces[i] = []; area[i] = 0
+                        pieces[j] = pieces[j] + pieces[i]
+                        area[j] += area[i]
+                        pieces[i] = []
+                        area[i] = 0
             for polys in pieces:
                 if polys:
                     mesh, loops = solid(polys, thick)
@@ -679,9 +684,11 @@ def lscm(V, T, pin):
     rows, cols, wr, wi = [], [], [], []
     s = 1 / np.sqrt(A2)
     for j in range(3):
-        k, l = (j + 1) % 3, (j + 2) % 3
-        rows.append(np.arange(len(T))); cols.append(T[:, j])
-        wr.append((P[:, l, 0] - P[:, k, 0]) * s); wi.append((P[:, l, 1] - P[:, k, 1]) * s)
+        k, q = (j + 1) % 3, (j + 2) % 3
+        rows.append(np.arange(len(T)))
+        cols.append(T[:, j])
+        wr.append((P[:, q, 0] - P[:, k, 0]) * s)
+        wi.append((P[:, q, 1] - P[:, k, 1]) * s)
     rows, cols, wr, wi = map(np.concatenate, (rows, cols, wr, wi))
     m, nv = len(T), len(V)
     Mr = sp.csr_matrix((wr, (rows, cols)), shape=(m, nv))

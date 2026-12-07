@@ -8,26 +8,31 @@ field whose level lines are the courses changes:
 1. the outline cut at its corners into edges (CORNER_TURN, measured over CORNER_REACH, pieces shorter than
    MIN_EDGE joined); a vault whose outer boundary has no corners (drop-downs) has its edges on the opening, and the
    whole outer boundary as one more, closed edge;
-2. the selected edges E: phi = dE, the heat-method distance from them, so the courses are offsets of E, keep their
-   height everywhere and never run together in a far corner (a share dE / (dE + dR) towards the far edges fanned
-   the last courses into its corners); where the selected edges form two groups (edges that touch act as one),
-   phi = d1 / (d1 + d2), 0 on one group and 1 on the other, so a whole number of courses blends from one edge into
-   the other with no thin last strip where they meet; for three groups and more phi = the soft minimum of their
-   distances (SOFT), which rounds the ridges where their courses meet; each group is itself the smooth minimum of the
-   distances to its edges (one heat-method distance per edge), so courses round its corners instead of kinking; then
-   one implicit smoothing step of radius SMOOTH_RADIUS with E held (no wiggles at the ridges). Half of an
-   opening on its own spirals round the opening, so a vault with only two edges runs them together only;
-3. courses every COURSE of mean height, cut into voussoirs THICK thick (step 10); the head joints of every course
-   are placed by dynamic programming along its middle line (2 cm steps): each voussoir between SHORTEST and LONGEST
-   times LENGTH long, as close to LENGTH as possible, and every joint as close as possible to half a voussoir away
-   from the joints of the course below (a running bond), so no two joints of neighbouring courses line up;
+2. the field phi whose level lines are the courses, from the selected edges E: one heat-method distance per edge,
+   the edges of a group (edges that share an end) joined by a smooth minimum, so courses round the group's corners
+   instead of kinking. One group: phi = its distance, so the courses are offsets of E and keep their height everywhere
+   (a share towards the far edges fanned the last courses into the far corners). Two groups: phi = d1 / (d1 + d2), 0 on
+   one and 1 on the other, so a whole number of courses blends from one into the other with no thin last strip where
+   they meet. Three groups and more: the soft minimum of their distances (SOFT), which rounds the ridges where their
+   courses meet. Then one implicit smoothing step of radius SMOOTH_RADIUS with E held, so no level line wiggles. Half
+   of an opening on its own spirals round the opening, so a vault with an opening runs it with its outer rim only;
+3. courses every COURSE of mean height, cut into voussoirs THICK thick; COURSE and the voussoir length LENGTH are
+   SIZE times those of step 10. The head joints of every course are placed by dynamic programming along its middle
+   line (2 cm steps): each voussoir between SHORTEST and LONGEST times LENGTH long, as close to LENGTH as possible,
+   and every joint as close as possible to half a voussoir away from the joints of the course below (a running bond).
+   Where a course line turns a corner (more than COURSE_TURN over COURSE_REACH) one voussoir turns it as an L, its
+   joint half a voussoir before or after the corner on the side away from the joints below, so the long and the
+   short leg swap from course to course, as bricklayers bond a corner;
 4. straight edges (STRAIGHT), the voussoirs redrawn on their junctions: the pieces' outlines become loops of shared
-   nodes (a node on the side of a neighbour is a T-junction of it); holes the cutting leaves at support tips, pieces
-   smaller than SMALL of a voussoir or thinner than THIN join the neighbour that gives the widest union; then every
-   vertex of valence 2 goes, so each edge runs straight from one junction of three or more voussoirs (or a joint's
-   end on the outline) to the next; the outline keeps only the points a chord would miss by more than OUTLINE_TOL. Agents move the
-   junctions (AGENT_STEPS): a T-junction slides only along its straight bed line, a Y-junction on a ridge only off a
-   short joint, until no joint is shorter than MIN_JOINT; the courses keep their height and their half bond. Each
+   nodes (a node on the side of a neighbour is a T-junction of it; a loop that touches itself is split); holes the
+   cutting leaves at support tips, pieces smaller than SMALL of a voussoir or thinner than THIN, and pieces with fewer
+   than four junctions join the neighbour that gives the widest union (never larger than BIGGEST); pieces larger than
+   SPLIT are cut in two square to their long axis. Then every vertex of valence 2 goes, so each edge runs straight
+   from one junction of three or more voussoirs (or a joint's end on the outline) to the next, unless the joint bends
+   by more than BEND_TOL (an L corner stone keeps its bend); the outline keeps only the points a chord would miss by
+   more than OUTLINE_TOL. Agents move the junctions (AGENT_STEPS): a T-junction slides only along its straight bed
+   line, a Y-junction on a ridge only off a short joint, until no joint is shorter than MIN_JOINT; the courses keep
+   their height and their half bond. A move that would fold a block (crossing sides, a needle) is taken back. Each
    loop is triangulated flat and offset by half of THICK to both sides along the surface normal.
 
 5. regularized (the third tiling): before the agents, every block is pulled toward an even shape of one voussoir's
@@ -35,11 +40,12 @@ field whose level lines are the courses changes:
    circle, all its junctions taken as corners; each vertex goes to the mean of its targets and back onto the surface
    (outline vertices back onto the outline), never further than SHAPE_REACH from where it was cut. The staggered
    courses become even hexagons along the course direction. In both straight tilings no block has fewer than four
-   junctions (no triangles).
+   junctions (no triangles) and no block crosses itself.
 
-ONE_EDGE runs every edge of every vault on its own; SEVERAL_EDGES the combinations that suit each vault: all its free
-edges (lips, Calgary), its supports (lips), the whole opening (drop-downs), or for the creases vault, which stands on
-points, two opposite sides or all of them.
+ONE_EDGE runs every edge of every vault on its own (not on a vault with an opening); SEVERAL_EDGES the combinations
+that suit each vault: all its free edges (lips, Calgary), its supports (lips), the opening with the outer rim
+(drop-downs, courses from both sides), or for the creases vault, which stands on points, two opposite sides or all.
+It takes the functions of step 10 from the same folder; about 9 minutes for all variants.
 
     pip install compas compas_viewer scipy potpourri3d shapely matplotlib
     python 11_courses_from_selected_edges.py
@@ -56,11 +62,13 @@ from compas.datastructures import Mesh
 from scipy.spatial import cKDTree
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-step10 = runpy.run_path(os.path.join(HERE, "10_two_tilings_of_rhinovault_vaults.py"), init_globals={"SHOW": False, "VAULTS": {}})
-load_thrust, smooth, boundary_loops, sources = step10["load_thrust"], step10["smooth"], step10["boundary_loops"], step10["sources"]
+step10 = runpy.run_path(os.path.join(HERE, "10_two_tilings_of_rhinovault_vaults.py"),
+                        init_globals={"SHOW": False, "VAULTS": {}})
+load_thrust, smooth, boundary_loops = step10["load_thrust"], step10["smooth"], step10["boundary_loops"]
+sources = step10["sources"]
 even_levels, course_voussoirs = step10["even_levels"], step10["course_voussoirs"]
 
-SIZE = float(globals().get("SIZE", 1.45))              # blocks this much taller and longer than in step 10 (half as many)
+SIZE = float(globals().get("SIZE", 1.45))              # blocks this much taller and longer than in step 10
 THICK, LEVELS = step10["THICK"], step10["LEVELS"]
 COURSE, LENGTH = SIZE * step10["COURSE"], SIZE * step10["LENGTH"]   # m, mean course height, voussoir length
 SMOOTHING = step10["SMOOTHING"]                       # heat-method time step (x mean edge length squared)
@@ -69,18 +77,18 @@ CORNER_REACH = 0.6                                    # m, the turn is measured 
 MIN_EDGE = 1.0                                        # m, shorter edges are joined to their neighbours
 SOFT = float(globals().get("SOFT", 0.3))               # m, rounding of the ridges where three or more groups meet
 SMOOTH_RADIUS = float(globals().get("SMOOTH_RADIUS", 0.3))   # m, the field is smoothed over about this distance
-SHORTEST, LONGEST = 0.6, 1.4                          # voussoir length range (x LENGTH); 0.35 - 1.4 at the ends of a course
-COURSE_TURN = 40.0                                    # degrees, a course line turning this much gets an L-shaped corner stone
+SHORTEST, LONGEST = 0.6, 1.4                          # voussoir length (x LENGTH); from 0.35 at a course end
+COURSE_TURN = 40.0                                    # degrees, a course turning this much gets an L stone
 COURSE_REACH = 0.5                                    # m, the turn is measured this far to both sides
 STAGGER = 2.0                                         # weight of the half-bond offset against an even voussoir length
 STRAIGHT = globals().get("STRAIGHT", True)            # also the voussoirs redrawn on their junctions, straight edges
 MIN_JOINT = 0.15                                      # m, shortest joint between two junctions
 SMALL = 0.35                                          # pieces under this share of COURSE x LENGTH join a neighbour
-THIN = 0.18                                           # m, so do pieces thinner than this (area / length along their long axis)
+THIN = 0.18                                           # m, so do thinner pieces (area / long-axis length)
 SPLIT = 1.6                                           # pieces larger than this share of COURSE x LENGTH are cut in two
 BIGGEST = 2.5                                         # no union larger than this share of COURSE x LENGTH
 BEND_TOL = 0.08                                       # m, a joint between two junctions keeps a bend deeper than this
-OUTLINE_TOL = 0.02                                    # m, the outline keeps a point only where a chord would miss it by more
+OUTLINE_TOL = 0.02                                    # m, outline points a chord misses by less go
 SHAPE_STEPS = 60                                      # steps toward even block shapes
 SHAPE_REACH = 0.25                                    # m, no vertex moves further from where it was cut
 AGENT_STEPS = 60                                      # steps of the junction agents
@@ -170,13 +178,14 @@ def edge_field(V, T, loops, edges, selected):
     solver = pp3d.MeshHeatMethodDistanceSolver(V, T, t_coef=SMOOTHING)
     groups = []                                       # selected edges that touch each other act as one
     for e in sorted(selected):
-        touch = [g for g in groups if any({edges[e][0][0], edges[e][0][-1]} & {edges[f][0][0], edges[f][0][-1]} for f in g)]
+        ends = {edges[e][0][0], edges[e][0][-1]}
+        touch = [g for g in groups if any(ends & {edges[f][0][0], edges[f][0][-1]} for f in g)]
         for g in touch:
             groups.remove(g)
         groups.append(sorted([e] + [f for g in touch for f in g]))
 
-    def smin(ds):                                     # smooth minimum: exact farther than SOFT from a tie, rounded within,
-        out = ds[0]                                   # the rounding growing from nothing on the edges themselves
+    def smin(ds):                                     # smooth minimum: exact farther than SOFT from a tie,
+        out = ds[0]                                   # rounded within, from nothing on the edges themselves
         for d in ds[1:]:
             k = np.clip(np.minimum(out, d), 1e-6, SOFT)
             h = np.clip(0.5 + 0.5 * (d - out) / k, 0, 1)
@@ -191,7 +200,7 @@ def edge_field(V, T, loops, edges, selected):
         target = np.isin(E, sorted({v for e in groups[1] for v in edges[e][0]})).astype(float)
     else:                                             # one group, or the smooth minimum of three and more
         phi = np.clip(smin(d), 0, None)
-    L = -pp3d.cotan_laplacian(V, T)                   # 4. one implicit smoothing step of radius SMOOTH_RADIUS (screened)
+    L = -pp3d.cotan_laplacian(V, T)                   # one implicit (screened) smoothing step
     M = sp.diags(pp3d.vertex_areas(V, T))
     fixed = np.zeros(len(V), bool)
     fixed[E] = True
@@ -209,13 +218,18 @@ def course_corners(P, L, closed):
     seg = np.linalg.norm(np.diff(P, axis=0), axis=1)
     cum = np.concatenate([[0], np.cumsum(seg)])
     s = np.arange(0, L, 0.02)
-    at = lambda t: np.stack([np.interp(np.mod(t, L) if closed else np.clip(t, 0, L), cum, P[:, d]) for d in range(3)], 1)
+
+    def at(t):
+        t = np.mod(t, L) if closed else np.clip(t, 0, L)
+        return np.stack([np.interp(t, cum, P[:, d]) for d in range(3)], 1)
+
     u, w = at(s) - at(s - COURSE_REACH), at(s + COURSE_REACH) - at(s)
     ok = (np.linalg.norm(u, axis=1) > 1e-6) & (np.linalg.norm(w, axis=1) > 1e-6)
     if not closed:
         ok &= (s > COURSE_REACH) & (s < L - COURSE_REACH)
     turn = np.zeros(len(s))
-    turn[ok] = np.degrees(np.arccos(np.clip((u[ok] * w[ok]).sum(1) / np.linalg.norm(u[ok], axis=1) / np.linalg.norm(w[ok], axis=1), -1, 1)))
+    cos = (u[ok] * w[ok]).sum(1) / np.linalg.norm(u[ok], axis=1) / np.linalg.norm(w[ok], axis=1)
+    turn[ok] = np.degrees(np.arccos(np.clip(cos, -1, 1)))
     corners = []
     for i in np.argsort(-turn):                              # the sharpest first, one per COURSE_REACH
         if turn[i] < COURSE_TURN:
@@ -354,15 +368,18 @@ def ear_clip(uv):
         n = len(idx)
         ears = []
         for k in range(n):
-            i, j, l = idx[k - 1], idx[k], idx[(k + 1) % n]
-            c = cross(uv[i], uv[j], uv[l])
+            i, j, h = idx[k - 1], idx[k], idx[(k + 1) % n]
+            c = cross(uv[i], uv[j], uv[h])
             if c <= 1e-12:
                 continue
-            inside = any(cross(uv[i], uv[j], uv[q]) > 0 and cross(uv[j], uv[l], uv[q]) > 0 and cross(uv[l], uv[i], uv[q]) > 0
-                         for q in idx if q not in (i, j, l))
+            inside = any(cross(uv[i], uv[j], uv[q]) > 0 and cross(uv[j], uv[h], uv[q]) > 0
+                         and cross(uv[h], uv[i], uv[q]) > 0 for q in idx if q not in (i, j, h))
             if not inside:
                 ears.append((c, k))
-        k = max(ears)[1] if ears else int(np.argmax([cross(uv[idx[k - 1]], uv[idx[k]], uv[idx[(k + 1) % n]]) for k in range(n)]))
+        if ears:
+            k = max(ears)[1]
+        else:
+            k = int(np.argmax([cross(uv[idx[k - 1]], uv[idx[k]], uv[idx[(k + 1) % n]]) for k in range(n)]))
         tris.append([idx[k - 1], idx[k], idx[(k + 1) % n]])
         idx.pop(k)
     return tris + [idx]
@@ -492,7 +509,8 @@ def junction_blocks(pieces, V, T, loops, edges, thick=THICK, even=False, tol=0.0
         if len(hole) >= 3 and area(hole) < 2 * COURSE * LENGTH:
             faces.append(hole)
             course.append(-1)
-    corners = {int(np.argmin(np.linalg.norm(X - V[end], axis=1))) for vs, _ in edges if vs[0] != vs[-1] for end in (vs[0], vs[-1])}
+    ends = [end for vs, _ in edges if vs[0] != vs[-1] for end in (vs[0], vs[-1])]
+    corners = {int(np.argmin(np.linalg.norm(X - V[end], axis=1))) for end in ends}
 
     # 2. holes, small and thin pieces join the neighbour that gives the widest union (same course first)
     stuck = set()
@@ -637,7 +655,8 @@ def junction_blocks(pieces, V, T, loops, edges, thick=THICK, even=False, tol=0.0
             u, w = np.array([np.cos(theta), np.sin(theta)]), np.array([-np.sin(theta), np.cos(theta)])
             a, b = p @ u, p @ w
             if len({(np.sign(x), np.sign(y)) for x, y in zip(a, b)}) == 4:
-                return m + grow * (np.sign(a)[:, None] * np.abs(a).mean() * u + np.sign(b)[:, None] * np.abs(b).mean() * w) @ E
+                rect = np.sign(a)[:, None] * np.abs(a).mean() * u + np.sign(b)[:, None] * np.abs(b).mean() * w
+                return m + grow * rect @ E
         step = 2 * np.pi * np.arange(len(p)) / len(p)
         phase = np.angle(np.exp(1j * (np.arctan2(p[:, 1], p[:, 0]) - step)).sum())
         r = grow * np.linalg.norm(p, axis=1).mean()
@@ -718,15 +737,19 @@ def junction_blocks(pieces, V, T, loops, edges, thick=THICK, even=False, tol=0.0
             d = X[N] - X[v]
             L = np.linalg.norm(d, axis=1)
             u = d / L[:, None].clip(1e-9)
-            pairs = [(u[a] @ u[b], a, b) for a in range(len(N)) for b in range(a + 1, len(N)) if L[a] > 0.03 and L[b] > 0.03]
+            pairs = [(u[a] @ u[b], a, b) for a in range(len(N)) for b in range(a + 1, len(N))
+                     if L[a] > 0.03 and L[b] > 0.03]
             c, a, b = min(pairs) if pairs else (1.0, 0, 0)
             if c < -0.75:                                       # T-junction: the bed line runs straight through
                 t = (X[N[b]] - X[N[a]]) / np.linalg.norm(X[N[b]] - X[N[a]])
-                push = [(1.0 if (X[v] - X[q]) @ t > 1e-3 or ((X[v] - X[q]) @ t > -1e-3 and v < q) else -1.0) * (MIN_JOINT - l) * t
-                        for q, l in zip(N, L) if l < MIN_JOINT]
+                ahead = [(X[v] - X[q]) @ t > 1e-3 or ((X[v] - X[q]) @ t > -1e-3 and v < q) for q in N]
+                push = [(1.0 if up else -1.0) * (MIN_JOINT - length) * t
+                        for up, length in zip(ahead, L) if length < MIN_JOINT]
             else:                                               # Y-junction on a ridge: away from the short joint
-                push = [(MIN_JOINT - l) / 2 * ((X[v] - X[q]) / l if l > 1e-3 else (X[v] - X[N].mean(0)) / max(np.linalg.norm(X[v] - X[N].mean(0)), 1e-9))
-                        for q, l in zip(N, L) if l < MIN_JOINT]
+                away = X[v] - X[N].mean(0)
+                away = away / max(np.linalg.norm(away), 1e-9)       # for a joint of zero length
+                push = [(MIN_JOINT - length) / 2 * ((X[v] - X[q]) / length if length > 1e-3 else away)
+                        for q, length in zip(N, L) if length < MIN_JOINT]
             if push:
                 moves[v] = np.mean(push, axis=0)
         if not moves:
@@ -754,7 +777,8 @@ def junction_blocks(pieces, V, T, loops, edges, thick=THICK, even=False, tol=0.0
         if not untangled(f, Q + M * thick / 2) or not untangled(f, Q - M * thick / 2):
             M = np.tile(z, (n, 1))                              # steep support tip: one normal, else the faces cross
         top, bottom = Q + M * thick / 2, Q - M * thick / 2
-        faces3 = tris + [[v + n for v in t[::-1]] for t in tris] + [[(i + 1) % n, i, i + n, (i + 1) % n + n] for i in range(n)]
+        sides = [[(i + 1) % n, i, i + n, (i + 1) % n + n] for i in range(n)]
+        faces3 = tris + [[v + n for v in t[::-1]] for t in tris] + sides
         blocks.append((label, Mesh.from_vertices_and_faces(np.vstack([top, bottom]).tolist(), faces3), [top]))
     return blocks
 
@@ -769,7 +793,8 @@ def courses_from_edges(V, T, loops, edges, selected, thick=THICK):
     curved = course_voussoirs(V, T, phi, levels, COURSE, LENGTH, thick, boundary, place=staggered_cuts, collect=pieces)
     if not STRAIGHT:
         return curved, None, None
-    return curved, junction_blocks(pieces, V, T, loops, edges, thick), junction_blocks(pieces, V, T, loops, edges, thick, even=True)
+    straight = junction_blocks(pieces, V, T, loops, edges, thick)
+    return curved, straight, junction_blocks(pieces, V, T, loops, edges, thick, even=True)
 
 
 def pick(edges, choice):
@@ -815,9 +840,11 @@ if SHOW:
                 for _, mesh, loops in solids[kind]:
                     group.add(mesh.transformed(T), facecolor=grey, show_lines=False)
                     for L in loops:
-                        group.add(Polyline(np.vstack([L, L[:1]]).tolist()).transformed(T), linecolor=black, linewidth=1.0)
+                        outline = Polyline(np.vstack([L, L[:1]]).tolist()).transformed(T)
+                        group.add(outline, linecolor=black, linewidth=1.0)
                 for e in sel:
-                    group.add(Polyline((V[edges[e][0]] + [0, 0, 0.15]).tolist()).transformed(T), linecolor=red, linewidth=4.0)
+                    edge = Polyline((V[edges[e][0]] + [0, 0, 0.15]).tolist()).transformed(T)
+                    group.add(edge, linecolor=red, linewidth=4.0)
                 x += np.ptp(V[:, 0]) + 3.0
             y -= np.ptp(V[:, 1]) + 4.0
     viewer.show()
