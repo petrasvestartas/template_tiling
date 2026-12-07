@@ -67,6 +67,8 @@ MIN_EDGE = 1.0                                        # m, shorter edges are joi
 SOFT = float(globals().get("SOFT", 0.3))               # m, rounding of the ridges where three or more groups meet
 DIFFUSION = 40                                        # smoothing steps of the field (more open holes at the ridges)
 SHORTEST, LONGEST = 0.6, 1.4                          # voussoir length range (x LENGTH); 0.35 - 1.4 at the ends of a course
+COURSE_TURN = 40.0                                    # degrees, a course line turning this much is cut there (mitre)
+COURSE_REACH = 0.5                                    # m, the turn is measured this far to both sides
 STAGGER = 2.0                                         # weight of the half-bond offset against an even voussoir length
 STRAIGHT = globals().get("STRAIGHT", True)            # also the voussoirs redrawn on their junctions, straight edges
 MIN_JOINT = 0.15                                      # m, shortest joint between two junctions
@@ -196,9 +198,34 @@ def edge_field(V, T, loops, edges, selected):
 
 
 # 3. staggered head joints and straight edges
-def staggered_cuts(L, closed, below, W, step=0.02):
+def course_corners(P, L, closed):
+    """Arc lengths where the course line P turns by more than COURSE_TURN over COURSE_REACH to both sides."""
+    seg = np.linalg.norm(np.diff(P, axis=0), axis=1)
+    cum = np.concatenate([[0], np.cumsum(seg)])
+    s = np.arange(0, L, 0.02)
+    at = lambda t: np.stack([np.interp(np.mod(t, L) if closed else np.clip(t, 0, L), cum, P[:, d]) for d in range(3)], 1)
+    u, w = at(s) - at(s - COURSE_REACH), at(s + COURSE_REACH) - at(s)
+    ok = (np.linalg.norm(u, axis=1) > 1e-6) & (np.linalg.norm(w, axis=1) > 1e-6)
+    if not closed:
+        ok &= (s > COURSE_REACH) & (s < L - COURSE_REACH)
+    turn = np.zeros(len(s))
+    turn[ok] = np.degrees(np.arccos(np.clip((u[ok] * w[ok]).sum(1) / np.linalg.norm(u[ok], axis=1) / np.linalg.norm(w[ok], axis=1), -1, 1)))
+    corners = []
+    for i in np.argsort(-turn):                              # the sharpest first, one per COURSE_REACH
+        if turn[i] < COURSE_TURN:
+            break
+        d = np.abs(np.array(corners) - s[i])
+        if closed:
+            d = np.minimum(d, L - d)
+        if not corners or d.min() > 2 * COURSE_REACH:
+            corners.append(s[i])
+    return sorted(corners)
+
+
+def staggered_cuts(L, closed, below, W, P=None, step=0.02):
     """Head joints along a course of length L (arc lengths): lengths between SHORTEST and LONGEST times W and near W,
-    every joint as close to W / 2 from the joints of the course below (arc lengths `below`) as possible."""
+    every joint as close to W / 2 from the joints of the course below (arc lengths `below`) as possible; where the
+    course line P turns a corner the course is cut there (a mitre joint), so no voussoir is L-shaped."""
     x = np.linspace(0, L, max(2, int(round(L / step))) + 1)
     if len(below):
         d = np.abs(x[:, None] - np.asarray(below)[None])
@@ -208,7 +235,7 @@ def staggered_cuts(L, closed, below, W, step=0.02):
     else:
         miss = np.zeros(len(x))
 
-    def best_path(start, length, open_ends):
+    def best_path(start, length, open_start, open_end):
         m = int(round(length / step))
         pos = start + np.arange(m + 1) * step
         cost_at = np.interp(np.mod(pos, L) if closed else pos, x, miss)
@@ -218,10 +245,10 @@ def staggered_cuts(L, closed, below, W, step=0.02):
         for j in range(1, m + 1):
             for i in range(max(0, j - int(LONGEST * W / step) - 1), j):
                 g = (j - i) * step
-                lo = 0.35 if open_ends and (i == 0 or j == m) else SHORTEST
+                lo = 0.35 if (open_start and i == 0) or (open_end and j == m) else SHORTEST
                 if best[i] == np.inf or not lo * W <= g <= LONGEST * W:
                     continue
-                c = best[i] + ((g - W) / W) ** 2 + (0.0 if open_ends and j == m else STAGGER * cost_at[j])
+                c = best[i] + ((g - W) / W) ** 2 + (0.0 if j == m else STAGGER * cost_at[j])
                 if c < best[j]:
                     best[j], prev[j] = c, i
         if best[m] == np.inf:
@@ -232,13 +259,28 @@ def staggered_cuts(L, closed, below, W, step=0.02):
             j = prev[j]
         return sorted(cuts), best[m]
 
+    def between(a, b, open_start, open_end):                  # joints strictly between two fixed ends
+        cuts, _ = best_path(a, b - a, open_start, open_end)
+        if cuts is not None:
+            return cuts
+        n = max(1, int(round((b - a) / W)))
+        return list(a + (b - a) / n * np.arange(1, n))
+
+    corners = course_corners(P, L, closed) if P is not None else []
     if not closed:
-        cuts, _ = best_path(0.0, L, True)
-        n = max(1, int(round(L / W)))
-        return cuts if cuts is not None else list(L / n * np.arange(1, n))
+        ends = [0.0] + corners + [L]
+        cuts = list(corners)
+        for k, (a, b) in enumerate(zip(ends, ends[1:])):
+            cuts += between(a, b, k == 0, k == len(ends) - 2)
+        return sorted(cuts)
+    if corners:
+        cuts = list(corners)
+        for a, b in zip(corners, corners[1:] + [corners[0] + L]):
+            cuts += [c % L for c in between(a, b, False, False)]
+        return sorted(cuts)
     found = (None, np.inf)
     for c in np.argsort(miss)[:12]:                           # a closed course: start at the best placed joints
-        cuts, cost = best_path(x[c], L, False)
+        cuts, cost = best_path(x[c], L, False, False)
         if cuts is not None and cost + STAGGER * miss[c] < found[1]:
             found = (sorted([x[c]] + [p % L for p in cuts]), cost + STAGGER * miss[c])
     n = max(3, int(round(L / W)))

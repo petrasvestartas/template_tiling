@@ -487,8 +487,8 @@ def mindist(pts, prev):
 
 
 def course_voussoirs(V, T, phi, levels, H, W, thick, boundary, place=None, collect=None):
-    """Voussoirs of the courses between the levels of phi. place(L, closed, below, W) may give the head joints of a
-    course (arc lengths along its middle line, below = those of the course below on it); collect, a list, gathers
+    """Voussoirs of the courses between the levels of phi. place(L, closed, below, W, P) may give the head joints of a
+    course (arc lengths along its middle line P, below = those of the course below on it); collect, a list, gathers
     every voussoir's clipped surface triangles (course, polygons)."""
     bset = np.zeros(len(V), bool)
     bset[list(boundary)] = True
@@ -530,7 +530,7 @@ def course_voussoirs(V, T, phi, levels, H, W, thick, boundary, place=None, colle
                 cuts = []
             elif place is not None:
                 s_below, d_below, _ = project(prev_joints, P) if len(prev_joints) else (np.zeros(0), np.zeros(0), L)
-                cuts = list(place(L, closed, s_below[d_below < 2.0 * H], W))
+                cuts = list(place(L, closed, s_below[d_below < 2.0 * H], W, P))
             elif closed:
                 n = max(3, int(round(L / W)))
                 sp = L / n
