@@ -56,7 +56,9 @@ step10 = runpy.run_path(os.path.join(HERE, "10_two_tilings_of_rhinovault_vaults.
 load_thrust, smooth, boundary_loops, sources = step10["load_thrust"], step10["smooth"], step10["boundary_loops"], step10["sources"]
 even_levels, course_voussoirs = step10["even_levels"], step10["course_voussoirs"]
 
-THICK, LEVELS, COURSE, LENGTH = step10["THICK"], step10["LEVELS"], step10["COURSE"], step10["LENGTH"]
+SIZE = float(globals().get("SIZE", 1.45))              # blocks this much taller and longer than in step 10 (half as many)
+THICK, LEVELS = step10["THICK"], step10["LEVELS"]
+COURSE, LENGTH = SIZE * step10["COURSE"], SIZE * step10["LENGTH"]   # m, mean course height, voussoir length
 SMOOTHING = step10["SMOOTHING"]                       # heat-method time step (x mean edge length squared)
 CORNER_TURN = 40.0                                    # degrees, plan turn that makes a corner
 CORNER_REACH = 0.6                                    # m, the turn is measured this far to both sides
@@ -118,12 +120,16 @@ def corners(V, loop, supported):
 
 
 def outline_edges(V, loops, supported):
-    """The edges (vertex lists, supported or free) of the outer boundary, or of an opening if the outer boundary has
-    no corners; edges shorter than MIN_EDGE are split between their two neighbours."""
+    """The edges (vertex lists, supported or free) of the outer boundary, or of an opening plus the whole outer boundary
+    as one closed edge if the outer boundary has no corners; edges shorter than MIN_EDGE are split between their two
+    neighbours."""
     outer = max(loops, key=lambda L: np.ptp(V[L][:, :2], axis=0).prod())
+    ring = []                                                   # an outer boundary without corners: one closed edge
     for loop in [outer] + [L for L in loops if L is not outer]:
         c = corners(V, loop, supported)
         if len(c) < 2:
+            if loop is outer:
+                ring = [(list(loop) + [loop[0]], np.mean([v in supported for v in loop]) > 0.5)]
             continue
         n = len(loop)
         edges = []
@@ -144,8 +150,8 @@ def outline_edges(V, loops, supported):
                     edges.pop(i)
                     short = True
                     break
-        return edges
-    return []
+        return edges + ring
+    return ring
 
 
 # 2. the field from the selected edges
@@ -427,7 +433,7 @@ def junction_blocks(pieces, V, T, loops, edges, thick=THICK, even=False, tol=0.0
         if len(hole) >= 3 and area(hole) < 2 * COURSE * LENGTH:
             faces.append(hole)
             course.append(-1)
-    corners = {int(np.argmin(np.linalg.norm(X - V[end], axis=1))) for vs, _ in edges for end in (vs[0], vs[-1])}
+    corners = {int(np.argmin(np.linalg.norm(X - V[end], axis=1))) for vs, _ in edges if vs[0] != vs[-1] for end in (vs[0], vs[-1])}
 
     # 2. holes, small and thin pieces join the neighbour that gives the widest union (same course first)
     stuck = set()
@@ -719,7 +725,8 @@ for name, url in VAULTS.items():
     T = np.array([[f[0], f[i], f[i + 1]] for f in Q for i in range(1, len(f) - 1)])
     loops = boundary_loops(Q)
     edges = outline_edges(V, loops, set(sources(X, supports, V, loops)))
-    cases = [(e,) for e in range(len(edges))] if ONE_EDGE and len(edges) > 2 else []   # half an opening spirals round it
+    closed = any(vs[0] == vs[-1] for vs, _ in edges)            # a vault with an opening: half an opening spirals
+    cases = [(e,) for e in range(len(edges))] if ONE_EDGE and len(edges) > 2 and not closed else []
     cases += [pick(edges, c) for c in SEVERAL_EDGES.get(name, [])]
     results[name] = V, edges, [(sel, courses_from_edges(V, T, loops, edges, sel)) for sel in cases]
     print(name, f"{len(edges)} edges:", ", ".join(f"{sel} {len(tilings[0])}" for sel, tilings in results[name][2]))
