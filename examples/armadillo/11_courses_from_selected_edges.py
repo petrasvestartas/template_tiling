@@ -13,7 +13,9 @@ field whose level lines are the courses changes:
    the last courses into its corners); where the selected edges form two groups (edges that touch act as one),
    phi = d1 / (d1 + d2), 0 on one group and 1 on the other, so a whole number of courses blends from one edge into
    the other with no thin last strip where they meet; for three groups and more phi = the soft minimum of their
-   distances (SOFT), which rounds the ridges where their courses meet; then DIFFUSION smoothing steps with E held. Half of an
+   distances (SOFT), which rounds the ridges where their courses meet; each group is itself the smooth minimum of the
+   distances to its edges (one heat-method distance per edge), so courses round its corners instead of kinking; then
+   one implicit smoothing step of radius SMOOTH_RADIUS with E held (no wiggles at the ridges). Half of an
    opening on its own spirals round the opening, so a vault with only two edges runs them together only;
 3. courses every COURSE of mean height, cut into voussoirs THICK thick (step 10); the head joints of every course
    are placed by dynamic programming along its middle line (2 cm steps): each voussoir between SHORTEST and LONGEST
@@ -49,6 +51,7 @@ import runpy
 import numpy as np
 import potpourri3d as pp3d
 import scipy.sparse as sp
+import scipy.sparse.linalg as spla
 from compas.datastructures import Mesh
 from scipy.spatial import cKDTree
 
@@ -65,9 +68,9 @@ CORNER_TURN = 40.0                                    # degrees, plan turn that 
 CORNER_REACH = 0.6                                    # m, the turn is measured this far to both sides
 MIN_EDGE = 1.0                                        # m, shorter edges are joined to their neighbours
 SOFT = float(globals().get("SOFT", 0.3))               # m, rounding of the ridges where three or more groups meet
-DIFFUSION = 40                                        # smoothing steps of the field (more open holes at the ridges)
+SMOOTH_RADIUS = float(globals().get("SMOOTH_RADIUS", 0.3))   # m, the field is smoothed over about this distance
 SHORTEST, LONGEST = 0.6, 1.4                          # voussoir length range (x LENGTH); 0.35 - 1.4 at the ends of a course
-COURSE_TURN = 40.0                                    # degrees, a course line turning this much is cut there (mitre)
+COURSE_TURN = 40.0                                    # degrees, a course line turning this much gets an L-shaped corner stone
 COURSE_REACH = 0.5                                    # m, the turn is measured this far to both sides
 STAGGER = 2.0                                         # weight of the half-bond offset against an even voussoir length
 STRAIGHT = globals().get("STRAIGHT", True)            # also the voussoirs redrawn on their junctions, straight edges
@@ -76,6 +79,7 @@ SMALL = 0.35                                          # pieces under this share 
 THIN = 0.18                                           # m, so do pieces thinner than this (area / length along their long axis)
 SPLIT = 1.6                                           # pieces larger than this share of COURSE x LENGTH are cut in two
 BIGGEST = 2.5                                         # no union larger than this share of COURSE x LENGTH
+BEND_TOL = 0.08                                       # m, a joint between two junctions keeps a bend deeper than this
 OUTLINE_TOL = 0.02                                    # m, the outline keeps a point only where a chord would miss it by more
 SHAPE_STEPS = 60                                      # steps toward even block shapes
 SHAPE_REACH = 0.25                                    # m, no vertex moves further from where it was cut
@@ -164,36 +168,38 @@ def edge_field(V, T, loops, edges, selected):
     groups of edges: phi = d1 / (d1 + d2), 0 on one and 1 on the other, so the courses blend from one into the other."""
     E = sorted({v for e in selected for v in edges[e][0]})
     solver = pp3d.MeshHeatMethodDistanceSolver(V, T, t_coef=SMOOTHING)
-    dE = solver.compute_distance_multisource(E)
     groups = []                                       # selected edges that touch each other act as one
     for e in sorted(selected):
         touch = [g for g in groups if any({edges[e][0][0], edges[e][0][-1]} & {edges[f][0][0], edges[f][0][-1]} for f in g)]
         for g in touch:
             groups.remove(g)
         groups.append(sorted([e] + [f for g in touch for f in g]))
+
+    def smin(ds):                                     # smooth minimum: exact farther than SOFT from a tie, rounded within,
+        out = ds[0]                                   # the rounding growing from nothing on the edges themselves
+        for d in ds[1:]:
+            k = np.clip(np.minimum(out, d), 1e-6, SOFT)
+            h = np.clip(0.5 + 0.5 * (d - out) / k, 0, 1)
+            out = d * (1 - h) + out * h - k * h * (1 - h)
+        return out
+
+    one = {e: solver.compute_distance_multisource(list(edges[e][0])) for e in selected}   # one distance per edge
+    d = [smin([one[e] for e in g]) for g in groups]   # so the corners between edges are rounded too, not kinked
     target = np.zeros(len(E))
     if len(groups) == 2:                              # two groups: courses blend from one to the other, a whole number
-        G = [sorted({v for e in g for v in edges[e][0]}) for g in groups]      # of them, no thin last strip between
-        d = [solver.compute_distance_multisource(g) for g in G]
-        phi = d[0] / (d[0] + d[1] + 1e-12)
-        target = np.isin(E, G[1]).astype(float)
-    elif len(groups) > 2:                             # three and more: a soft minimum rounds the ridges where they meet
-        d = np.array([solver.compute_distance_multisource(sorted({v for e in g for v in edges[e][0]})) for g in groups])
-        d = np.clip(d - d.min(1, keepdims=True), 0, None)
-        phi = -SOFT * np.log(np.exp(-(d - d.min(0)) / SOFT).sum(0)) + d.min(0)
-        phi = np.clip(phi, 0, None) / np.ptp(phi)
-    else:
-        phi = np.clip(dE - dE[E].mean(), 0, None) / np.ptp(dE)
-    I = sp.csr_matrix((np.ones(T.size), (np.repeat(np.arange(len(T)), 3), T.ravel())), shape=(len(T), len(V)))
-    A = (I.T @ I).tocsr()
-    A.setdiag(0)
-    A.eliminate_zeros()
-    degree = np.asarray(A.sum(1)).ravel()
+        phi = d[0] / (d[0] + d[1] + 1e-12)            # of them, no thin last strip between
+        target = np.isin(E, sorted({v for e in groups[1] for v in edges[e][0]})).astype(float)
+    else:                                             # one group, or the smooth minimum of three and more
+        phi = np.clip(smin(d), 0, None)
+    L = -pp3d.cotan_laplacian(V, T)                   # 4. one implicit smoothing step of radius SMOOTH_RADIUS (screened)
+    M = sp.diags(pp3d.vertex_areas(V, T))
     fixed = np.zeros(len(V), bool)
     fixed[E] = True
     phi[E] = target
-    for _ in range(DIFFUSION):                         # a few smoothing steps take the sliver off the selected edges
-        phi = np.where(fixed, phi, (A @ phi) / np.maximum(degree, 1))
+    free = np.flatnonzero(~fixed)
+    K = (M - SMOOTH_RADIUS ** 2 * L).tocsr()
+    rhs = M @ phi - K[:, E] @ phi[E]
+    phi[free] = spla.spsolve(K[free][:, free].tocsc(), rhs[free])
     return phi / phi.max()
 
 
@@ -225,7 +231,8 @@ def course_corners(P, L, closed):
 def staggered_cuts(L, closed, below, W, P=None, step=0.02):
     """Head joints along a course of length L (arc lengths): lengths between SHORTEST and LONGEST times W and near W,
     every joint as close to W / 2 from the joints of the course below (arc lengths `below`) as possible; where the
-    course line P turns a corner the course is cut there (a mitre joint), so no voussoir is L-shaped."""
+    course line P turns a corner, one voussoir turns it as an L, its joint W / 2 before or after the corner, on the
+    side away from the joints below, so the corner stones of successive courses overlap like a bond."""
     x = np.linspace(0, L, max(2, int(round(L / step))) + 1)
     if len(below):
         d = np.abs(x[:, None] - np.asarray(below)[None])
@@ -267,6 +274,14 @@ def staggered_cuts(L, closed, below, W, P=None, step=0.02):
         return list(a + (b - a) / n * np.arange(1, n))
 
     corners = course_corners(P, L, closed) if P is not None else []
+    turned = []                                               # a corner stone: one leg of W / 2 round the corner, the
+    for c in corners:                                         # joint on the side the course below leaves free, so the
+        a, b = c - W / 2, c + W / 2                           # legs swap from course to course (alternating overlap)
+        if not closed and (a < SHORTEST * W or b > L - SHORTEST * W):
+            continue
+        cost = lambda t: np.interp(np.mod(t, L) if closed else t, x, miss)
+        turned.append(a if cost(a) <= cost(b) else b)
+    corners = sorted(np.mod(turned, L) if closed else turned)
     if not closed:
         ends = [0.0] + corners + [L]
         cuts = list(corners)
@@ -553,7 +568,7 @@ def junction_blocks(pieces, V, T, loops, edges, thick=THICK, even=False, tol=0.0
     # 3. only junctions stay: no vertex of valence 2, inside or on the outline (corners of the outline excepted)
     own = owners(faces)
     keep = {v for v, fs in own.items() if len(fs) >= 3 or (rim[v] and len(fs) >= 2) or v in corners}
-    def douglas_peucker(run):
+    def douglas_peucker(run, tol=OUTLINE_TOL):
         a, b = X[run[0]], X[run[-1]]
         if len(run) < 3:
             return []
@@ -561,8 +576,9 @@ def junction_blocks(pieces, V, T, loops, edges, thick=THICK, even=False, tol=0.0
         t = np.clip((X[run[1:-1]] - a) @ ab / max(ab @ ab, 1e-18), 0, 1)
         d = np.linalg.norm(a + t[:, None] * ab - X[run[1:-1]], axis=1)
         i = int(np.argmax(d)) + 1
-        return douglas_peucker(run[:i + 1]) + [run[i]] + douglas_peucker(run[i:]) if d[i - 1] > OUTLINE_TOL else []
+        return douglas_peucker(run[:i + 1], tol) + [run[i]] + douglas_peucker(run[i:], tol) if d[i - 1] > tol else []
 
+    bends = set()
     for f in faces:                                             # the outline between them: as few points as follow it
         n = len(f)
         starts = [i for i, v in enumerate(f) if v in keep]
@@ -571,6 +587,9 @@ def junction_blocks(pieces, V, T, loops, edges, thick=THICK, even=False, tol=0.0
             run = [f[(i + m) % n] for m in range(((j - i) % n or n) + 1)]
             if all(rim[v] for v in run):
                 keep.update(douglas_peucker(run))
+            elif not even:                                      # a joint keeps its bend (an L-shaped corner stone)
+                bends.update(douglas_peucker(run if run[0] < run[-1] else run[::-1], BEND_TOL))
+    keep |= bends
     faces = [g for g in ([v for v in f if v in keep] for f in faces) if len(g) >= 3]
 
     # a junction closer than MIN_JOINT / 2 to a joint's end on the outline is that end (one vertex on the outline)
@@ -594,7 +613,7 @@ def junction_blocks(pieces, V, T, loops, edges, thick=THICK, even=False, tol=0.0
         faces = [f for f in faces if len(f) >= 3]
     faces = no_triangles(faces)                                 # a collapse can leave a triangle: merge it as well
     own = owners(faces)
-    faces = [[v for v in f if len(own[v]) != 2 or rim[v] or v in corners] for f in faces]
+    faces = [[v for v in f if len(own[v]) != 2 or rim[v] or v in corners or v in bends] for f in faces]
 
     # 4. shapes: every block pulled toward an even shape of one voussoir's area, a quad toward its best-fit rectangle,
     # any other toward the regular polygon on its best-fit circle (its corners only: a vertex on a straight side stays
