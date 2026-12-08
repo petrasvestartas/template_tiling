@@ -14,7 +14,9 @@ Tiling 1, smooth courses and staggered voussoirs (the Armadillo logic):
 3. course lines: level lines of phi, the levels chosen so every course is COURSE high on average;
 4. voussoirs: in every course its middle line, arc length along it (closest point), head joints every LENGTH,
    square to the course, each course shifted so its joints sit as far as possible from those of the course below
-   (a staggered bond); pieces smaller than a third of a voussoir at a free edge join their neighbour; the course at
+   (a staggered bond), each joint a straight cut; a middle line that nearly closes round a summit and ends twice on
+   a free edge is closed over the gap (else the course crowds into thin strips there); pieces smaller than a third of
+   a voussoir at a free edge, and parts cut off from a voussoir, join their neighbour; the course at
    a summit is one keystone; every voussoir is cut from the surface and offset by half of THICK to both sides.
 
 Tiling 2, uniform planar blocks (the dual cells of RhinoVAULT's Materialization chapter, made uniform):
