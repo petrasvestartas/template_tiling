@@ -17,9 +17,13 @@ The uneven tree of step 4 becomes a bridge in the way Striatus was materialised 
    foot and 0.95 m high, its walls 25 mm thick with zigzag ribs inside. They are cut halfway between the deck joints
    along the edge, so the joints are staggered (Fig. 10c, the stride offset by two), and every block is lofted
    through its sections, flat at both ends.
-3. Shoes and ties: every balustrade that reaches a foot ends in a steel shoe that carries the curve of the arch on down to the ground, as on Striatus,
-   and tension ties on the ground along the lines of the graph from foot to foot, which take the outward thrust of
-   the feet as on Striatus (Fig. 5e).
+3. Feet and ties (Dell'Endice et al. 2023, Fig. 15, 16): every balustrade that reaches a foot ends in a steel shoe that
+   carries the curve of the arch on down to the ground, every foot stands on a flat steel base plate under the end of
+   the deck and both shoes, and tension ties on the ground along the lines of the graph from foot to foot take the
+   outward thrust of the feet.
+4. Steps (Dell'Endice et al. 2023, Fig. 2): wooden steps on the deck, the top of the deck sliced by horizontal planes
+   0.16 m apart, every slice a flat tread and every contour a plumb riser, so the walkways climb in steps and level out
+   at the crown.
 
     pip install compas compas_tna compas_skeleton compas_viewer
     python 05_skeleton_bridges.py
@@ -38,11 +42,11 @@ SHOW = False
 exec(open(os.path.join(HERE, "04_skeleton_topologies.py")).read())  # leaves graphs and results
 
 DEPTH = 0.16
-SECTION = np.array([[0.0, -0.08], [0.45, -0.08], [0.06, 0.95], [-0.1, 0.95], [-0.1, 0.08], [0.0, 0.08]])  # out of the deck, up, in metres: the outline of the hollow balustrade profile of Striatus, a wedge wide at the foot
+SECTION = np.array([[0.0, -0.08], [0.22, -0.2], [0.42, 0.02], [0.06, 0.95], [-0.1, 0.95], [-0.1, 0.08], [0.0, 0.08]])  # out of the deck, up, in metres: the outline of the hollow balustrade profile of Striatus (Dell'Endice et al. 2023, Fig. 8): a wedge wide at the foot, its inner face plumb, a lip pointing down below the deck
 
 
 def _outer(y):  # the outer, leaning face of the profile at the height y
-    (x0, y0), (x1, y1) = SECTION[1], SECTION[2]
+    (x0, y0), (x1, y1) = SECTION[2], SECTION[3]
     return x0 + (x1 - x0) * (y - y0) / (y1 - y0)
 
 
@@ -50,6 +54,8 @@ RIBS = np.array([[[0.0, 0.08], [_outer(0.3), 0.3]], [[_outer(0.3), 0.3], [-0.1, 
 WALL = 0.025  # the thickness of the printed walls of the profile, in metres
 LEG = 3.0  # the widest a foot may be, in metres; a wider bridge is scaled down
 SMALL = 0.4  # the area of a block too small to stand on its own, in square metres
+RISE = 0.16  # the height of a step: the wooden steps are the deck sliced by horizontal planes this far apart
+PLATE = 0.04  # the thickness of the steel base plate under every foot, in metres
 
 
 def surface(skeleton, form, lines):
@@ -337,11 +343,84 @@ def balustrade_blocks(mesh, chain, owner):
             last = np.searchsorted(s, 0.6) if end == 0 else np.searchsorted(s, s[-1] - 0.6)
             tangent = points[chain[end]] - points[chain[min(max(last, 1), n - 2)]]
             tangent /= np.linalg.norm(tangent)
-            tangent[2] = min(tangent[2], -0.35)  # a flat end still meets the ground within a few metres
+            tangent[2] = min(tangent[2], -0.6)  # a flat end still meets the ground within a few metres
             ground = points[chain[end]][2] - 0.5 * DEPTH
-            flat = [p + (p[2] - ground) / -tangent[2] * tangent for p in ring]
+            flat = [p + max(p[2] - ground, 0.0) / -tangent[2] * tangent for p in ring]
             shoes.append(loft([ring, flat] if end == -1 else [flat, ring]))
     return walls, shoes
+
+
+def steps(mesh):
+    """The wooden steps on the deck, as on Striatus (Dell'Endice et al. 2023, Fig. 2): the top of the deck sliced by
+    horizontal planes RISE apart. Every slice between two planes becomes a flat tread at the height of the upper plane,
+    and every contour where the deck crosses a plane a plumb riser up to the next, so the steps run across the walkway
+    wherever it climbs and flatten out to one landing at the crown. One mesh."""
+    points = np.array(mesh.vertices_attributes("xyz"))
+    top = {v: points[v] + 0.5 * DEPTH * np.array(mesh.vertex_normal(v)) for v in mesh.vertices()}
+    base = min(p[2] for p in top.values())
+    vertices, polygons = [], []
+
+    index = {}
+
+    def add(polygon):  # welded, so the edges of the treads and risers show
+        face = []
+        for p in polygon:
+            key = tuple(np.round(p, 5))
+            if key not in index:
+                index[key] = len(vertices)
+                vertices.append([float(x) for x in p])
+            if not face or face[-1] != index[key]:
+                face.append(index[key])
+        face = face[:-1] if len(face) > 1 and face[0] == face[-1] else face
+        if len(face) > 2:
+            polygons.append(face)
+
+    def clip(polygon, level, keep_above):  # the part of a polygon above or below a horizontal plane
+        out = []
+        for a, b in zip(polygon, polygon[1:] + polygon[:1]):
+            ina, inb = (a[2] >= level) == keep_above, (b[2] >= level) == keep_above
+            if ina:
+                out.append(a)
+            if ina != inb:
+                out.append(a + (level - a[2]) / (b[2] - a[2]) * (b - a))
+        return out
+
+    for f in mesh.faces():
+        corners = [top[v] for v in mesh.face_vertices(f)]
+        for k in range(len(corners) - 2):  # a fan of triangles
+            triangle = [corners[0], corners[k + 1], corners[k + 2]]
+            low, high = min(p[2] for p in triangle), max(p[2] for p in triangle)
+            for band in range(int((low - base) // RISE), int((high - base) // RISE) + 1):
+                bottom, upper = base + band * RISE, base + (band + 1) * RISE
+                piece = clip(clip(triangle, bottom, True), upper, False)
+                if len(piece) > 2:
+                    add([np.array([p[0], p[1], upper]) for p in piece])
+                    for a, b in zip(piece, piece[1:] + piece[:1]):  # the riser where the deck crosses the lower plane
+                        if abs(a[2] - bottom) < 1e-9 and abs(b[2] - bottom) < 1e-9 and band > 0:
+                            add([a, b, np.array([b[0], b[1], upper]), np.array([a[0], a[1], upper])])
+    return Mesh.from_vertices_and_faces(vertices, polygons)
+
+
+def plates(mesh, supports, shoes, feet):
+    """The steel base plate under every foot (Dell'Endice et al. 2023, Fig. 15): a flat rectangle on the ground, along
+    the leg, under the end of the deck and the two steel shoes, PLATE thick, its top at the ground."""
+    points = np.array(mesh.vertices_attributes("xyz"))
+    ends = [p for shoe in shoes for p in np.array(shoe.vertices_attributes("xyz"))]
+    result = []
+    for foot, inward in feet:
+        near = [points[v] for v in supports if np.linalg.norm(points[v][:2] - foot) < LEG]
+        near += [p for p in ends if np.linalg.norm(p[:2] - foot) < LEG and p[2] < min(q[2] for q in near) + 0.05] if near else []
+        if not near:
+            continue
+        ground = min(points[v][2] for v in supports if np.linalg.norm(points[v][:2] - foot) < LEG) - 0.5 * DEPTH
+        u = inward / np.linalg.norm(inward)
+        w = np.array([-u[1], u[0]])
+        xy = np.array([q[:2] - foot for q in near])
+        a, b = xy @ u, xy @ w
+        lo, hi = np.array([a.min() - 0.15, b.min() - 0.15]), np.array([a.max() + 0.25, b.max() + 0.15])
+        corners = [foot + x * u + y * w for x, y in ((lo[0], lo[1]), (hi[0], lo[1]), (hi[0], hi[1]), (lo[0], hi[1]))]
+        result.append(loft([[[*c, ground - PLATE] for c in corners], [[*c, ground] for c in corners]]))
+    return result
 
 
 def loft(rings):
@@ -370,10 +449,19 @@ def materialise(skeleton, form, lines):
     lines on the ground."""
     mesh, owner, supports, scale = surface(skeleton, form, lines)
     edges = [balustrade_blocks(mesh, chain, owner) for chain in free_edges(mesh, supports)]
+    shoes = [shoe for _, pair in edges for shoe in pair]
+    ends = [p for line in lines for p in (line.start, line.end)]
+    feet = []  # every leaf of the graph in the plan of the bridge, and the direction of its line, inward
+    for line in lines:
+        for p, q in ((line.start, line.end), (line.end, line.start)):
+            if sum(np.allclose(p[:2], e[:2]) for e in ends) == 1:
+                feet.append((scale * np.array(p[:2]), scale * (np.array(q[:2]) - np.array(p[:2]))))
     return {
+        "steps": [steps(mesh)],
+        "plates": plates(mesh, supports, shoes, feet),
         "deck": deck_blocks(mesh, owner),
         "balustrades": [block for walls, _ in edges for block in walls],
-        "shoes": [shoe for _, shoes in edges for shoe in shoes],
+        "shoes": shoes,
         "ties": [Line([scale * x for x in line.start[:2]] + [0.0], [scale * x for x in line.end[:2]] + [0.0]) for line in lines],
         "surface": mesh,
         "spine": [Line([scale * x for x in line.start[:2]] + [0.0], [scale * x for x in line.end[:2]] + [0.0]) for line in lines],
@@ -393,7 +481,7 @@ def show(bridges, spacing=22.0, columns=3, view=None):
     for k, (name, parts) in enumerate(bridges.items()):
         move = Translation.from_vector([spacing * (k % columns), -spacing * (k // columns), 0])
         group = viewer.scene.add_group(name=name)
-        for key, shade in (("deck", 70), ("steps", 80), ("balustrades", 45), ("shoes", 15), ("floors", 85)):
+        for key, shade in (("deck", 70), ("steps", 80), ("balustrades", 45), ("shoes", 15), ("plates", 25), ("floors", 85)):
             for block in parts.get(key, []):
                 group.add(block.transformed(move), facecolor=Color.grey().lightened(shade), show_lines=False)
                 for edge in block.edges():
