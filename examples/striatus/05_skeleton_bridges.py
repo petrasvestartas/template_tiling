@@ -18,10 +18,10 @@ The uneven tree of step 4 becomes a bridge in the way Striatus was materialised 
    a ledge under the deck, its walls 25 mm thick with zigzag ribs inside. They are cut on the deck joints along the
    edge, so every wall block matches one deck block of the tiling, and every block is lofted through its sections,
    flat at both ends.
-3. Smooth, not polygonal: the pattern is split in four once more and the free edges of the deck smoothed into
-   curves between the feet, and the profile of the balustrade is a smooth curve through the traced points, so that
-   the blocks are curved everywhere and flat only where they are cut, on their joints. The bridges stand on their
-   printed blocks alone: the steel feet, foundations and ties of Striatus are left out.
+3. Straight outlines, curved sections: the pattern is split in four once more so the deck is curved in section, every
+   free edge is a straight line in plan between the corners of its block (Fig. 7), and the profile of the balustrade
+   is a smooth curve through the traced points, so the blocks are flat only where they are cut, on their joints. The
+   bridges stand on their printed blocks alone: the steel feet, foundations and ties of Striatus are left out.
 4. Print sections: the deck blocks are hollow, a top and a bottom skin with six cells between V-shaped webs across
    the walkway, three in each half of the block, traced from the print paths (Bhooshan et al. 2022, Fig. 13f). Shown
    on every joint of the deck blocks taken apart beside the bridge.
@@ -69,7 +69,6 @@ def curved(polygon, samples=4):
     return np.array(out)
 
 
-EDGES = (1, 3, 7, 11)  # the points of SECTION drawn as lines along the walls: crest, inner face, foot and outer bulge
 PROFILE = curved(SECTION)  # the profile as printed: a smooth curve through the traced points, not a polygon
 RIBS = np.array([[[-0.068, 0.756], [0.18, 0.42]], [[-0.02, 0.388], [0.192, 0.308]], [[0.052, 0.072], [0.432, 0.052]], [[0.064, -0.104], [0.18, -0.184]]])  # the zigzag ribs inside it (Fig. 14f)
 WALL = 0.025  # the thickness of the printed walls of the profile, in metres
@@ -201,8 +200,8 @@ def surface(skeleton, form, lines):
             break
         into = max(shared, key=shared.get)
         owner = [into if o == small else o for o in owner]
-    # 7. smooth, not polygonal: every face split in four, the free edges of the deck smoothed into curves between the
-    # feet, so that the outline, the deck and the balustrades on it are curved, and only the joints are flat cuts
+    # 7. every face split in four, so that the deck is curved in section, and every free edge straight in plan between
+    # the corners of its block, as Fig. 7
     for _ in range(REFINE):
         mesh, owner, supports = refined(mesh, owner, supports)
     # 8. every joint a straight line between the two corners where it ends, in space, the faces around it following
@@ -240,7 +239,7 @@ def surface(skeleton, form, lines):
 
 def refined(mesh, owner, supports):
     """Every face split into quads at its centre and the middles of its edges, each owned by the block of its face;
-    then the free edges smoothed (Taubin, so they do not shrink) between the feet, which stay where they are."""
+    then every free edge made straight in plan between the corners of its block."""
     points = [np.array(mesh.vertex_coordinates(v)) for v in mesh.vertices()]
     index = {v: i for i, v in enumerate(mesh.vertices())}
     middle = {}
@@ -262,17 +261,31 @@ def refined(mesh, owner, supports):
             owners.append(o)
     supports = {index[v] for v in supports} | {k for pair, k in middle.items() if pair <= supports}
     fine = Mesh.from_vertices_and_faces([p.tolist() for p in points], faces)
-    # the feet stay where they are; the short edges that turn from a foot up along the leg are smoothed with the rest,
-    # so that the free edge, and the wall on it, runs on to the corner of the foot in one curve
+    # every free edge a straight line in plan between the corners of its block (Fig. 7): the corners are where the
+    # block along the edge changes and the corners of the feet, which stay where they are; the short edges that turn
+    # from a foot up along the leg are part of the straight edge of the last block, so the wall runs on to the foot
     fixed = {v for edge in foot_edges(fine, supports) for v in edge}
+    block_of = {}
+    for f, o in zip(fine.faces(), owners):
+        for u, v in fine.face_halfedges(f):
+            block_of[frozenset((u, v))] = o
     for loop in fine.vertices_on_boundaries():
         loop = loop[:-1] if loop[0] == loop[-1] else loop
-        for factor in [0.5, -0.53] * 12:
-            xyz = np.array([fine.vertex_coordinates(v) for v in loop])
-            moved = xyz + factor * (0.5 * (np.roll(xyz, 1, axis=0) + np.roll(xyz, -1, axis=0)) - xyz)
-            for v, p in zip(loop, moved):
+        count = len(loop)
+        along = [block_of[frozenset((loop[i], loop[(i + 1) % count]))] for i in range(count)]
+        corners = [i for i in range(count) if loop[i] in fixed or along[i] != along[i - 1]]
+        if len(corners) < 2:
+            continue
+        for a, b in zip(corners, corners[1:] + [corners[0] + count]):
+            run = [loop[k % count] for k in range(a, b + 1)]
+            xyz = np.array([fine.vertex_coordinates(v) for v in run])
+            t = np.concatenate([[0], np.cumsum(np.linalg.norm(np.diff(xyz, axis=0), axis=1))])
+            if t[-1] == 0:
+                continue
+            t /= t[-1]
+            for v, u, z in zip(run[1:-1], t[1:-1], xyz[1:-1, 2]):
                 if v not in fixed:
-                    fine.vertex_attributes(v, "xyz", p.tolist())
+                    fine.vertex_attributes(v, "xyz", [*((1 - u) * xyz[0][:2] + u * xyz[-1][:2]), z])
     return fine, owners, supports
 
 
@@ -433,11 +446,13 @@ def balustrade_blocks(mesh, chain, owner):
     walls = []
     for start, end in zip(cuts, cuts[1:]):  # every block flat at both ends, its walls lofted along the edge
         outer, inner = (rim[start : end + 1] for rim in rims)
-        walls.append(joined([shell(outer, inner)] + [loft(strip[start : end + 1]) for strip in walls2d]))
-    # the crest, the outermost and the lowest line of the profile drawn along the wall, as its outline
-    features = [4 * k for k in EDGES]
-    lines = [Line(a[i], b[i]) for a, b in zip(rims[0], rims[0][1:]) for i in features]
-    return walls, lines
+        wall = joined([shell(outer, inner)] + [loft(strip[start : end + 1]) for strip in walls2d])
+        rows, count = len(outer), len(outer[0])  # its outline: the rings of its two flat ends, nothing along it
+        rings = [((k * rows + r) * count, count) for k in (0, 1) for r in (0, rows - 1)]
+        rings += [(2 * rows * count + (j * rows + r) * 4, 4) for j in range(len(walls2d)) for r in (0, rows - 1)]
+        wall.attributes["outline"] = [(a + i, a + (i + 1) % n) for a, n in rings for i in range(n)]
+        walls.append(wall)
+    return walls
 
 def joint_sections(mesh, owner):
     """The print section of the deck drawn on every joint, as it is seen when the blocks are taken apart: the cells of
@@ -543,11 +558,10 @@ def joined(meshes):
 def materialise(skeleton, form, lines):
     """Deck and balustrade blocks of one thrust network."""
     mesh, owner, supports, scale = surface(skeleton, form, lines)
-    edges = [balustrade_blocks(mesh, chain, owner) for chain in free_edges(mesh, supports)]
+    walls = [block for chain in free_edges(mesh, supports) for block in balustrade_blocks(mesh, chain, owner)]
     return {
         "deck": deck_blocks(mesh, owner),
-        "balustrades": [block for walls, _ in edges for block in walls],
-        "lines": [line for _, lines in edges for line in lines],
+        "balustrades": walls,
         "surface": mesh,
         "sections": joint_sections(mesh, owner),
         "owners": sorted(set(owner), key=str),
@@ -585,10 +599,9 @@ def show(bridges, spacing=22.0, columns=3, view=None):
         for key, shade in (("deck", 70), ("balustrades", 45), ("floors", 85)):
             for block in parts.get(key, []):
                 group.add(block.transformed(move), facecolor=Color.grey().lightened(shade), show_lines=False)
-                for edge in block.edges():
-                    faces = block.edge_faces(edge)
-                    if None not in faces and abs(np.dot(block.face_normal(faces[0]), block.face_normal(faces[1]))) < 0.5:
-                        group.add(Line(*block.edge_coordinates(edge)).transformed(move), linecolor=Color.grey().darkened(50), linewidth=1)
+                creases = [edge for edge in block.edges() if None not in block.edge_faces(edge) and abs(np.dot(*[block.face_normal(f) for f in block.edge_faces(edge)])) < 0.5]
+                for edge in block.attributes.get("outline", creases):
+                    group.add(Line(*block.edge_coordinates(edge)).transformed(move), linecolor=Color.grey().darkened(50), linewidth=1)
         for half in parts.get("lines", []):
             group.add(half.transformed(move), linecolor=Color.grey().darkened(30), linewidth=1)
     rows = (len(bridges) + columns - 1) // columns
