@@ -29,7 +29,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 SHOW_RAMPS = globals().get("SHOW", True)
 SHOW = False
 source = open(os.path.join(HERE, "04_skeleton_topologies.py")).read()
-exec(source[: source.index("results = ")])  # the functions of step 4: split, ring, thrust_network
+exec(source[: source.index("results = ")])  # the functions of step 4: split, form_diagram, thrust_network
 source = open(os.path.join(HERE, "05_skeleton_bridges.py")).read()
 exec(source[source.index("DEPTH = ") : source.index("bridges = ")])  # the functions of step 5: materialise, show
 
@@ -54,6 +54,7 @@ DEPTH = 0.4  # the shell thickness of the stair, thicker than the 0.16 m deck of
 FLOORS = 3  # flights, one floor each
 GAP = 14.0  # between the faces of the two buildings
 WIDTH = 1.6  # walkways 3.2 m wide at the floors, about 2.4 m in the middle where the free edges sag
+SEGMENT = 1.5  # the flights cut into short segments
 DENSITY = 1  # a coarse form diagram: a few seconds a flight
 STIFF = 2000.0  # the free edges relaxed as very stiff cables, so the walkway keeps its width
 CROWN = 0.8  # the crown this much above the upper floor

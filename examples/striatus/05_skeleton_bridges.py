@@ -1,12 +1,13 @@
 """Step 5 of the Striatus bridge: the bridges of step 4 cut into deck and balustrade blocks, as Striatus.
 
-Each topology of step 4 becomes a bridge in the way Striatus was materialised (Bhooshan et al. 2022, Fig. 10):
+The uneven tree of step 4 becomes a bridge in the way Striatus was materialised (Bhooshan et al. 2022, Fig. 10):
 
 1. Deck blocks are the subdivision zones of the skeleton (Fig. 7b, Fig. 8b). Every bridge is first scaled down evenly
-   until its widest foot is 3 m across. compas_skeleton cuts every line into segments of about 1.5 m and builds two
-   coarse quads per segment, one on either side of its spine; the pattern subdivides them. Every block is one zone:
-   the faces of the pattern that come from the two coarse quads of one segment, so a block spans the walkway, its
-   joints are the edges of the coarse mesh and three blocks meet at a node of three lines in a Y. Every joint is made
+   until its widest foot is 3 m across. compas_skeleton cuts every line into segments about one walkway wide (2.6 m) and
+   builds two coarse quads per segment, one on either side of its spine; the pattern subdivides them. Every block is one zone:
+   the faces of the pattern that come from the two coarse quads of one segment, so a block spans the walkway and is
+   about as long as it is wide, its joints are the edges of the coarse mesh, and the three blocks around a node of
+   three lines are pentagons meeting in a Y at the node, as on Striatus. Every joint is made
    straight in the plan between the two corners where it ends, the faces inside the block evened out after it, and
    the blocks are thickened by 0.16 m along the normals, every joint one plane shared by its two blocks (Fig. 16), so
    the blocks meet on flat faces and can be assembled.
@@ -388,6 +389,7 @@ def show(bridges, spacing=22.0, columns=3, view=None):
     viewer = Viewer()
     viewer.config.renderer.show_grid = False
     viewer.renderer.view = "ortho"
+    columns = min(columns, len(bridges))
     for k, (name, parts) in enumerate(bridges.items()):
         move = Translation.from_vector([spacing * (k % columns), -spacing * (k // columns), 0])
         group = viewer.scene.add_group(name=name)
@@ -402,7 +404,7 @@ def show(bridges, spacing=22.0, columns=3, view=None):
             group.add(tie.transformed(move), linecolor=Color.black(), linewidth=2)
     rows = (len(bridges) + columns - 1) // columns
     middle = [spacing * (columns - 1) / 2, -spacing * (rows - 1) / 2, 0]
-    half = 0.52 * spacing * min(columns, len(bridges))  # half the width in view
+    half = 0.52 * spacing * columns  # half the width in view
     target, position = view or ([middle[0], middle[1] + 0.1 * spacing, 0], [middle[0], middle[1] + 0.1 * spacing - 0.8 * half, 0.6 * half])
     viewer.renderer.camera.target = target
     viewer.renderer.camera.position = position
@@ -413,6 +415,6 @@ bridges = {name: materialise(skeleton, form, graphs[name]) for name, (skeleton, 
 for name, parts in bridges.items():
     print(f"5. {name}: {len(parts['deck'])} deck blocks, {len(parts['balustrades'])} balustrade blocks")
 
-# viewer: the nine bridges on the grid of step 4
+# viewer: the bridge
 if SHOW_BRIDGES:
     show(bridges)

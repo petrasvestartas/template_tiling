@@ -2,22 +2,14 @@
 
 Step 3 turned the spine graph of Striatus into a form diagram with compas_skeleton and found its thrust network with
 TNA. The same few lines of code take any graph of lines in plan: every leaf of the graph becomes a foot on the ground,
-every node with three or more lines a branch, and every closed loop of lines an opening. Nine graphs here, the last three open and uneven, each line
-cut into segments of about 1.5 m so the quads are even, the walkway 2.6 m wide, two creased subdivisions, supports on
-the end edges, the free edges relaxed as cables, stiff, the faces pulling harder near the nodes, so the edges run
-straight along the walkways and turn tightly at a node (no wide fans), horizontal equilibrium
-with the dual force diagram and vertical equilibrium for a 2.2 m rise. Self-weight only. A leaf may carry a height
-as its z: its foot is then a support at that height (step 6).
-
-- Y: three arms, one branch.
-- X: four arms, one branch.
-- star: six arms, one branch.
-- H: two branches, four arms.
-- ring 3: a triangle of lines around an opening, three legs.
-- ring 4: a square of lines around an opening, four legs.
-- tree: an uneven Y whose two arms fork again, one soon and one late, three branches and five feet.
-- comb: a crooked walkway with two slanted legs off it at uneven places, two branches and four feet.
-- chain: three uneven branches in a crooked row, legs on alternate sides, five feet.
+every node with three or more lines a branch, and every closed loop of lines an opening. The graph here is open and
+uneven, unlike any of the symmetric ones: a forked Y whose two arms fork again, one soon and one late, three branches
+and five feet, as Striatus has, but none of its arms alike. Every line is cut into segments about one walkway wide
+(2.6 m), which become the deck blocks of step 5 (Bhooshan et al. 2022, Fig. 7b, Fig. 8b), two creased subdivisions,
+supports on the end edges, the free edges relaxed as cables, stiff, the faces pulling harder near the nodes, so the
+edges run straight along the walkways and turn tightly at a node (no wide fans), horizontal equilibrium with the dual
+force diagram and vertical equilibrium for a 2.2 m rise. Self-weight only. A leaf may carry a height as its z: its foot
+is then a support at that height (step 6).
 
     pip install compas compas_tna compas_skeleton compas_viewer
     python 04_skeleton_topologies.py
@@ -42,12 +34,6 @@ def polar(radius, angle):
     return [radius * math.cos(math.radians(angle)), radius * math.sin(math.radians(angle)), 0]
 
 
-def ring(corners, legs):
-    """A closed loop of lines through the corners, and a leg from every corner outward, `legs` times as far out."""
-    loop = [Line(corners[i], corners[(i + 1) % len(corners)]) for i in range(len(corners))]
-    return loop + [Line(p, [legs * p[0], legs * p[1], 0]) for p in corners]
-
-
 def tree():
     """An uneven forked Y: a long trunk, a short arm that forks at once and a long arm that forks late and wide."""
     lines = [Line(centre, polar(5.5, 100))]
@@ -68,15 +54,7 @@ def grow(lines, factor):
 # 1. the spine graphs, in metres
 centre = [0, 0, 0]
 graphs = {
-    "Y": [Line(centre, polar(r, a)) for r, a in ((7.5, 95), (6.0, 200), (8.0, 320))],
-    "X": [Line(centre, polar(r, a)) for r, a in ((7.0, 35), (6.0, 120), (8.0, 200), (6.5, 300))],
-    "star": [Line(centre, polar(r, a)) for r, a in ((7.5, 0), (6.0, 50), (7.0, 115), (8.0, 170), (6.5, 235), (7.5, 290))],
-    "H": [Line([-3.5, -0.5, 0], [3, 0.5, 0]), Line([-3.5, -0.5, 0], [-8, 3.5, 0]), Line([-3.5, -0.5, 0], [-6.5, -6, 0]), Line([3, 0.5, 0], [6, 6, 0]), Line([3, 0.5, 0], [8.5, -3.5, 0])],
-    "ring 3": ring([[0.5, 4.5, 0], [-4.5, -2.5, 0], [3.5, -2, 0]], 2.0),
-    "ring 4": ring([[-4, -3.5, 0], [4.5, -2.5, 0], [3, 4, 0], [-3, 3, 0]], 1.9),
     "tree": grow(tree(), 1.4),
-    "comb": grow([Line([-6, 1, 0], [-2.5, 0, 0]), Line([-2.5, 0, 0], [2, 0, 0]), Line([2, 0, 0], [5.5, 2.5, 0]), Line([-2.5, 0, 0], [-4, -4.5, 0]), Line([2, 0, 0], [3.5, -5.5, 0])], 1.4),
-    "chain": grow([Line([-5, 1, 0], [0, -0.5, 0]), Line([0, -0.5, 0], [4.5, 1.5, 0]), Line([-5, 1, 0], [-8, 4, 0]), Line([-5, 1, 0], [-7, -3.5, 0]), Line([0, -0.5, 0], [1, -5.5, 0]), Line([4.5, 1.5, 0], [7.5, 4, 0]), Line([4.5, 1.5, 0], [6.5, -2.5, 0])], 1.3),
 }
 
 
@@ -93,6 +71,7 @@ def split(lines, length=1.5):
 WIDTH = 1.3  # half the width of the walkway, in metres, before the bridge is scaled: wide, as on Striatus
 PULL = 25.0  # how much harder the faces pull at a node of three or more lines than along a walkway
 STIFF = 80.0  # the force density of the free edges, against 1 inside
+SEGMENT = 2.6  # every line cut into segments about one walkway wide: one deck block each, as long as it is wide (Fig. 8b)
 DENSITY = 2  # subdivisions of the skeleton's quads: the resolution of the form diagram
 
 
@@ -141,7 +120,7 @@ def form_diagram(lines):
     the lines. The height of every foot is the z of its leaf of the graph (0 on the ground). Returns the skeleton and
     the form diagram."""
     plan = [Line([*line.start[:2], 0], [*line.end[:2], 0]) for line in lines]
-    skeleton = Skeleton(split(plan))
+    skeleton = Skeleton(split(plan, SEGMENT))
     skeleton.node_width = WIDTH
     skeleton.leaf_angle = 0
     skeleton.density = DENSITY
@@ -195,8 +174,7 @@ for name, (skeleton, form, force, scale) in results.items():
     edges = list(form.edges_where(_is_edge=True))
     print(f"4. {name}: {len(graphs[name])} lines, {skeleton.pattern.number_of_faces()} quads, {len(list(form.vertices_where(is_support=True)))} supports, largest angle {max(form.edges_attribute('_a', keys=edges)):.2f} deg, force scale {scale:.2f}")
 
-# viewer: the nine thrust networks on a grid, each above its spine graph, every edge coloured by its horizontal force
-# on one ramp for all nine
+# viewer: the thrust network above its spine graph, every edge coloured by its horizontal force
 if SHOW:
     from compas_viewer import Viewer
 
@@ -214,16 +192,16 @@ if SHOW:
     viewer = Viewer()
     viewer.config.renderer.show_grid = False
     viewer.renderer.view = "ortho"  # orthographic: the camera distance is half the width in view
-    spacing, floor = 22.0, -1.0
+    spacing, floor, columns = 22.0, -1.0, min(3, len(results))
     for k, (name, (skeleton, form, force, scale)) in enumerate(results.items()):
-        move = Translation.from_vector([spacing * (k % 3), -spacing * (k // 3), 0])
+        move = Translation.from_vector([spacing * (k % columns), -spacing * (k // columns), 0])
         group = viewer.scene.add_group(name=name)
         for line in graphs[name]:
             group.add(Line([*line.start[:2], floor], [*line.end[:2], floor]).transformed(move), linecolor=Color.black(), linewidth=3)
         for edge, h in zip(form.edges_where(_is_edge=True), forces[name]):
             group.add(Line(*form.edge_coordinates(edge)).transformed(move), linecolor=ramp((h - low) / (high - low)), linewidth=2)
-    rows = (len(results) + 2) // 3
-    middle, half = [spacing, -spacing * (rows - 1) / 2 + 0.1 * spacing, 0], 1.56 * spacing
+    rows = (len(results) + columns - 1) // columns
+    middle, half = [spacing * (columns - 1) / 2, -spacing * (rows - 1) / 2 + 0.1 * spacing, 0], 0.52 * spacing * columns
     viewer.renderer.camera.target = middle
     viewer.renderer.camera.position = [middle[0], middle[1] - 0.8 * half, 0.6 * half]
     viewer.show()
