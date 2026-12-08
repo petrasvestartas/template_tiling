@@ -8,7 +8,7 @@ and five feet, as Striatus has, but none of its arms alike. Every line is cut in
 (2.6 m), which become the deck blocks of step 5 (Bhooshan et al. 2022, Fig. 7b, Fig. 8b), two creased subdivisions,
 supports on the end edges, the free edges relaxed as cables, stiff, the faces pulling harder near the nodes, so the
 edges run straight along the walkways and turn tightly at a node (no wide fans), horizontal equilibrium with the dual
-force diagram and vertical equilibrium for a 2.2 m rise. Self-weight only. A leaf may carry a height as its z: its foot
+force diagram and vertical equilibrium for a ZMAX rise. Self-weight only. A leaf may carry a height as its z: its foot
 is then a support at that height (step 6).
 
     pip install compas compas_tna compas_skeleton compas_viewer
@@ -72,6 +72,7 @@ WIDTH = 1.3  # half the width of the walkway, in metres, before the bridge is sc
 PULL = 25.0  # how much harder the faces pull at a node of three or more lines than along a walkway
 STIFF = 80.0  # the force density of the free edges, against 1 inside
 SEGMENT = 2.6  # every line cut into segments about one walkway wide: one deck block each, as long as it is wide (Fig. 8b)
+ZMAX = 3.5  # the height of the crown: a high, strongly curved arch, as Striatus
 DENSITY = 2  # subdivisions of the skeleton's quads: the resolution of the form diagram
 
 
@@ -138,7 +139,7 @@ def form_diagram(lines):
     return skeleton, form
 
 
-def thrust_network(lines, zmax=2.2):
+def thrust_network(lines, zmax=None):
     """compas_skeleton pattern of the graph, then TNA as in step 3. Returns the skeleton, form, force and scale. The
     height of every foot is the z of its leaf of the graph (0 on the ground), and `zmax` the height of the crown. Where
     the pull at the nodes is too strong, for horizontal equilibrium (more than 5 degrees off) or for a walkway at least
@@ -165,7 +166,7 @@ def thrust_network(lines, zmax=2.2):
             continue
         if max(form.edges_attribute("_a", keys=list(form.edges_where(_is_edge=True)))) < 5 and narrowest(form, plan) > walk:
             break
-    form, scale = vertical_from_zmax(form, zmax, density=15.0, kmax=300)
+    form, scale = vertical_from_zmax(form, zmax or ZMAX, density=15.0, kmax=300)
     return skeleton, form, force, scale
 
 

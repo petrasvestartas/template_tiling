@@ -25,9 +25,6 @@ The uneven tree of step 4 becomes a bridge in the way Striatus was materialised 
 4. Print sections: the deck blocks are hollow, a top and a bottom skin with six cells between V-shaped webs across
    the walkway, three in each half of the block, traced from the print paths (Bhooshan et al. 2022, Fig. 13f). Shown
    on every joint of the deck blocks taken apart beside the bridge.
-5. Steps (Dell'Endice et al. 2023, Fig. 2): wooden steps on the deck, the top of the deck sliced by horizontal planes
-   0.16 m apart, every slice a flat tread and every contour a plumb riser, so the walkways climb in steps and level out
-   at the crown.
 
     pip install compas compas_tna compas_skeleton compas_viewer
     python 05_skeleton_bridges.py
@@ -60,12 +57,8 @@ SMALL = 0.4  # the area of a block too small to stand on its own, in square metr
 # are printed apart and meet on the spine. Every cell as (u, v): u across the block, 0 at one side and 1 at the other,
 # v down through its depth, 0 at the top and 1 at the bottom.
 CELLS = [[(a, 0.23), (b, 0.23), (b - 0.2 * (b - a), 0.75), (a + 0.2 * (b - a), 0.75)] for a, b in ((0.054, 0.173), (0.205, 0.333), (0.361, 0.477), (0.523, 0.639), (0.667, 0.795), (0.827, 0.946))]
-RISE = 0.16  # the height of a step: one tread every time the deck climbs this far
-TREAD = 0.05  # the thickness of a wooden tread
-RUN = 0.9  # the longest tread: where the deck is flatter the steps stop and the printed deck is walked on
-PAD = 0.12  # the concrete slab under every foot, as much as shows above the grass on Striatus
-MARGIN = 0.2  # how far the slab reaches beyond the deck and the shoes
-LANDING = 0.4  # how far it reaches in front of the foot, as a landing before the first step
+PAD = 0.12  # the concrete footings, as much as shows above the grass on Striatus
+MARGIN = 0.1  # how far a footing reaches beyond what it carries
 
 
 def surface(skeleton, form, lines):
@@ -360,56 +353,6 @@ def balustrade_blocks(mesh, chain, owner):
     return walls, shoes
 
 
-def steps(mesh, feet):
-    """The wooden steps, as built on Striatus: straight treads across the walkway, one RISE above the last, from every
-    foot up the leg until the deck flattens out (a run over RUN); the printed deck stays bare above and shows under
-    the open risers. Every tread a board TREAD thick, as wide as the walkway between the balustrades."""
-    from matplotlib.path import Path
-    from scipy.interpolate import LinearNDInterpolator
-
-    top = np.array([np.array(mesh.vertex_coordinates(v)) + 0.5 * DEPTH * np.array(mesh.vertex_normal(v)) for v in mesh.vertices()])
-    height = LinearNDInterpolator(top[:, :2], top[:, 2])
-    xyz = np.array(mesh.vertices_attributes("xyz"))
-    key = {v: i for i, v in enumerate(mesh.vertices())}
-    loops = [Path(xyz[[key[v] for v in loop], :2]) for loop in mesh.vertices_on_boundaries()]
-
-    def inside(p):  # even-odd over the boundaries: in the deck, not in an opening
-        return sum(loop.contains_point(p) for loop in loops) % 2 == 1
-
-    def across(p, w):  # the walkway through p, square to the leg: how far it reaches to either free edge
-        reach = []
-        for sign in (1, -1):
-            t = 0.0
-            while t < LEG and inside(p + (t + 0.02) * sign * w):
-                t += 0.02
-            reach.append(t - 0.03)
-        return reach
-
-    boards = []
-    for foot, inward in feet:
-        u = inward / np.linalg.norm(inward)
-        w = np.array([-u[1], u[0]])
-        reach = 0.6 * np.linalg.norm(inward)
-        s = np.arange(0.25, reach, 0.01)  # from just inside the end of the deck
-        z = np.array([height(*(foot + t * u)) for t in s], dtype=float).ravel()
-        if np.isnan(z[0]):
-            continue
-        level, start = z[0], s[0]
-        first = across(foot + start * u, w)
-        for t, h in zip(s, z):
-            if np.isnan(h) or h < level - 0.01:
-                break
-            if h >= level + RISE:  # the deck has climbed one step: a tread from start to t, at the new level
-                a, b = across(foot + start * u, w), across(foot + t * u, w)
-                if t - start > RUN or max(b[0] / first[0], b[1] / first[1]) > 1.5:  # flat, or the leg opens into a node
-                    break
-                level += RISE
-                corners = [foot + start * u + a[0] * w, foot + t * u + b[0] * w, foot + t * u - b[1] * w, foot + start * u - a[1] * w]
-                boards.append(loft([[[*c, level - TREAD] for c in corners], [[*c, level] for c in corners]]))
-                start = t
-    return boards
-
-
 def joint_sections(mesh, owner):
     """The print section of the deck drawn on every joint, as it is seen when the blocks are taken apart: the cells of
     CELLS between the top and the bottom of the joint, and the line where the left and the right half meet. A joint
@@ -488,26 +431,30 @@ def halves(mesh, lines, scale):
 
 
 def plates(mesh, supports, shoes, feet):
-    """The foundation under every foot, as built on Striatus: one thin concrete slab on the ground, square to the leg,
-    under the end of the deck and its two steel shoes, PAD thick, MARGIN wider all round and a landing LANDING deep in
-    front of the first step. The steel base plate lies under the deck, out of sight, and is left out."""
+    """The foundations, only where Striatus has them: a footing under the end of every leg, along the end edge of the
+    deck, and one under every steel shoe at the end of a balustrade; each PAD thick, MARGIN wider than what it carries,
+    square to the leg."""
     points = np.array(mesh.vertices_attributes("xyz"))
-    ends = [p for shoe in shoes for p in np.array(shoe.vertices_attributes("xyz"))]
     result = []
-    for foot, inward in feet:
-        near = [points[v] for v in supports if np.linalg.norm(points[v][:2] - foot) < LEG]
-        if not near:
-            continue
-        ground = min(q[2] for q in near) - 0.5 * DEPTH
-        near += [p for p in ends if np.linalg.norm(p[:2] - foot) < LEG and p[2] < ground + 0.05]
-        u = inward / np.linalg.norm(inward)
+
+    def footing(xy, foot, u, ground):  # the smallest rectangle square to the leg around the points, MARGIN wider
         w = np.array([-u[1], u[0]])
-        xy = np.array([q[:2] - foot for q in near])
-        a, b = xy @ u, xy @ w
-        lo = np.array([a.min() - LANDING, b.min() - MARGIN])
-        hi = np.array([a.max() + MARGIN, b.max() + MARGIN])
-        corners = [foot + x * u + y * w for x, y in ((lo[0], lo[1]), (hi[0], lo[1]), (hi[0], hi[1]), (lo[0], hi[1]))]
-        result.append(loft([[[*c, ground - PAD] for c in corners], [[*c, ground] for c in corners]]))
+        a, b = (xy - foot) @ u, (xy - foot) @ w
+        corners = [foot + x * u + y * w for x, y in ((a.min() - MARGIN, b.min() - MARGIN), (a.max() + MARGIN, b.min() - MARGIN), (a.max() + MARGIN, b.max() + MARGIN), (a.min() - MARGIN, b.max() + MARGIN))]
+        return loft([[[*c, ground - PAD] for c in corners], [[*c, ground] for c in corners]])
+
+    for foot, inward in feet:
+        near = np.array([points[v] for v in supports if np.linalg.norm(points[v][:2] - foot) < LEG])
+        if not len(near):
+            continue
+        u = inward / np.linalg.norm(inward)
+        ground = near[:, 2].min() - 0.5 * DEPTH
+        result.append(footing(near[:, :2], foot, u, ground))  # under the end of the deck
+        for shoe in shoes:
+            q = np.array(shoe.vertices_attributes("xyz"))
+            low = q[q[:, 2] < ground + 0.05]
+            if len(low) and np.linalg.norm(low[:, :2].mean(0) - foot) < LEG:
+                result.append(footing(low[:, :2], foot, u, ground))  # under the steel shoe
     return result
 
 
@@ -545,7 +492,6 @@ def materialise(skeleton, form, lines):
             if sum(np.allclose(p[:2], e[:2]) for e in ends) == 1:
                 feet.append((scale * np.array(p[:2]), scale * (np.array(q[:2]) - np.array(p[:2]))))
     return {
-        "steps": steps(mesh, feet),
         "plates": plates(mesh, supports, shoes, feet),
         "deck": deck_blocks(mesh, owner),
         "balustrades": [block for walls, _ in edges for block in walls],
@@ -561,7 +507,7 @@ def materialise(skeleton, form, lines):
 
 def exploded(parts, by=1.0):
     """The deck blocks of a bridge taken apart: every block moved away from the middle of the bridge in plan, by `by`
-    metres for a block 2 m out, its print section on its joints, without balustrades, steps and ties."""
+    metres for a block 2 m out, its print section on its joints, without balustrades and ties."""
     middle = np.mean([np.mean(block.vertices_attributes("xyz"), axis=0) for block in parts["deck"]], axis=0)
     deck, lines = [], []
     for block, name in zip(parts["deck"], parts["owners"]):
@@ -586,7 +532,7 @@ def show(bridges, spacing=22.0, columns=3, view=None):
     for k, (name, parts) in enumerate(bridges.items()):
         move = Translation.from_vector([spacing * (k % columns), -spacing * (k // columns), 0])
         group = viewer.scene.add_group(name=name)
-        for key, shade in (("deck", 70), ("steps", 30), ("balustrades", 45), ("shoes", 50), ("plates", 75), ("floors", 85)):
+        for key, shade in (("deck", 70), ("balustrades", 45), ("shoes", 50), ("plates", 75), ("floors", 85)):
             for block in parts.get(key, []):
                 group.add(block.transformed(move), facecolor=Color.grey().lightened(shade), show_lines=False)
                 for edge in block.edges():
