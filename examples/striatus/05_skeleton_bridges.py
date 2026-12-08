@@ -22,7 +22,10 @@ The uneven tree of step 4 becomes a bridge in the way Striatus was materialised 
    carries the curve of the arch on down to the ground, every foot stands on a flat steel base plate under the end of
    the deck and both shoes, on a concrete pad 0.17 m thick (as Striatus_Foundations), and tension ties on the ground along the lines of the graph from foot to foot take the
    outward thrust of the feet.
-4. Steps (Dell'Endice et al. 2023, Fig. 2): wooden steps on the deck, the top of the deck sliced by horizontal planes
+4. Print sections: the deck blocks are hollow, a top and a bottom skin with six cells between V-shaped webs across
+   the walkway, three in each half of the block, traced from the print paths (Bhooshan et al. 2022, Fig. 13f). Shown
+   on every joint of the deck blocks taken apart beside the bridge.
+5. Steps (Dell'Endice et al. 2023, Fig. 2): wooden steps on the deck, the top of the deck sliced by horizontal planes
    0.16 m apart, every slice a flat tread and every contour a plumb riser, so the walkways climb in steps and level out
    at the crown.
 
@@ -52,6 +55,11 @@ RIBS = np.array([[[-0.068, 0.756], [0.18, 0.42]], [[-0.02, 0.388], [0.192, 0.308
 WALL = 0.025  # the thickness of the printed walls of the profile, in metres
 LEG = 3.0  # the widest a foot may be, in metres; a wider bridge is scaled down
 SMALL = 0.4  # the area of a block too small to stand on its own, in square metres
+# The printed section of a deck block across the walkway, traced from Bhooshan et al. 2022, Fig. 13f: a top and a
+# bottom skin and six cells between V-shaped webs, three in the left and three in the right half of the block, which
+# are printed apart and meet on the spine. Every cell as (u, v): u across the block, 0 at one side and 1 at the other,
+# v down through its depth, 0 at the top and 1 at the bottom.
+CELLS = [[(a, 0.23), (b, 0.23), (b - 0.2 * (b - a), 0.75), (a + 0.2 * (b - a), 0.75)] for a, b in ((0.054, 0.173), (0.205, 0.333), (0.361, 0.477), (0.523, 0.639), (0.667, 0.795), (0.827, 0.946))]
 RISE = 0.16  # the height of a step: the wooden steps are the deck sliced by horizontal planes this far apart
 PLATE = 0.04  # the thickness of the steel base plate under every foot, in metres
 PAD = 0.17  # the concrete pad under the base plate, 0.3 m wider all round (Striatus_Foundations.3dm)
@@ -400,6 +408,64 @@ def steps(mesh):
     return Mesh.from_vertices_and_faces(vertices, polygons)
 
 
+def joint_sections(mesh, owner):
+    """The print section of the deck drawn on every joint, as it is seen when the blocks are taken apart: the cells of
+    CELLS between the top and the bottom of the joint, and the line where the left and the right half meet. A joint
+    across the whole walkway carries the whole section, a joint from a node out to the edge (a spoke of the Y) one
+    half, its spine end at the node. Returns {block: [polylines]} for the two blocks of every joint."""
+    points = np.array(mesh.vertices_attributes("xyz"))
+    normals = np.array([mesh.vertex_normal(v) for v in mesh.vertices()])
+    block_of = dict(zip(mesh.faces(), owner))
+    spokes = {}
+    pairs = {}
+    for u, v in mesh.edges():
+        f, g = mesh.edge_faces((u, v))
+        if f is not None and g is not None and block_of[f] != block_of[g]:
+            spokes.setdefault(u, []).append(v)
+            spokes.setdefault(v, []).append(u)
+            pairs[frozenset((u, v))] = (block_of[f], block_of[g])
+    ends = {v for v, around in spokes.items() if len(around) != 2 or mesh.is_vertex_on_boundary(v)}
+    result, done = {}, set()
+    for start in ends:
+        for step in spokes[start]:
+            if frozenset((start, step)) in done:
+                continue
+            chain = [start, step]
+            done.add(frozenset((start, step)))
+            while chain[-1] not in ends:
+                onward = next(w for w in spokes[chain[-1]] if w != chain[-2])
+                done.add(frozenset((chain[-1], onward)))
+                chain.append(onward)
+            first, last = mesh.is_vertex_on_boundary(chain[0]), mesh.is_vertex_on_boundary(chain[-1])
+            if not (first or last):
+                continue
+            if not last:  # the spine end of a spoke last
+                chain = chain[::-1]
+            top = points[chain] + 0.5 * DEPTH * normals[chain]
+            bottom = points[chain] - 0.5 * DEPTH * normals[chain]
+            t = np.concatenate([[0], np.cumsum(np.linalg.norm(np.diff(points[chain], axis=0), axis=1))])
+            t /= t[-1]
+            span = (0.0, 1.0) if first and mesh.is_vertex_on_boundary(chain[-1]) else (0.5, 1.0)
+
+            def at(u, v):  # a point of the section on the joint
+                x = (u - span[0]) / (span[1] - span[0])
+                if not 0 <= x <= 1:
+                    return None
+                p, q = np.array([np.interp(x, t, top[:, i]) for i in range(3)]), np.array([np.interp(x, t, bottom[:, i]) for i in range(3)])
+                return p + v * (q - p)
+
+            lines = []
+            for cell in CELLS + [[(0.5, 0.0), (0.5, 1.0)]]:
+                ring = [at(u, v) for u, v in cell]
+                if any(p is None for p in ring):
+                    continue
+                ring = ring + ring[:1] if len(ring) > 2 else ring
+                lines += [Line(a, b) for a, b in zip(ring, ring[1:])]
+            for block in pairs[frozenset(chain[:2])]:
+                result.setdefault(block, []).extend(lines)
+    return result
+
+
 def halves(mesh, lines, scale):
     """The spine on the top of the deck: the internal interface of every deck block, which is printed in a left and a
     right half (Bhooshan et al. 2022, Fig. 5b). Short lines along every line of the graph, at the height of the deck."""
@@ -485,8 +551,24 @@ def materialise(skeleton, form, lines):
         "ties": [Line([scale * x for x in line.start[:2]] + [0.0], [scale * x for x in line.end[:2]] + [0.0]) for line in lines],
         "surface": mesh,
         "halves": halves(mesh, lines, scale),
+        "sections": joint_sections(mesh, owner),
+        "owners": sorted(set(owner), key=str),
         "spine": [Line([scale * x for x in line.start[:2]] + [0.0], [scale * x for x in line.end[:2]] + [0.0]) for line in lines],
     }
+
+
+def exploded(parts, by=1.0):
+    """The deck blocks of a bridge taken apart: every block moved away from the middle of the bridge in plan, by `by`
+    metres for a block 2 m out, its print section on its joints, without balustrades, steps and ties."""
+    middle = np.mean([np.mean(block.vertices_attributes("xyz"), axis=0) for block in parts["deck"]], axis=0)
+    deck, lines = [], []
+    for block, name in zip(parts["deck"], parts["owners"]):
+        away = np.mean(block.vertices_attributes("xyz"), axis=0) - middle
+        away[2] = 0.0
+        move = Translation.from_vector((by * away / 2.0).tolist())
+        deck.append(block.transformed(move))
+        lines += [line.transformed(move) for line in parts["sections"].get(name, [])]
+    return {"deck": deck, "halves": lines, "ties": []}
 
 
 def show(bridges, spacing=22.0, columns=3, view=None):
@@ -526,6 +608,6 @@ bridges = {name: materialise(skeleton, form, graphs[name]) for name, (skeleton, 
 for name, parts in bridges.items():
     print(f"5. {name}: {len(parts['deck'])} deck blocks, {len(parts['balustrades'])} balustrade blocks")
 
-# viewer: the bridge
+# viewer: the bridge, and its deck blocks taken apart with the print section on their joints
 if SHOW_BRIDGES:
-    show(bridges)
+    show({**bridges, **{f"{name}, exploded": exploded(parts) for name, parts in bridges.items()}}, spacing=26.0)
