@@ -18,10 +18,11 @@ The uneven tree of step 4 becomes a bridge in the way Striatus was materialised 
    a ledge under the deck, its walls 25 mm thick with zigzag ribs inside. They are cut on the deck joints along the
    edge, so every wall block matches one deck block of the tiling, and every block is lofted through its sections,
    flat at both ends.
-3. Straight outlines, curved sections: the pattern is split in four once more so the deck is curved in section, every
-   free edge is a straight line in plan between the corners of its block (Fig. 7), and the profile of the balustrade
-   keeps the sharp corners of the traced print path, so the blocks are flat only where they are cut, on their joints. The
-   bridges stand on their printed blocks alone: the steel feet, foundations and ties of Striatus are left out.
+3. Smooth arches: the pattern is split in four once more, and every free edge is one smooth curve from foot to foot
+   that runs on down to the corners of its feet with the curvature of the arch, so the balustrade, the sharp-cornered
+   profile of the print path, is swept smoothly along the whole arch; the blocks are flat only where they are cut, on
+   their joints. The bridges stand on their printed blocks alone: the steel feet, foundations and ties of Striatus
+   are left out.
 4. Print sections: the deck blocks are hollow, a top and a bottom skin with six cells between V-shaped webs across
    the walkway, three in each half of the block, traced from the print paths (Bhooshan et al. 2022, Fig. 13f). Shown
    on every joint of the deck blocks taken apart beside the bridge.
@@ -54,6 +55,7 @@ CORNERS = [i for i in range(len(SECTION)) if np.degrees(np.arccos(np.clip((SECTI
 RIBS = np.array([[[-0.068, 0.756], [0.18, 0.42]], [[-0.02, 0.388], [0.192, 0.308]], [[0.052, 0.072], [0.432, 0.052]], [[0.064, -0.104], [0.18, -0.184]]])  # the zigzag ribs inside it (Fig. 14f)
 WALL = 0.025  # the thickness of the printed walls of the profile, in metres
 LEG = 3.0  # the widest a foot may be, in metres; a wider bridge is scaled down
+SMOOTH = 0.8  # the free edges are smoothed over about this length, in metres
 REFINE = 1  # every face of the pattern split in four once more, so that the blocks are smooth
 SMALL = 0.4  # the area of a block too small to stand on its own, in square metres
 # The printed section of a deck block across the walkway, traced from Bhooshan et al. 2022, Fig. 13f: a top and a
@@ -181,8 +183,8 @@ def surface(skeleton, form, lines):
             break
         into = max(shared, key=shared.get)
         owner = [into if o == small else o for o in owner]
-    # 7. every face split in four, so that the deck is curved in section, and every free edge straight in plan between
-    # the corners of its block, as Fig. 7
+    # 7. every face split in four, so that the deck is curved in section, and every free edge one smooth curve from
+    # foot to foot
     for _ in range(REFINE):
         mesh, owner, supports = refined(mesh, owner, supports)
     # 8. every joint a straight line between the two corners where it ends, in space, the faces around it following
@@ -220,7 +222,7 @@ def surface(skeleton, form, lines):
 
 def refined(mesh, owner, supports):
     """Every face split into quads at its centre and the middles of its edges, each owned by the block of its face;
-    then every free edge made straight in plan between the corners of its block."""
+    then every free edge made one smooth curve from foot to foot."""
     points = [np.array(mesh.vertex_coordinates(v)) for v in mesh.vertices()]
     index = {v: i for i, v in enumerate(mesh.vertices())}
     middle = {}
@@ -242,31 +244,82 @@ def refined(mesh, owner, supports):
             owners.append(o)
     supports = {index[v] for v in supports} | {k for pair, k in middle.items() if pair <= supports}
     fine = Mesh.from_vertices_and_faces([p.tolist() for p in points], faces)
-    # every free edge a straight line in plan between the corners of its block (Fig. 7): the corners are where the
-    # block along the edge changes and the corners of the feet, which stay where they are; the short edges that turn
-    # from a foot up along the leg are part of the straight edge of the last block, so the wall runs on to the foot
-    fixed = {v for edge in foot_edges(fine, supports) for v in edge}
-    block_of = {}
-    for f, o in zip(fine.faces(), owners):
-        for u, v in fine.face_halfedges(f):
-            block_of[frozenset((u, v))] = o
+    # every free edge one smooth curve from foot to foot, so that the balustrade on it is swept smoothly along the whole
+    # arch: the edge is smoothed with a Gaussian of SMOOTH m along its length, only the straight line of every foot
+    # held, so the kinks at the corners of the blocks are gone and the edge runs on down to the corner of its foot
+    # with the curvature of the arch, without turning flat along the ground
+    on_ground = foot_edges(fine, supports)
+    fixed = {v for edge in on_ground for v in edge}
+    # the corners of every foot moved along its line to where the side edges of the leg, run on straight, meet it,
+    # and the short edges on the ground between put on that run, so the edge does not turn into the corner
     for loop in fine.vertices_on_boundaries():
         loop = loop[:-1] if loop[0] == loop[-1] else loop
         count = len(loop)
-        along = [block_of[frozenset((loop[i], loop[(i + 1) % count]))] for i in range(count)]
-        corners = [i for i in range(count) if loop[i] in fixed or along[i] != along[i - 1]]
-        if len(corners) < 2:
-            continue
-        for a, b in zip(corners, corners[1:] + [corners[0] + count]):
-            run = [loop[k % count] for k in range(a, b + 1)]
-            xyz = np.array([fine.vertex_coordinates(v) for v in run])
-            t = np.concatenate([[0], np.cumsum(np.linalg.norm(np.diff(xyz, axis=0), axis=1))])
-            if t[-1] == 0:
+        foot = [frozenset((loop[i], loop[(i + 1) % count])) in on_ground for i in range(count)]
+        for i in range(count):
+            if not foot[i] or foot[i - 1]:
                 continue
-            t /= t[-1]
-            for v, u, z in zip(run[1:-1], t[1:-1], xyz[1:-1, 2]):
-                if v not in fixed:
-                    fine.vertex_attributes(v, "xyz", [*((1 - u) * xyz[0][:2] + u * xyz[-1][:2]), z])
+            line = [loop[i]]
+            while foot[(i + len(line) - 1) % count] and len(line) <= count:
+                line.append(loop[(i + len(line)) % count])
+            xy = np.array([fine.vertex_coordinates(v)[:2] for v in line])
+            a, b = xy[0], xy[-1]
+            ends = []
+            for corner, step in ((0, -1), (len(line) - 1, 1)):
+                k = (i + corner) % count
+                stub = []
+                while loop[(k + step * (len(stub) + 1)) % count] in supports and len(stub) < 8:
+                    stub.append(loop[(k + step * (len(stub) + 1)) % count])
+                start = (k + step * (len(stub) + 1)) % count  # the first vertex of the leg off the ground
+                back = (k + step * (len(stub) + 4)) % count
+                p, q = np.array(fine.vertex_coordinates(loop[back])), np.array(fine.vertex_coordinates(loop[start]))
+                d, e = q[:2] - p[:2], b - a
+                m = np.array([d, -e]).T
+                if abs(np.linalg.det(m)) < 1e-9:
+                    ends.append(xy[corner])
+                    continue
+                u = np.clip(np.linalg.solve(m, a - p[:2])[1], 0.0, 1.0)  # never off the foot
+                ends.append(a + u * e)
+                for j, v in enumerate(reversed(stub), start=1):  # the stub on the straight run from the leg to the corner
+                    w = j / (len(stub) + 1)
+                    fine.vertex_attributes(v, "xyz", [*((1 - w) * q[:2] + w * ends[-1]), (1 - w) * q[2]])
+            for j, v in enumerate(line):  # the line of the foot spread evenly between its new corners
+                w = j / (len(line) - 1)
+                fine.vertex_attributes(v, "xyz", [*((1 - w) * ends[0] + w * ends[1]), 0.0])
+    for loop in fine.vertices_on_boundaries():
+        loop = loop[:-1] if loop[0] == loop[-1] else loop
+        count = len(loop)
+        held = [i for i in range(count) if loop[i] in fixed]
+        if held:  # the chains between held vertices, each with its two ends held
+            k = held[0]
+            loop = loop[k:] + loop[:k]
+            held = [i for i in range(count) if loop[i] in fixed] + [count]
+            chains = [[loop[j % count] for j in range(a, b + 1)] for a, b in zip(held, held[1:]) if b - a > 1]
+        else:
+            chains = [loop + loop[:1]]
+        for chain in chains:
+            xyz = np.array([fine.vertex_coordinates(v) for v in chain])
+            t = np.concatenate([[0], np.cumsum(np.linalg.norm(np.diff(xyz, axis=0), axis=1))])
+            closed = not held
+            if closed:  # around an opening: the curve wraps around
+                gap = np.abs(t[:-1, None] - t[None, :-1])
+                gap = np.minimum(gap, t[-1] - gap)
+                weights = np.exp(-0.5 * (gap / SMOOTH) ** 2)
+                smooth = weights @ xyz[:-1] / weights.sum(axis=1)[:, None]
+                for v, q in zip(chain[:-1], smooth):
+                    fine.vertex_attributes(v, "xyz", q.tolist())
+                continue
+            for end in (t, t[-1] - t):  # the edge rises from each foot at least as steeply as 1.5 m up it, never flat
+                ramp = np.interp(1.5, end[::-1], xyz[::-1, 2]) if end[0] > end[-1] else np.interp(1.5, end, xyz[:, 2])
+                xyz[:, 2] = np.where(end < 1.5, np.maximum(xyz[:, 2], ramp * end / 1.5), xyz[:, 2])
+            # smoothed with the curve run on beyond each end by its point reflection, so its ends and the directions
+            # in which it leaves them are kept
+            ts = np.concatenate([-t[:0:-1], t, 2 * t[-1] - t[-2::-1]])
+            ps = np.concatenate([2 * xyz[0] - xyz[:0:-1], xyz, 2 * xyz[-1] - xyz[-2::-1]])
+            weights = np.exp(-0.5 * ((t[:, None] - ts[None, :]) / SMOOTH) ** 2)
+            smooth = weights @ ps / weights.sum(axis=1)[:, None]
+            for v, q in zip(chain[1:-1], smooth[1:-1]):
+                fine.vertex_attributes(v, "xyz", q.tolist())
     return fine, owners, supports
 
 
@@ -378,10 +431,16 @@ def balustrade_blocks(mesh, chain, owner):
     points = np.array(mesh.vertices_attributes("xyz"))
     closed = chain[0] == chain[-1]
     n = len(chain)
-    along = []
-    for i in range(n):
-        j, k = (i - 2, i + 2) if closed else (max(i - 2, 0), min(i + 2, n - 1))
-        along.append(points[chain[k % (n - 1) if closed else k]] - points[chain[j % (n - 1) if closed else j]])
+    # the direction of the edge at every vertex, over 0.5 m either side, so that the sections turn smoothly
+    path = points[chain]
+    length = np.concatenate([[0], np.cumsum(np.linalg.norm(np.diff(path, axis=0), axis=1))])
+
+    def at(x):
+        if closed:
+            x = x % length[-1]
+        return np.array([np.interp(x, length, path[:, c]) for c in range(3)])
+
+    along = [at(x + 0.5) - at(x - 0.5) for x in length]
     frames = []
     for t in along:  # the walls stand plumb, as on Striatus
         t = t / np.linalg.norm(t)
