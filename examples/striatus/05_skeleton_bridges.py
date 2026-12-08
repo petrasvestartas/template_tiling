@@ -18,11 +18,10 @@ The uneven tree of step 4 becomes a bridge in the way Striatus was materialised 
    a ledge under the deck, its walls 25 mm thick with zigzag ribs inside. They are cut on the deck joints along the
    edge, so every wall block matches one deck block of the tiling, and every block is lofted through its sections,
    flat at both ends.
-3. Feet and ties (Dell'Endice et al. 2023, Fig. 15, 16): every balustrade that reaches a foot ends in a steel shoe that
-   carries the curve of the arch on down to the ground: a closed triangle of steel plates with ribs on its sides,
-   parallel to the slope; a steel base plate under both shoes and the end of the deck, a steel plate between the
-   shoes down to it with ribs behind, all on a concrete slab 0.25 m thick; tension ties on the ground along the lines of the graph from foot to foot take
-   the outward thrust of the feet.
+3. Smooth, not polygonal: the pattern is split in four once more and the free edges of the deck smoothed into
+   curves between the feet, and the profile of the balustrade is a smooth curve through the traced points, so that
+   the blocks are curved everywhere and flat only where they are cut, on their joints. The bridges stand on their
+   printed blocks alone: the steel feet, foundations and ties of Striatus are left out.
 4. Print sections: the deck blocks are hollow, a top and a bottom skin with six cells between V-shaped webs across
    the walkway, three in each half of the block, traced from the print paths (Bhooshan et al. 2022, Fig. 13f). Shown
    on every joint of the deck blocks taken apart beside the bridge.
@@ -49,13 +48,33 @@ DEPTH = 0.17  # the deck's depth, 0.17 m on average as built
 # its middle surface. A narrow top leaning in over the deck, the outer face flaring out to a wide foot, and a ledge
 # under the edge of the deck on which the deck rests (Dell'Endice et al. 2023, Fig. 8).
 SECTION = np.array([[0.06, 0.952], [0.0, 0.952], [-0.1, 0.852], [-0.04, 0.448], [-0.012, 0.068], [0.008, -0.08], [-0.108, -0.088], [-0.052, -0.268], [0.2, -0.232], [0.34, -0.152], [0.428, -0.048], [0.492, 0.044], [0.212, 0.28]])
+
+
+def curved(polygon, samples=4):
+    """A closed polygon as a smooth closed curve through its points (centripetal Catmull-Rom), `samples` per side."""
+    n, out = len(polygon), []
+    for i in range(n):
+        p0, p1, p2, p3 = (polygon[(i + k) % n] for k in (-1, 0, 1, 2))
+        t0 = 0.0
+        t1 = t0 + np.linalg.norm(p1 - p0) ** 0.5
+        t2 = t1 + np.linalg.norm(p2 - p1) ** 0.5
+        t3 = t2 + np.linalg.norm(p3 - p2) ** 0.5
+        for t in np.linspace(t1, t2, samples, endpoint=False):
+            a1 = (t1 - t) / (t1 - t0) * p0 + (t - t0) / (t1 - t0) * p1
+            a2 = (t2 - t) / (t2 - t1) * p1 + (t - t1) / (t2 - t1) * p2
+            a3 = (t3 - t) / (t3 - t2) * p2 + (t - t2) / (t3 - t2) * p3
+            b1 = (t2 - t) / (t2 - t0) * a1 + (t - t0) / (t2 - t0) * a2
+            b2 = (t3 - t) / (t3 - t1) * a2 + (t - t1) / (t3 - t1) * a3
+            out.append((t2 - t) / (t2 - t1) * b1 + (t - t1) / (t2 - t1) * b2)
+    return np.array(out)
+
+
+EDGES = (1, 3, 7, 11)  # the points of SECTION drawn as lines along the walls: crest, inner face, foot and outer bulge
+PROFILE = curved(SECTION)  # the profile as printed: a smooth curve through the traced points, not a polygon
 RIBS = np.array([[[-0.068, 0.756], [0.18, 0.42]], [[-0.02, 0.388], [0.192, 0.308]], [[0.052, 0.072], [0.432, 0.052]], [[0.064, -0.104], [0.18, -0.184]]])  # the zigzag ribs inside it (Fig. 14f)
 WALL = 0.025  # the thickness of the printed walls of the profile, in metres
-STEEL = 0.025  # the thickness of the steel plates of the shoes, in metres
-RIB = 0.04  # how far the ribs of a shoe stand proud of its sides
-PAD = 0.25  # the concrete slab under every foot
-SLAB = 0.3  # how far the slab reaches beyond the steel
 LEG = 3.0  # the widest a foot may be, in metres; a wider bridge is scaled down
+REFINE = 1  # every face of the pattern split in four once more, so that the blocks are smooth
 SMALL = 0.4  # the area of a block too small to stand on its own, in square metres
 # The printed section of a deck block across the walkway, traced from Bhooshan et al. 2022, Fig. 13f: a top and a
 # bottom skin and six cells between V-shaped webs, three in the left and three in the right half of the block, which
@@ -182,7 +201,11 @@ def surface(skeleton, form, lines):
             break
         into = max(shared, key=shared.get)
         owner = [into if o == small else o for o in owner]
-    # 7. every joint a straight line between the two corners where it ends, in space, the faces around it following
+    # 7. smooth, not polygonal: every face split in four, the free edges of the deck smoothed into curves between the
+    # feet, so that the outline, the deck and the balustrades on it are curved, and only the joints are flat cuts
+    for _ in range(REFINE):
+        mesh, owner, supports = refined(mesh, owner, supports)
+    # 8. every joint a straight line between the two corners where it ends, in space, the faces around it following
     block_of = dict(zip(mesh.faces(), owner))
     spokes = {}
     for u, v in mesh.edges():
@@ -213,6 +236,44 @@ def surface(skeleton, form, lines):
         for v in free:
             mesh.vertex_attributes(v, "xyz", np.mean([mesh.vertex_coordinates(w) for w in mesh.vertex_neighbors(v)], axis=0))
     return mesh, owner, supports, scale
+
+
+def refined(mesh, owner, supports):
+    """Every face split into quads at its centre and the middles of its edges, each owned by the block of its face;
+    then the free edges smoothed (Taubin, so they do not shrink) between the feet, which stay where they are."""
+    points = [np.array(mesh.vertex_coordinates(v)) for v in mesh.vertices()]
+    index = {v: i for i, v in enumerate(mesh.vertices())}
+    middle = {}
+
+    def mid(u, v):
+        key = frozenset((u, v))
+        if key not in middle:
+            middle[key] = len(points)
+            points.append(0.5 * (points[index[u]] + points[index[v]]))
+        return middle[key]
+
+    faces, owners = [], []
+    for f, o in zip(mesh.faces(), owner):
+        vs = mesh.face_vertices(f)
+        centre = len(points)
+        points.append(np.mean([points[index[v]] for v in vs], axis=0))
+        for i in range(len(vs)):
+            faces.append([mid(vs[i - 1], vs[i]), index[vs[i]], mid(vs[i], vs[(i + 1) % len(vs)]), centre])
+            owners.append(o)
+    supports = {index[v] for v in supports} | {k for pair, k in middle.items() if pair <= supports}
+    fine = Mesh.from_vertices_and_faces([p.tolist() for p in points], faces)
+    # the feet stay where they are; the short edges that turn from a foot up along the leg are smoothed with the rest,
+    # so that the free edge, and the wall on it, runs on to the corner of the foot in one curve
+    fixed = {v for edge in foot_edges(fine, supports) for v in edge}
+    for loop in fine.vertices_on_boundaries():
+        loop = loop[:-1] if loop[0] == loop[-1] else loop
+        for factor in [0.5, -0.53] * 12:
+            xyz = np.array([fine.vertex_coordinates(v) for v in loop])
+            moved = xyz + factor * (0.5 * (np.roll(xyz, 1, axis=0) + np.roll(xyz, -1, axis=0)) - xyz)
+            for v, p in zip(loop, moved):
+                if v not in fixed:
+                    fine.vertex_attributes(v, "xyz", p.tolist())
+    return fine, owners, supports
 
 
 def solid(faces, upper, lower):
@@ -266,32 +327,60 @@ def deck_blocks(mesh, owner):
         blocks.append(solid(faces, upper, lower))
     return blocks
 
-def free_edges(mesh, supports):
-    """The free edges of the deck as chains of vertices from support to support, or closed loops around openings."""
-    chains = []
+def foot_edges(mesh, supports):
+    """The edges of the feet: on every run of boundary edges on the ground, the edges along the line of its middle
+    edge, the straight line between the two corners of the foot, without the short edges that turn from it up along
+    the sides of the leg."""
+    edges = set()
     for loop in mesh.vertices_on_boundaries():
         loop = loop[:-1] if loop[0] == loop[-1] else loop
-        if not supports.intersection(loop):
+        count = len(loop)
+        ground = [loop[i] in supports and loop[(i + 1) % count] in supports for i in range(count)]
+        for i in range(count):
+            if ground[i] and not ground[i - 1]:
+                run = [i]
+                while ground[(run[-1] + 1) % count] and len(run) < count:
+                    run.append((run[-1] + 1) % count)
+                k = run[len(run) // 2]
+                direction = mesh.edge_vector((loop[k], loop[(k + 1) % count]))
+                for j in run:
+                    edge = mesh.edge_vector((loop[j], loop[(j + 1) % count]))
+                    if abs(np.dot(edge, direction)) > 0.7 * np.linalg.norm(edge) * np.linalg.norm(direction):
+                        edges.add(frozenset((loop[j], loop[(j + 1) % count])))
+    return edges
+
+
+def free_edges(mesh, supports):
+    """The free edges of the deck as chains of vertices from foot to foot, or closed loops around openings: every
+    edge of the boundary but the edges of the feet, the straight line on the ground between the two corners of a foot.
+    The short edges on the ground that turn from a foot up along its sides belong to the free edges, so the walls run
+    on to the corners of the foot."""
+    chains, on_ground = [], foot_edges(mesh, supports)
+    for loop in mesh.vertices_on_boundaries():
+        loop = loop[:-1] if loop[0] == loop[-1] else loop
+        foot = [frozenset((loop[i], loop[(i + 1) % len(loop)])) in on_ground for i in range(len(loop))]
+        if not any(foot):
             chains.append(loop + loop[:1])
             continue
-        k = next(i for i, v in enumerate(loop) if v in supports and loop[i - 1] not in supports)
-        loop = loop[k:] + loop[:k]
+        k = next(i for i in range(len(loop)) if foot[i - 1] and not foot[i])
+        loop, foot = loop[k:] + loop[:k], foot[k:] + foot[:k]
         chain = []
-        for i, v in enumerate(loop + loop[:1]):
-            if v in supports:
-                if len(chain) > 1:
+        for i, v in enumerate(loop):
+            if foot[i]:
+                if chain:
                     chains.append(chain + [v])
                 chain = []
             else:
-                chain = chain or [loop[i - 1]]
                 chain.append(v)
+        if chain:
+            chains.append(chain + [loop[0]])
     return chains
 
 
 def balustrade_blocks(mesh, chain, owner):
     """The wall on one free edge: a plumb section at every vertex, its tangent averaged over four edges, one side out
     of the deck for the whole edge, cut exactly on the deck joints along it, so that every wall block sits on one deck block,
-    every block lofted through its sections; and the steel shoes at the feet where the wall ends."""
+    every block lofted through its sections."""
     points = np.array(mesh.vertices_attributes("xyz"))
     closed = chain[0] == chain[-1]
     n = len(chain)
@@ -313,17 +402,22 @@ def balustrade_blocks(mesh, chain, owner):
     s = np.concatenate([[0], np.cumsum(np.linalg.norm(np.diff(points[chain], axis=0), axis=1))])
     sections = []
     for v, (out, z) in zip(chain, frames):
-        sections.append([points[v] + x * out + y * z for x, y in SECTION])
-    # the printed walls of the profile, as on Striatus: its outline and the zigzag ribs inside, each a thin strip
+        sections.append([points[v] + x * out + y * z for x, y in PROFILE])
+    # the printed walls of the profile, as on Striatus: one smooth wall WALL thick along its outline, and the zigzag
+    # ribs inside, each a thin strip
     ribs = []
     for a, b in RIBS:  # each rib stops at the inside of the walls it joins, so nothing shows through them
         d = (b - a) / np.linalg.norm(b - a)
         ribs.append((a + 0.6 * WALL * d, b - 0.6 * WALL * d))
-    strips = [(SECTION[i], SECTION[(i + 1) % len(SECTION)]) for i in range(len(SECTION))] + ribs
     strips2d = []
-    for a, b in strips:
+    for a, b in ribs:
         across = np.array([b[1] - a[1], a[0] - b[0]]) / np.linalg.norm(b - a) * 0.5 * WALL
         strips2d.append([a - across, b - across, b + across, a + across])
+    tangent = np.roll(PROFILE, -1, axis=0) - np.roll(PROFILE, 1, axis=0)
+    normal = np.stack([tangent[:, 1], -tangent[:, 0]], axis=1) / np.linalg.norm(tangent, axis=1)[:, None]
+    normal *= np.sign(np.sum(normal * (PROFILE - PROFILE.mean(axis=0))))  # outward
+    rims = [PROFILE + 0.5 * WALL * normal, PROFILE - 0.5 * WALL * normal]
+    rims = [[[points[v] + x * out + y * z for x, y in rim] for v, (out, z) in zip(chain, frames)] for rim in rims]
     walls2d = [[[points[v] + x * out + y * z for x, y in strip] for v, (out, z) in zip(chain, frames)] for strip in strips2d]
     # the deck block along every edge of the chain, and the joints where it changes
     face_of = {}
@@ -338,92 +432,12 @@ def balustrade_blocks(mesh, chain, owner):
         cuts.pop(-2)
     walls = []
     for start, end in zip(cuts, cuts[1:]):  # every block flat at both ends, its walls lofted along the edge
-        walls.append(joined([loft(strip[start : end + 1]) for strip in walls2d]))
-    # as on Striatus, a wall that reaches a foot ends in a steel shoe that carries the curve of the arch on to the
-    # ground: every point of the end section runs on along the tangent of the wall's edge at the foot, down to the
-    # ground in front of the foot
-    shoes = []
-    if not closed:
-        for end, ring in ((0, sections[0]), (-1, sections[-1])):
-            last = np.searchsorted(s, 0.6) if end == 0 else np.searchsorted(s, s[-1] - 0.6)
-            tangent = points[chain[end]] - points[chain[min(max(last, 1), n - 2)]]
-            tangent /= np.linalg.norm(tangent)
-            tangent[2] = min(tangent[2], -0.7 * np.linalg.norm(tangent[:2]))  # the arch runs on smoothly, at least 35 deg
-            ground = points[chain[end]][2] - 0.5 * DEPTH
-            shoes.append(steel_shoe(np.array(ring), tangent, ground))
-    return walls, shoes
-
-
-def plate(origin, along, across, p, q, width, thickness=STEEL):
-    """A flat steel plate: the segment p-q in the plane of `along` and z, `width` across, `thickness` thick."""
-    d = np.array(q) - np.array(p)
-    n = np.array([-d[1], d[0]]) / np.linalg.norm(d) * 0.5 * thickness
-
-    def at(uv, w):
-        return origin + uv[0] * along + uv[1] * np.array([0.0, 0.0, 1.0]) + w * across
-
-    rect = [np.array(p) - n, np.array(q) - n, np.array(q) + n, np.array(p) + n]
-    return loft([[at(c, width[0]) for c in rect], [at(c, width[1]) for c in rect]])
-
-
-def steel_shoe(ring, tangent, ground):
-    """The steel shoe at the end of a balustrade, as built on Striatus (Fig. 15, photos): a closed triangle of steel plates
-    as wide as the foot of the wall, its back against the end of the wall, its slope carrying the curve of the arch on
-    down to the ground, with three ribs on each side, parallel to the slope."""
-    along = np.array([tangent[0], tangent[1], 0.0])
-    run = np.linalg.norm(along)
-    along /= run
-    across = np.array([-along[1], along[0], 0.0])
-    origin = np.array([*ring[:, :2].mean(axis=0), 0.0])
-    u0 = float(np.mean((ring - origin) @ along))
-    w = (ring - origin) @ across
-    top = ring[:, 2].max()
-    reach = u0 + (top - ground) / -tangent[2] * run  # where the slope meets the ground
-
-    def at(u, z, x):
-        return origin + u * along + z * np.array([0.0, 0.0, 1.0]) + x * across
-
-    triangle = [(u0, ground), (reach, ground), (u0, top)]
-    parts = [loft([[at(u, z, w.min()) for u, z in triangle], [at(u, z, w.max()) for u, z in triangle]])]
-    for f in (0.3, 0.55, 0.8):  # the ribs, proud of both sides
-        a, b = (u0, ground + f * (top - ground)), (u0 + f * (reach - u0), ground)
-        parts.append(plate(origin, along, across, a, b, (w.max(), w.max() + RIB), 2 * STEEL))
-        parts.append(plate(origin, along, across, a, b, (w.min() - RIB, w.min()), 2 * STEEL))
-    return joined(parts)
-
-
-def base_plates(mesh, supports, feet, shoes):
-    """The foundation of a foot, as built (Dell'Endice et al. 2023, Fig. 15, photos, Striatus_Foundations.3dm): a
-    concrete slab PAD thick under the whole foot, a steel base plate on it under both shoes and the end of the deck, and
-    between the shoes a steel plate across the end of the deck, from its underside down to the base plate, with ribs
-    behind it. Returns the steel and the concrete."""
-    points = np.array(mesh.vertices_attributes("xyz"))
-    steel_parts, concrete = [], []
-    for foot, inward in feet:
-        near = np.array([points[v] for v in supports if np.linalg.norm(points[v][:2] - foot) < LEG])
-        if not len(near):
-            continue
-        along = -np.array([*inward, 0.0]) / np.linalg.norm(inward)  # out of the bridge
-        across = np.array([-along[1], along[0], 0.0])
-        origin = np.array([*foot, 0.0])
-        steel = [q for shoe in shoes for q in np.array(shoe.vertices_attributes("xyz")) if np.linalg.norm(q[:2] - foot) < LEG]
-        steel = np.array(steel) if steel else near
-        u, w = (near - origin) @ along, (near - origin) @ across
-        su, sw = (steel - origin) @ along, (steel - origin) @ across
-        ground = near[:, 2].min() - 0.5 * DEPTH
-        top = max(near[:, 2].mean() - 0.5 * DEPTH, ground + 0.3)
-        u0 = u.mean() + STEEL
-        flat = ground + STEEL
-        steel_parts.append(plate(origin, along, across, (u0 - 0.3, flat), (su.max(), flat), (sw.min(), sw.max()), 2 * STEEL))
-        steel_parts.append(plate(origin, along, across, (u0, ground), (u0, top), (w.min(), w.max()), 2 * STEEL))
-        for f in (0.2, 0.4, 0.6, 0.8):  # the ribs behind it
-            x = w.min() + f * (w.max() - w.min())
-            steel_parts.append(plate(origin, along, across, (u0, top - 0.05), (u0 + 0.6 * (top - ground), flat), (x - STEEL, x + STEEL)))
-        lo, hi = (u0 - 0.3 - SLAB, sw.min() - SLAB), (su.max() + SLAB, sw.max() + SLAB)
-        corners = [origin + x * along + y * across for x, y in ((lo[0], lo[1]), (hi[0], lo[1]), (hi[0], hi[1]), (lo[0], hi[1]))]
-        concrete.append(loft([[[c[0], c[1], ground - PAD] for c in corners], [[c[0], c[1], ground] for c in corners]]))
-    return steel_parts, concrete
-
+        outer, inner = (rim[start : end + 1] for rim in rims)
+        walls.append(joined([shell(outer, inner)] + [loft(strip[start : end + 1]) for strip in walls2d]))
+    # the crest, the outermost and the lowest line of the profile drawn along the wall, as its outline
+    features = [4 * k for k in EDGES]
+    lines = [Line(a[i], b[i]) for a, b in zip(rims[0], rims[0][1:]) for i in features]
+    return walls, lines
 
 def joint_sections(mesh, owner):
     """The print section of the deck drawn on every joint, as it is seen when the blocks are taken apart: the cells of
@@ -494,6 +508,28 @@ def loft(rings):
     return Mesh.from_vertices_and_faces([list(map(float, p)) for ring in rings for p in ring], polygons)
 
 
+def shell(outer, inner):
+    """A closed tube with a wall: the loft of the rows of closed rings `outer` and `inner`, joined at both ends."""
+    rows, count = len(outer), len(outer[0])
+    vertices = [list(map(float, p)) for ring in outer + inner for p in ring]
+
+    def o(r, i):  # the vertex i of the outer ring of row r
+        return r * count + i % count
+
+    def n(r, i):  # and of its inner ring
+        return (rows + r) * count + i % count
+
+    polygons = []
+    for r in range(rows - 1):
+        for i in range(count):
+            polygons.append([o(r, i), o(r, i + 1), o(r + 1, i + 1), o(r + 1, i)])
+            polygons.append([n(r, i), n(r + 1, i), n(r + 1, i + 1), n(r, i + 1)])
+    for i in range(count):
+        polygons.append([o(0, i), n(0, i), n(0, i + 1), o(0, i + 1)])
+        polygons.append([o(rows - 1, i), o(rows - 1, i + 1), n(rows - 1, i + 1), n(rows - 1, i)])
+    return Mesh.from_vertices_and_faces(vertices, polygons)
+
+
 def joined(meshes):
     """One mesh of several."""
     vertices, faces = [], []
@@ -505,25 +541,13 @@ def joined(meshes):
 
 
 def materialise(skeleton, form, lines):
-    """Deck and balustrade blocks of one thrust network, the steel shoes of its balustrades, and its tension ties as
-    lines on the ground."""
+    """Deck and balustrade blocks of one thrust network."""
     mesh, owner, supports, scale = surface(skeleton, form, lines)
     edges = [balustrade_blocks(mesh, chain, owner) for chain in free_edges(mesh, supports)]
-    shoes = [shoe for _, pair in edges for shoe in pair]
-    ends = [p for line in lines for p in (line.start, line.end)]
-    feet = []  # every leaf of the graph in the plan of the bridge, and the direction of its line, inward
-    for line in lines:
-        for p, q in ((line.start, line.end), (line.end, line.start)):
-            if sum(np.allclose(p[:2], e[:2]) for e in ends) == 1:
-                feet.append((scale * np.array(p[:2]), scale * (np.array(q[:2]) - np.array(p[:2]))))
-    steel, concrete = base_plates(mesh, supports, feet, shoes)
     return {
-        "plates": steel,
-        "pads": concrete,
         "deck": deck_blocks(mesh, owner),
         "balustrades": [block for walls, _ in edges for block in walls],
-        "shoes": shoes,
-        "ties": [Line([scale * x for x in line.start[:2]] + [0.0], [scale * x for x in line.end[:2]] + [0.0]) for line in lines],
+        "lines": [line for _, lines in edges for line in lines],
         "surface": mesh,
         "sections": joint_sections(mesh, owner),
         "owners": sorted(set(owner), key=str),
@@ -533,7 +557,7 @@ def materialise(skeleton, form, lines):
 
 def exploded(parts, by=1.0):
     """The deck blocks of a bridge taken apart: every block moved away from the middle of the bridge in plan, by `by`
-    metres for a block 2 m out, its print section on its joints, without balustrades and ties."""
+    metres for a block 2 m out, its print section on its joints, without balustrades."""
     middle = np.mean([np.mean(block.vertices_attributes("xyz"), axis=0) for block in parts["deck"]], axis=0)
     deck, lines = [], []
     for block, name in zip(parts["deck"], parts["owners"]):
@@ -542,12 +566,12 @@ def exploded(parts, by=1.0):
         move = Translation.from_vector((by * away / 2.0).tolist())
         deck.append(block.transformed(move))
         lines += [line.transformed(move) for line in parts["sections"].get(name, [])]
-    return {"deck": deck, "lines": lines, "ties": []}
+    return {"deck": deck, "lines": lines}
 
 
 def show(bridges, spacing=22.0, columns=3, view=None):
     """The bridges on a grid in compas_viewer: blocks in grey, darker for the balustrades, their
-    joints outlined, the tension ties as thin black lines on the ground. An orthographic camera; `view` is an optional
+    joints outlined. An orthographic camera; `view` is an optional
     camera target and position, whose distance is half the width in view."""
     from compas_viewer import Viewer
 
@@ -558,7 +582,7 @@ def show(bridges, spacing=22.0, columns=3, view=None):
     for k, (name, parts) in enumerate(bridges.items()):
         move = Translation.from_vector([spacing * (k % columns), -spacing * (k // columns), 0])
         group = viewer.scene.add_group(name=name)
-        for key, shade in (("deck", 70), ("balustrades", 45), ("shoes", 60), ("plates", 60), ("pads", 85), ("floors", 85)):
+        for key, shade in (("deck", 70), ("balustrades", 45), ("floors", 85)):
             for block in parts.get(key, []):
                 group.add(block.transformed(move), facecolor=Color.grey().lightened(shade), show_lines=False)
                 for edge in block.edges():
@@ -567,8 +591,6 @@ def show(bridges, spacing=22.0, columns=3, view=None):
                         group.add(Line(*block.edge_coordinates(edge)).transformed(move), linecolor=Color.grey().darkened(50), linewidth=1)
         for half in parts.get("lines", []):
             group.add(half.transformed(move), linecolor=Color.grey().darkened(30), linewidth=1)
-        for tie in parts["ties"]:
-            group.add(tie.transformed(move), linecolor=Color.black(), linewidth=2)
     rows = (len(bridges) + columns - 1) // columns
     middle = [spacing * (columns - 1) / 2, -spacing * (rows - 1) / 2, 0]
     half = 0.52 * spacing * columns  # half the width in view
