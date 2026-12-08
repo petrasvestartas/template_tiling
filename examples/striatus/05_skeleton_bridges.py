@@ -357,16 +357,24 @@ def balustrade_blocks(mesh, chain, owner):
     return walls, shoes
 
 
-def steps(mesh):
+def steps(mesh, owner):
     """The wooden steps on the deck, as on Striatus (Dell'Endice et al. 2023, Fig. 2): the top of the deck sliced by
     horizontal planes RISE apart. Every slice between two planes becomes a flat tread at the height of the upper plane,
     and every contour where the deck crosses a plane a plumb riser up to the next, so the steps run across the walkway
-    wherever it climbs and flatten out to one landing at the crown. One mesh."""
+    wherever it climbs and flatten out to one landing at the crown. One mesh per deck block, so that the joints between
+    the blocks run through the steps."""
     points = np.array(mesh.vertices_attributes("xyz"))
     top = {v: points[v] + 0.5 * DEPTH * np.array(mesh.vertex_normal(v)) for v in mesh.vertices()}
     base = min(p[2] for p in top.values())
-    vertices, polygons = [], []
+    blocks = {}
+    for f, block in zip(mesh.faces(), owner):
+        blocks.setdefault(block, []).append(f)
+    return [block_steps(mesh, faces, top, base) for faces in blocks.values()]
 
+
+def block_steps(mesh, faces, top, base):
+    """The steps on the faces of one deck block (see steps)."""
+    vertices, polygons = [], []
     index = {}
 
     def add(polygon):  # welded, so the edges of the treads and risers show
@@ -392,7 +400,7 @@ def steps(mesh):
                 out.append(a + (level - a[2]) / (b[2] - a[2]) * (b - a))
         return out
 
-    for f in mesh.faces():
+    for f in faces:
         corners = [top[v] for v in mesh.face_vertices(f)]
         for k in range(len(corners) - 2):  # a fan of triangles
             triangle = [corners[0], corners[k + 1], corners[k + 2]]
@@ -543,7 +551,7 @@ def materialise(skeleton, form, lines):
             if sum(np.allclose(p[:2], e[:2]) for e in ends) == 1:
                 feet.append((scale * np.array(p[:2]), scale * (np.array(q[:2]) - np.array(p[:2]))))
     return {
-        "steps": [steps(mesh)],
+        "steps": steps(mesh, owner),
         "plates": plates(mesh, supports, shoes, feet),
         "deck": deck_blocks(mesh, owner),
         "balustrades": [block for walls, _ in edges for block in walls],
@@ -589,8 +597,10 @@ def show(bridges, spacing=22.0, columns=3, view=None):
                 group.add(block.transformed(move), facecolor=Color.grey().lightened(shade), show_lines=False)
                 for edge in block.edges():
                     faces = block.edge_faces(edge)
-                    if None not in faces and abs(np.dot(block.face_normal(faces[0]), block.face_normal(faces[1]))) < 0.5:
-                        group.add(Line(*block.edge_coordinates(edge)).transformed(move), linecolor=Color.grey().darkened(50), linewidth=1)
+                    joint = key == "steps" and None in faces  # the edge of the steps of one deck block: a joint
+                    if joint or None not in faces and abs(np.dot(block.face_normal(faces[0]), block.face_normal(faces[1]))) < 0.5:
+                        line = Line(*block.edge_coordinates(edge)).transformed(move)
+                        group.add(line, linecolor=Color.grey().darkened(80 if joint else 50), linewidth=2 if joint else 1)
         for half in parts.get("halves", []):
             group.add(half.transformed(move), linecolor=Color.grey().darkened(30), linewidth=1)
         for tie in parts["ties"]:
