@@ -15,13 +15,12 @@ The uneven tree of step 4 becomes a bridge in the way Striatus was materialised 
    wide at the foot and leaning in at the top, as the balustrade arches of Striatus, which lean towards each other and
    are held by the deck (Fig. 5). Their section is the hollow printed profile of Striatus traced from the print paths
    (Bhooshan et al. 2022, Fig. 14f): 1.22 m high, narrow at the top and leaning in, flaring out to a foot 0.6 m wide,
-   a ledge under the deck, its walls 25 mm thick with zigzag ribs inside. They are cut halfway between the deck joints
-   along the edge, so the joints are staggered (Fig. 10c, the stride offset by two), and every block is lofted
-   through its sections, flat at both ends.
+   a ledge under the deck, its walls 25 mm thick with zigzag ribs inside. They are cut on the deck joints along the
+   edge, so every wall block matches one deck block of the tiling, and every block is lofted through its sections,
+   flat at both ends.
 3. Feet and ties (Dell'Endice et al. 2023, Fig. 15, 16): every balustrade that reaches a foot ends in a steel shoe that
-   carries the curve of the arch on down to the ground, every foot stands on a flat steel base plate under the end of
-   the deck and both shoes, on a concrete pad 0.17 m thick (as Striatus_Foundations), and tension ties on the ground along the lines of the graph from foot to foot take the
-   outward thrust of the feet.
+   carries the curve of the arch on down to the ground, and tension ties on the ground along the lines of the graph
+   from foot to foot take the outward thrust of the feet.
 4. Print sections: the deck blocks are hollow, a top and a bottom skin with six cells between V-shaped webs across
    the walkway, three in each half of the block, traced from the print paths (Bhooshan et al. 2022, Fig. 13f). Shown
    on every joint of the deck blocks taken apart beside the bridge.
@@ -285,7 +284,7 @@ def free_edges(mesh, supports):
 
 def balustrade_blocks(mesh, chain, owner):
     """The wall on one free edge: a plumb section at every vertex, its tangent averaged over four edges, one side out
-    of the deck for the whole edge, cut halfway between the deck joints along it so that the joints are staggered,
+    of the deck for the whole edge, cut exactly on the deck joints along it, so that every wall block sits on one deck block,
     every block lofted through its sections; and the steel shoes at the feet where the wall ends."""
     points = np.array(mesh.vertices_attributes("xyz"))
     closed = chain[0] == chain[-1]
@@ -327,8 +326,7 @@ def balustrade_blocks(mesh, chain, owner):
             face_of[a, b] = face_of[b, a] = block
     blocks = [face_of[a, b] for a, b in zip(chain, chain[1:])]
     joints = [0] + [i for i in range(1, len(blocks)) if blocks[i] != blocks[i - 1]] + [len(blocks)]
-    middles = [int(np.argmin(np.abs(s - (s[a] + s[b]) / 2))) for a, b in zip(joints, joints[1:])]
-    cuts = sorted({0, n - 1} | {c for c in middles if 0 < c < n - 1})
+    cuts = sorted({0, n - 1} | {c for c in joints if 0 < c < n - 1})  # on the deck joints, one wall per deck block
     cuts = [c for i, c in enumerate(cuts) if i == 0 or c == n - 1 or s[c] - s[cuts[i - 1]] > 0.3]
     if len(cuts) > 2 and s[cuts[-1]] - s[cuts[-2]] < 0.3:
         cuts.pop(-2)
