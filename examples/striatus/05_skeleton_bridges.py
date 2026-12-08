@@ -57,8 +57,6 @@ SMALL = 0.4  # the area of a block too small to stand on its own, in square metr
 # are printed apart and meet on the spine. Every cell as (u, v): u across the block, 0 at one side and 1 at the other,
 # v down through its depth, 0 at the top and 1 at the bottom.
 CELLS = [[(a, 0.23), (b, 0.23), (b - 0.2 * (b - a), 0.75), (a + 0.2 * (b - a), 0.75)] for a, b in ((0.054, 0.173), (0.205, 0.333), (0.361, 0.477), (0.523, 0.639), (0.667, 0.795), (0.827, 0.946))]
-PAD = 0.12  # the concrete footings, as much as shows above the grass on Striatus
-MARGIN = 0.1  # how far a footing reaches beyond what it carries
 
 
 def surface(skeleton, form, lines):
@@ -411,53 +409,6 @@ def joint_sections(mesh, owner):
     return result
 
 
-def halves(mesh, lines, scale):
-    """The spine on the top of the deck: the internal interface of every deck block, which is printed in a left and a
-    right half (Bhooshan et al. 2022, Fig. 5b). Short lines along every line of the graph, at the height of the deck."""
-    points = np.array(mesh.vertices_attributes("xyz"))
-    tops = points + 0.5 * DEPTH * np.array([mesh.vertex_normal(v) for v in mesh.vertices()])
-    result = []
-    for line in lines:
-        a, b = scale * np.array(line.start[:2]), scale * np.array(line.end[:2])
-        count = max(2, int(np.linalg.norm(b - a) / 0.25))
-        track = []
-        for t in np.linspace(0, 1, count + 1):
-            p = a + t * (b - a)
-            near = np.argsort(np.linalg.norm(tops[:, :2] - p, axis=1))[:3]
-            if np.linalg.norm(tops[near[0], :2] - p) < 0.6:
-                track.append([*p, float(tops[near, 2].mean()) + 0.005])
-        result += [Line(u, v) for u, v in zip(track, track[1:])]
-    return result
-
-
-def plates(mesh, supports, shoes, feet):
-    """The foundations, only where Striatus has them: a footing under the end of every leg, along the end edge of the
-    deck, and one under every steel shoe at the end of a balustrade; each PAD thick, MARGIN wider than what it carries,
-    square to the leg."""
-    points = np.array(mesh.vertices_attributes("xyz"))
-    result = []
-
-    def footing(xy, foot, u, ground):  # the smallest rectangle square to the leg around the points, MARGIN wider
-        w = np.array([-u[1], u[0]])
-        a, b = (xy - foot) @ u, (xy - foot) @ w
-        corners = [foot + x * u + y * w for x, y in ((a.min() - MARGIN, b.min() - MARGIN), (a.max() + MARGIN, b.min() - MARGIN), (a.max() + MARGIN, b.max() + MARGIN), (a.min() - MARGIN, b.max() + MARGIN))]
-        return loft([[[*c, ground - PAD] for c in corners], [[*c, ground] for c in corners]])
-
-    for foot, inward in feet:
-        near = np.array([points[v] for v in supports if np.linalg.norm(points[v][:2] - foot) < LEG])
-        if not len(near):
-            continue
-        u = inward / np.linalg.norm(inward)
-        ground = near[:, 2].min() - 0.5 * DEPTH
-        result.append(footing(near[:, :2], foot, u, ground))  # under the end of the deck
-        for shoe in shoes:
-            q = np.array(shoe.vertices_attributes("xyz"))
-            low = q[q[:, 2] < ground + 0.05]
-            if len(low) and np.linalg.norm(low[:, :2].mean(0) - foot) < LEG:
-                result.append(footing(low[:, :2], foot, u, ground))  # under the steel shoe
-    return result
-
-
 def loft(rings):
     """A closed mesh through a row of sections with the same number of points, capped at both ends."""
     count = len(rings[0])
@@ -485,20 +436,12 @@ def materialise(skeleton, form, lines):
     mesh, owner, supports, scale = surface(skeleton, form, lines)
     edges = [balustrade_blocks(mesh, chain, owner) for chain in free_edges(mesh, supports)]
     shoes = [shoe for _, pair in edges for shoe in pair]
-    ends = [p for line in lines for p in (line.start, line.end)]
-    feet = []  # every leaf of the graph in the plan of the bridge, and the direction of its line, inward
-    for line in lines:
-        for p, q in ((line.start, line.end), (line.end, line.start)):
-            if sum(np.allclose(p[:2], e[:2]) for e in ends) == 1:
-                feet.append((scale * np.array(p[:2]), scale * (np.array(q[:2]) - np.array(p[:2]))))
     return {
-        "plates": plates(mesh, supports, shoes, feet),
         "deck": deck_blocks(mesh, owner),
         "balustrades": [block for walls, _ in edges for block in walls],
         "shoes": shoes,
         "ties": [Line([scale * x for x in line.start[:2]] + [0.0], [scale * x for x in line.end[:2]] + [0.0]) for line in lines],
         "surface": mesh,
-        "halves": halves(mesh, lines, scale),
         "sections": joint_sections(mesh, owner),
         "owners": sorted(set(owner), key=str),
         "spine": [Line([scale * x for x in line.start[:2]] + [0.0], [scale * x for x in line.end[:2]] + [0.0]) for line in lines],
@@ -516,7 +459,7 @@ def exploded(parts, by=1.0):
         move = Translation.from_vector((by * away / 2.0).tolist())
         deck.append(block.transformed(move))
         lines += [line.transformed(move) for line in parts["sections"].get(name, [])]
-    return {"deck": deck, "halves": lines, "ties": []}
+    return {"deck": deck, "lines": lines, "ties": []}
 
 
 def show(bridges, spacing=22.0, columns=3, view=None):
@@ -532,14 +475,14 @@ def show(bridges, spacing=22.0, columns=3, view=None):
     for k, (name, parts) in enumerate(bridges.items()):
         move = Translation.from_vector([spacing * (k % columns), -spacing * (k // columns), 0])
         group = viewer.scene.add_group(name=name)
-        for key, shade in (("deck", 70), ("balustrades", 45), ("shoes", 50), ("plates", 75), ("floors", 85)):
+        for key, shade in (("deck", 70), ("balustrades", 45), ("shoes", 50), ("floors", 85)):
             for block in parts.get(key, []):
                 group.add(block.transformed(move), facecolor=Color.grey().lightened(shade), show_lines=False)
                 for edge in block.edges():
                     faces = block.edge_faces(edge)
                     if None not in faces and abs(np.dot(block.face_normal(faces[0]), block.face_normal(faces[1]))) < 0.5:
                         group.add(Line(*block.edge_coordinates(edge)).transformed(move), linecolor=Color.grey().darkened(50), linewidth=1)
-        for half in parts.get("halves", []):
+        for half in parts.get("lines", []):
             group.add(half.transformed(move), linecolor=Color.grey().darkened(30), linewidth=1)
         for tie in parts["ties"]:
             group.add(tie.transformed(move), linecolor=Color.black(), linewidth=2)
