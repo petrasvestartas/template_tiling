@@ -17,7 +17,7 @@ The uneven tree of step 4 becomes a bridge in the way Striatus was materialised 
    (Bhooshan et al. 2022, Fig. 14f): 1.22 m high, narrow at the top and leaning in, flaring out to a foot 0.6 m wide,
    a ledge under the deck, its walls 25 mm thick, hollow inside. They are cut on the deck joints along the
    edge, so every wall block matches one deck block of the tiling, and every block is lofted through its sections,
-   flat at both ends.
+   flat at both ends, every end in the plane of the deck joint it sits on, so one plane cuts deck and walls together.
 3. Smooth arches: the pattern is split in four once more, and every free edge is one smooth curve from foot to foot
    that runs on down to the corners of its feet with the curvature of the arch, so the balustrade, the sharp-cornered
    profile of the print path, is swept smoothly along the whole arch; the blocks are flat only where they are cut, on
@@ -341,13 +341,9 @@ def solid(faces, upper, lower):
     return Mesh.from_vertices_and_faces([list(upper[v]) for v in used] + [list(lower[v]) for v in used], polygons)
 
 
-def deck_blocks(mesh, owner):
-    """One closed block per patch of faces: the patch thickened by DEPTH along the vertex normals, every joint between
-    two blocks one plane (Fig. 16 of Bhooshan et al. 2022), so the blocks meet on flat faces and can be assembled.
-
-    The plane of a joint is fitted to the top and bottom points of all its vertices. A joint vertex of a block is moved
-    onto the planes of the joints it lies on, the least it can: onto the one plane in the middle of a joint, onto the
-    line where two planes meet at a corner. Both blocks of a joint share its plane, so their faces match."""
+def joint_planes(mesh, owner):
+    """The top and bottom points of the deck, the vertices of every joint between two blocks, and the plane of every
+    joint, fitted to the top and bottom points of its vertices: (block, block) -> (normal, offset)."""
     points = np.array(mesh.vertices_attributes("xyz"))
     normals = np.array([mesh.vertex_normal(v) for v in mesh.vertices()])
     top, bottom = points + 0.5 * DEPTH * normals, points - 0.5 * DEPTH * normals
@@ -364,6 +360,17 @@ def deck_blocks(mesh, owner):
         centre = cloud.mean(axis=0)
         normal = np.linalg.svd(cloud - centre)[2][-1]
         planes[pair] = (normal, normal @ centre)
+    return top, bottom, joints, planes
+
+
+def deck_blocks(mesh, owner):
+    """One closed block per patch of faces: the patch thickened by DEPTH along the vertex normals, every joint between
+    two blocks one plane (Fig. 16 of Bhooshan et al. 2022), so the blocks meet on flat faces and can be assembled.
+
+    The plane of a joint is fitted to the top and bottom points of all its vertices. A joint vertex of a block is moved
+    onto the planes of the joints it lies on, the least it can: onto the one plane in the middle of a joint, onto the
+    line where two planes meet at a corner. Both blocks of a joint share its plane, so their faces match."""
+    top, bottom, joints, planes = joint_planes(mesh, owner)
 
     def onto(x, on):  # the nearest point to x on all the planes `on`
         if not on:
@@ -470,7 +477,8 @@ def balustrade_blocks(mesh, chain, owner):
     rims = [PROFILE + 0.5 * WALL * normal, PROFILE - 0.5 * WALL * normal]
     # as on Striatus, the balustrade is deeper where the arch is high: its profile grows by up to GROW at the crown
     grow = [1.0 + GROW * max(points[v][2], 0.0) / max(points[:, 2].max(), 1e-9) for v in chain]
-    rims = [[[points[v] + x * out + y * g * z for x, y in rim] for v, (out, z), g in zip(chain, frames, grow)] for rim in rims]
+    rim2d = rims
+    rims = [[[points[v] + x * out + y * g * z for x, y in rim] for v, (out, z), g in zip(chain, frames, grow)] for rim in rim2d]
     # the deck block along every edge of the chain, and the joints where it changes
     face_of = {}
     for f, block in zip(mesh.faces(), owner):
@@ -482,6 +490,29 @@ def balustrade_blocks(mesh, chain, owner):
     cuts = [c for i, c in enumerate(cuts) if i == 0 or c == n - 1 or s[c] - s[cuts[i - 1]] > 0.3]
     if len(cuts) > 2 and s[cuts[-1]] - s[cuts[-2]] < 0.3:
         cuts.pop(-2)
+    # every cut on a deck joint lies in the plane of that joint, so the deck block and the wall blocks beside it are
+    # cut by one plane right across the bridge, as on Striatus (Fig. 16)
+    _, _, joint_vertices, planes = joint_planes(mesh, owner)
+    for c in cuts:
+        pair = next((pair for pair, vertices in joint_vertices.items() if chain[c] in vertices), None)
+        if pair is None:
+            continue
+        normal, offset = planes[pair]
+        up = np.array([0.0, 0.0, 1.0]) - normal * normal[2]
+        up /= np.linalg.norm(up)
+        out = np.cross(normal, up)
+        out *= np.sign(out @ frames[c][0])
+        origin = points[chain[c]] - normal * (normal @ points[chain[c]] - offset)
+        for i in range(n):  # the sections near the cut turn into its plane gradually, so the wall does not kink
+            w = 1.0 - abs(s[i] - s[c]) / 0.8 if i != c else 1.0
+            if w <= 0 or (i != c and any(min(i, c) < k < max(i, c) or k == i for k in cuts)):
+                continue
+            o = (1 - w) * frames[i][0] + w * out
+            z = (1 - w) * frames[i][1] + w * up
+            o, z = o / np.linalg.norm(o), z / np.linalg.norm(z)
+            base = (1 - w) * points[chain[i]] + w * (origin + points[chain[i]] - points[chain[c]])
+            for k, rim in enumerate(rim2d):
+                rims[k][i] = [base + x * o + y * grow[i] * z for x, y in rim]
     walls = []
     for start, end in zip(cuts, cuts[1:]):  # every block flat at both ends, its walls lofted along the edge
         outer, inner = (rim[start : end + 1] for rim in rims)
