@@ -19,8 +19,10 @@ The uneven tree of step 4 becomes a bridge in the way Striatus was materialised 
    edge, so every wall block matches one deck block of the tiling, and every block is lofted through its sections,
    flat at both ends.
 3. Feet and ties (Dell'Endice et al. 2023, Fig. 15, 16): every balustrade that reaches a foot ends in a steel shoe that
-   carries the curve of the arch on down to the ground, and tension ties on the ground along the lines of the graph
-   from foot to foot take the outward thrust of the feet.
+   carries the curve of the arch on down to the ground: a triangle of flat steel plates with ribs parallel to the
+   slope; a flat steel plate on the ground under both shoes and the end of the deck, a steel plate between the shoes
+   down to it with small ribs behind; tension ties on the ground along the lines of the graph from foot to foot take
+   the outward thrust of the feet.
 4. Print sections: the deck blocks are hollow, a top and a bottom skin with six cells between V-shaped webs across
    the walkway, three in each half of the block, traced from the print paths (Bhooshan et al. 2022, Fig. 13f). Shown
    on every joint of the deck blocks taken apart beside the bridge.
@@ -49,6 +51,7 @@ DEPTH = 0.17  # the deck's depth, 0.17 m on average as built
 SECTION = np.array([[0.06, 0.952], [0.0, 0.952], [-0.1, 0.852], [-0.04, 0.448], [-0.012, 0.068], [0.008, -0.08], [-0.108, -0.088], [-0.052, -0.268], [0.2, -0.232], [0.34, -0.152], [0.428, -0.048], [0.492, 0.044], [0.212, 0.28]])
 RIBS = np.array([[[-0.068, 0.756], [0.18, 0.42]], [[-0.02, 0.388], [0.192, 0.308]], [[0.052, 0.072], [0.432, 0.052]], [[0.064, -0.104], [0.18, -0.184]]])  # the zigzag ribs inside it (Fig. 14f)
 WALL = 0.025  # the thickness of the printed walls of the profile, in metres
+STEEL = 0.02  # the thickness of the steel plates of the shoes, in metres
 LEG = 3.0  # the widest a foot may be, in metres; a wider bridge is scaled down
 SMALL = 0.4  # the area of a block too small to stand on its own, in square metres
 # The printed section of a deck block across the walkway, traced from Bhooshan et al. 2022, Fig. 13f: a top and a
@@ -344,9 +347,71 @@ def balustrade_blocks(mesh, chain, owner):
             tangent /= np.linalg.norm(tangent)
             tangent[2] = min(tangent[2], -0.8)  # a flat end still meets the ground close by, as the compact shoes of Striatus
             ground = points[chain[end]][2] - 0.5 * DEPTH
-            flat = [p + max(p[2] - ground, 0.0) / -tangent[2] * tangent for p in ring]
-            shoes.append(loft([ring, flat] if end == -1 else [flat, ring]))
+            shoes.append(steel_shoe(np.array(ring), tangent, ground))
     return walls, shoes
+
+
+def plate(origin, along, across, p, q, width, thickness=STEEL):
+    """A flat steel plate: the segment p-q in the plane of `along` and z, `width` across, `thickness` thick."""
+    d = np.array(q) - np.array(p)
+    n = np.array([-d[1], d[0]]) / np.linalg.norm(d) * 0.5 * thickness
+
+    def at(uv, w):
+        return origin + uv[0] * along + uv[1] * np.array([0.0, 0.0, 1.0]) + w * across
+
+    rect = [np.array(p) - n, np.array(q) - n, np.array(q) + n, np.array(p) + n]
+    return loft([[at(c, width[0]) for c in rect], [at(c, width[1]) for c in rect]])
+
+
+def steel_shoe(ring, tangent, ground):
+    """The steel shoe at the end of a balustrade, as built on Striatus (Fig. 15, photos): a triangle of flat steel plates
+    as wide as the end of the wall, a back plate against the end of the wall from the ground to its top, a sloping
+    plate that carries the curve of the arch on down to the ground, a base plate on the ground, and three ribs between
+    them, parallel to the slope."""
+    along = np.array([tangent[0], tangent[1], 0.0])
+    run = np.linalg.norm(along)
+    along /= run
+    across = np.array([-along[1], along[0], 0.0])
+    origin = np.array([*ring[:, :2].mean(axis=0), 0.0])
+    u0 = float(np.mean((ring - origin) @ along))
+    w = (ring - origin) @ across
+    top = ring[:, 2].max()
+    reach = u0 + (top - ground) / -tangent[2] * run  # where the slope meets the ground
+    a, b, c = (u0, top), (reach, ground + 0.5 * STEEL), (u0, ground + 0.5 * STEEL)
+    width = (w.min(), w.max())
+    plates = [plate(origin, along, across, c, a, width), plate(origin, along, across, a, b, width), plate(origin, along, across, c, b, width)]
+    for f in (0.25, 0.5, 0.75):  # the ribs
+        plates.append(plate(origin, along, across, (u0, ground + f * (top - ground)), (u0 + f * (reach - u0), ground + 0.5 * STEEL), width))
+    return joined(plates)
+
+
+def base_plates(mesh, supports, feet, shoes):
+    """The steel foundation of a foot, as built (Dell'Endice et al. 2023, Fig. 15, photos): one flat steel plate on the
+    ground under the end of the deck and both shoes, a steel plate between the shoes across the end of the deck, from
+    the underside of the deck down to that plate, and small ribs behind it."""
+    points = np.array(mesh.vertices_attributes("xyz"))
+    result = []
+    for foot, inward in feet:
+        near = np.array([points[v] for v in supports if np.linalg.norm(points[v][:2] - foot) < LEG])
+        if not len(near):
+            continue
+        along = -np.array([*inward, 0.0]) / np.linalg.norm(inward)  # out of the bridge
+        across = np.array([-along[1], along[0], 0.0])
+        origin = np.array([*foot, 0.0])
+        steel = [q for shoe in shoes for q in np.array(shoe.vertices_attributes("xyz")) if np.linalg.norm(q[:2] - foot) < LEG]
+        steel = np.array(steel) if steel else near
+        u, w = (near - origin) @ along, (near - origin) @ across
+        su, sw = (steel - origin) @ along, (steel - origin) @ across
+        ground = near[:, 2].min() - 0.5 * DEPTH
+        top = max(near[:, 2].mean() - 0.5 * DEPTH, ground + 0.3)
+        u0 = u.mean() + STEEL
+        flat = ground + 0.5 * STEEL
+        result.append(plate(origin, along, across, (u0 - 0.15, flat), (su.max(), flat), (sw.min(), sw.max())))
+        result.append(plate(origin, along, across, (u0, ground), (u0, top), (w.min(), w.max()), 2 * STEEL))
+        for f in (0.2, 0.4, 0.6, 0.8):  # the ribs behind it
+            x = w.min() + f * (w.max() - w.min())
+            result.append(plate(origin, along, across, (u0, top - 0.05), (u0 + 0.6 * (top - ground), flat), (x - STEEL, x + STEEL)))
+    return result
 
 
 def joint_sections(mesh, owner):
@@ -434,7 +499,14 @@ def materialise(skeleton, form, lines):
     mesh, owner, supports, scale = surface(skeleton, form, lines)
     edges = [balustrade_blocks(mesh, chain, owner) for chain in free_edges(mesh, supports)]
     shoes = [shoe for _, pair in edges for shoe in pair]
+    ends = [p for line in lines for p in (line.start, line.end)]
+    feet = []  # every leaf of the graph in the plan of the bridge, and the direction of its line, inward
+    for line in lines:
+        for p, q in ((line.start, line.end), (line.end, line.start)):
+            if sum(np.allclose(p[:2], e[:2]) for e in ends) == 1:
+                feet.append((scale * np.array(p[:2]), scale * (np.array(q[:2]) - np.array(p[:2]))))
     return {
+        "plates": base_plates(mesh, supports, feet, shoes),
         "deck": deck_blocks(mesh, owner),
         "balustrades": [block for walls, _ in edges for block in walls],
         "shoes": shoes,
@@ -473,7 +545,7 @@ def show(bridges, spacing=22.0, columns=3, view=None):
     for k, (name, parts) in enumerate(bridges.items()):
         move = Translation.from_vector([spacing * (k % columns), -spacing * (k // columns), 0])
         group = viewer.scene.add_group(name=name)
-        for key, shade in (("deck", 70), ("balustrades", 45), ("shoes", 50), ("floors", 85)):
+        for key, shade in (("deck", 70), ("balustrades", 45), ("shoes", 60), ("plates", 60), ("floors", 85)):
             for block in parts.get(key, []):
                 group.add(block.transformed(move), facecolor=Color.grey().lightened(shade), show_lines=False)
                 for edge in block.edges():
