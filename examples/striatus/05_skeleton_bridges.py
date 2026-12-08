@@ -9,17 +9,18 @@ The uneven tree of step 4 becomes a bridge in the way Striatus was materialised 
    about as long as it is wide, its joints are the edges of the coarse mesh, and the three blocks around a node of
    three lines are pentagons meeting in a Y at the node, as on Striatus. Every joint is made
    straight in the plan between the two corners where it ends, the faces inside the block evened out after it, and
-   the blocks are thickened by 0.16 m along the normals, every joint one plane shared by its two blocks (Fig. 16), so
+   the blocks are thickened by 0.17 m along the normals, every joint one plane shared by its two blocks (Fig. 16), so
    the blocks meet on flat faces and can be assembled.
 2. Balustrades: a wall on every free edge, from foot to foot or around an opening, standing on the edge of the deck,
    wide at the foot and leaning in at the top, as the balustrade arches of Striatus, which lean towards each other and
-   are held by the deck (Fig. 5). Their section is the hollow printed profile of Striatus: a wedge 0.45 m wide at the
-   foot and 0.95 m high, its walls 25 mm thick with zigzag ribs inside. They are cut halfway between the deck joints
+   are held by the deck (Fig. 5). Their section is the hollow printed profile of Striatus traced from the print paths
+   (Bhooshan et al. 2022, Fig. 14f): 1.22 m high, narrow at the top and leaning in, flaring out to a foot 0.6 m wide,
+   a ledge under the deck, its walls 25 mm thick with zigzag ribs inside. They are cut halfway between the deck joints
    along the edge, so the joints are staggered (Fig. 10c, the stride offset by two), and every block is lofted
    through its sections, flat at both ends.
 3. Feet and ties (Dell'Endice et al. 2023, Fig. 15, 16): every balustrade that reaches a foot ends in a steel shoe that
    carries the curve of the arch on down to the ground, every foot stands on a flat steel base plate under the end of
-   the deck and both shoes, and tension ties on the ground along the lines of the graph from foot to foot take the
+   the deck and both shoes, on a concrete pad 0.17 m thick (as Striatus_Foundations), and tension ties on the ground along the lines of the graph from foot to foot take the
    outward thrust of the feet.
 4. Steps (Dell'Endice et al. 2023, Fig. 2): wooden steps on the deck, the top of the deck sliced by horizontal planes
    0.16 m apart, every slice a flat tread and every contour a plumb riser, so the walkways climb in steps and level out
@@ -41,21 +42,19 @@ SHOW_BRIDGES = globals().get("SHOW", True)
 SHOW = False
 exec(open(os.path.join(HERE, "04_skeleton_topologies.py")).read())  # leaves graphs and results
 
-DEPTH = 0.16
-SECTION = np.array([[0.0, -0.08], [0.22, -0.2], [0.42, 0.02], [0.06, 0.95], [-0.1, 0.95], [-0.1, 0.08], [0.0, 0.08]])  # out of the deck, up, in metres: the outline of the hollow balustrade profile of Striatus (Dell'Endice et al. 2023, Fig. 8): a wedge wide at the foot, its inner face plumb, a lip pointing down below the deck
-
-
-def _outer(y):  # the outer, leaning face of the profile at the height y
-    (x0, y0), (x1, y1) = SECTION[2], SECTION[3]
-    return x0 + (x1 - x0) * (y - y0) / (y1 - y0)
-
-
-RIBS = np.array([[[0.0, 0.08], [_outer(0.3), 0.3]], [[_outer(0.3), 0.3], [-0.1, 0.55]], [[-0.1, 0.55], [_outer(0.75), 0.75]]])  # the zigzag ribs inside it
+DEPTH = 0.17  # the deck's depth, 0.17 m on average as built
+# The printed balustrade section of Striatus, traced from the print-path figure of Bhooshan et al. 2022 (Fig. 14f) and
+# scaled to the 1.22 m height of the sections as built: out of the deck and up, in metres, from the edge of the deck at
+# its middle surface. A narrow top leaning in over the deck, the outer face flaring out to a wide foot, and a ledge
+# under the edge of the deck on which the deck rests (Dell'Endice et al. 2023, Fig. 8).
+SECTION = np.array([[0.06, 0.952], [0.0, 0.952], [-0.1, 0.852], [-0.04, 0.448], [-0.012, 0.068], [0.008, -0.08], [-0.108, -0.088], [-0.052, -0.268], [0.2, -0.232], [0.34, -0.152], [0.428, -0.048], [0.492, 0.044], [0.212, 0.28]])
+RIBS = np.array([[[-0.068, 0.756], [0.18, 0.42]], [[-0.02, 0.388], [0.192, 0.308]], [[0.052, 0.072], [0.432, 0.052]], [[0.064, -0.104], [0.18, -0.184]]])  # the zigzag ribs inside it (Fig. 14f)
 WALL = 0.025  # the thickness of the printed walls of the profile, in metres
 LEG = 3.0  # the widest a foot may be, in metres; a wider bridge is scaled down
 SMALL = 0.4  # the area of a block too small to stand on its own, in square metres
 RISE = 0.16  # the height of a step: the wooden steps are the deck sliced by horizontal planes this far apart
 PLATE = 0.04  # the thickness of the steel base plate under every foot, in metres
+PAD = 0.17  # the concrete pad under the base plate, 0.3 m wider all round (Striatus_Foundations.3dm)
 
 
 def surface(skeleton, form, lines):
@@ -401,6 +400,25 @@ def steps(mesh):
     return Mesh.from_vertices_and_faces(vertices, polygons)
 
 
+def halves(mesh, lines, scale):
+    """The spine on the top of the deck: the internal interface of every deck block, which is printed in a left and a
+    right half (Bhooshan et al. 2022, Fig. 5b). Short lines along every line of the graph, at the height of the deck."""
+    points = np.array(mesh.vertices_attributes("xyz"))
+    tops = points + 0.5 * DEPTH * np.array([mesh.vertex_normal(v) for v in mesh.vertices()])
+    result = []
+    for line in lines:
+        a, b = scale * np.array(line.start[:2]), scale * np.array(line.end[:2])
+        count = max(2, int(np.linalg.norm(b - a) / 0.25))
+        track = []
+        for t in np.linspace(0, 1, count + 1):
+            p = a + t * (b - a)
+            near = np.argsort(np.linalg.norm(tops[:, :2] - p, axis=1))[:3]
+            if np.linalg.norm(tops[near[0], :2] - p) < 0.6:
+                track.append([*p, float(tops[near, 2].mean()) + 0.005])
+        result += [Line(u, v) for u, v in zip(track, track[1:])]
+    return result
+
+
 def plates(mesh, supports, shoes, feet):
     """The steel base plate under every foot (Dell'Endice et al. 2023, Fig. 15): a flat rectangle on the ground, along
     the leg, under the end of the deck and the two steel shoes, PLATE thick, its top at the ground."""
@@ -420,6 +438,8 @@ def plates(mesh, supports, shoes, feet):
         lo, hi = np.array([a.min() - 0.15, b.min() - 0.15]), np.array([a.max() + 0.25, b.max() + 0.15])
         corners = [foot + x * u + y * w for x, y in ((lo[0], lo[1]), (hi[0], lo[1]), (hi[0], hi[1]), (lo[0], hi[1]))]
         result.append(loft([[[*c, ground - PLATE] for c in corners], [[*c, ground] for c in corners]]))
+        pad = [foot + x * u + y * w for x, y in ((lo[0] - 0.3, lo[1] - 0.3), (hi[0] + 0.3, lo[1] - 0.3), (hi[0] + 0.3, hi[1] + 0.3), (lo[0] - 0.3, hi[1] + 0.3))]
+        result.append(loft([[[*c, ground - PLATE - PAD] for c in pad], [[*c, ground - PLATE] for c in pad]]))  # the concrete pad under it
     return result
 
 
@@ -464,6 +484,7 @@ def materialise(skeleton, form, lines):
         "shoes": shoes,
         "ties": [Line([scale * x for x in line.start[:2]] + [0.0], [scale * x for x in line.end[:2]] + [0.0]) for line in lines],
         "surface": mesh,
+        "halves": halves(mesh, lines, scale),
         "spine": [Line([scale * x for x in line.start[:2]] + [0.0], [scale * x for x in line.end[:2]] + [0.0]) for line in lines],
     }
 
@@ -488,6 +509,8 @@ def show(bridges, spacing=22.0, columns=3, view=None):
                     faces = block.edge_faces(edge)
                     if None not in faces and abs(np.dot(block.face_normal(faces[0]), block.face_normal(faces[1]))) < 0.5:
                         group.add(Line(*block.edge_coordinates(edge)).transformed(move), linecolor=Color.grey().darkened(50), linewidth=1)
+        for half in parts.get("halves", []):
+            group.add(half.transformed(move), linecolor=Color.grey().darkened(30), linewidth=1)
         for tie in parts["ties"]:
             group.add(tie.transformed(move), linecolor=Color.black(), linewidth=2)
     rows = (len(bridges) + columns - 1) // columns
