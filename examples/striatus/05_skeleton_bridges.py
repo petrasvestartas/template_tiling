@@ -60,9 +60,12 @@ SMALL = 0.4  # the area of a block too small to stand on its own, in square metr
 # are printed apart and meet on the spine. Every cell as (u, v): u across the block, 0 at one side and 1 at the other,
 # v down through its depth, 0 at the top and 1 at the bottom.
 CELLS = [[(a, 0.23), (b, 0.23), (b - 0.2 * (b - a), 0.75), (a + 0.2 * (b - a), 0.75)] for a, b in ((0.054, 0.173), (0.205, 0.333), (0.361, 0.477), (0.523, 0.639), (0.667, 0.795), (0.827, 0.946))]
-RISE = 0.16  # the height of a step: the wooden steps are the deck sliced by horizontal planes this far apart
-PLATE = 0.04  # the thickness of the steel base plate under every foot, in metres
-PAD = 0.17  # the concrete pad under the base plate, 0.3 m wider all round (Striatus_Foundations.3dm)
+RISE = 0.16  # the height of a step: one tread every time the deck climbs this far
+TREAD = 0.05  # the thickness of a wooden tread
+RUN = 0.9  # the longest tread: where the deck is flatter the steps stop and the printed deck is walked on
+PAD = 0.12  # the concrete slab under every foot, as much as shows above the grass on Striatus
+MARGIN = 0.2  # how far the slab reaches beyond the deck and the shoes
+LANDING = 0.4  # how far it reaches in front of the foot, as a landing before the first step
 
 
 def surface(skeleton, form, lines):
@@ -350,70 +353,61 @@ def balustrade_blocks(mesh, chain, owner):
             last = np.searchsorted(s, 0.6) if end == 0 else np.searchsorted(s, s[-1] - 0.6)
             tangent = points[chain[end]] - points[chain[min(max(last, 1), n - 2)]]
             tangent /= np.linalg.norm(tangent)
-            tangent[2] = min(tangent[2], -0.6)  # a flat end still meets the ground within a few metres
+            tangent[2] = min(tangent[2], -0.8)  # a flat end still meets the ground close by, as the compact shoes of Striatus
             ground = points[chain[end]][2] - 0.5 * DEPTH
             flat = [p + max(p[2] - ground, 0.0) / -tangent[2] * tangent for p in ring]
             shoes.append(loft([ring, flat] if end == -1 else [flat, ring]))
     return walls, shoes
 
 
-def steps(mesh, owner):
-    """The wooden steps on the deck, as on Striatus (Dell'Endice et al. 2023, Fig. 2): the top of the deck sliced by
-    horizontal planes RISE apart. Every slice between two planes becomes a flat tread at the height of the upper plane,
-    and every contour where the deck crosses a plane a plumb riser up to the next, so the steps run across the walkway
-    wherever it climbs and flatten out to one landing at the crown. One mesh per deck block, so that the joints between
-    the blocks run through the steps."""
-    points = np.array(mesh.vertices_attributes("xyz"))
-    top = {v: points[v] + 0.5 * DEPTH * np.array(mesh.vertex_normal(v)) for v in mesh.vertices()}
-    base = min(p[2] for p in top.values())
-    blocks = {}
-    for f, block in zip(mesh.faces(), owner):
-        blocks.setdefault(block, []).append(f)
-    return [block_steps(mesh, faces, top, base) for faces in blocks.values()]
+def steps(mesh, feet):
+    """The wooden steps, as built on Striatus: straight treads across the walkway, one RISE above the last, from every
+    foot up the leg until the deck flattens out (a run over RUN); the printed deck stays bare above and shows under
+    the open risers. Every tread a board TREAD thick, as wide as the walkway between the balustrades."""
+    from matplotlib.path import Path
+    from scipy.interpolate import LinearNDInterpolator
 
+    top = np.array([np.array(mesh.vertex_coordinates(v)) + 0.5 * DEPTH * np.array(mesh.vertex_normal(v)) for v in mesh.vertices()])
+    height = LinearNDInterpolator(top[:, :2], top[:, 2])
+    xyz = np.array(mesh.vertices_attributes("xyz"))
+    key = {v: i for i, v in enumerate(mesh.vertices())}
+    loops = [Path(xyz[[key[v] for v in loop], :2]) for loop in mesh.vertices_on_boundaries()]
 
-def block_steps(mesh, faces, top, base):
-    """The steps on the faces of one deck block (see steps)."""
-    vertices, polygons = [], []
-    index = {}
+    def inside(p):  # even-odd over the boundaries: in the deck, not in an opening
+        return sum(loop.contains_point(p) for loop in loops) % 2 == 1
 
-    def add(polygon):  # welded, so the edges of the treads and risers show
-        face = []
-        for p in polygon:
-            key = tuple(np.round(p, 5))
-            if key not in index:
-                index[key] = len(vertices)
-                vertices.append([float(x) for x in p])
-            if not face or face[-1] != index[key]:
-                face.append(index[key])
-        face = face[:-1] if len(face) > 1 and face[0] == face[-1] else face
-        if len(face) > 2:
-            polygons.append(face)
+    def across(p, w):  # the walkway through p, square to the leg: how far it reaches to either free edge
+        reach = []
+        for sign in (1, -1):
+            t = 0.0
+            while t < LEG and inside(p + (t + 0.02) * sign * w):
+                t += 0.02
+            reach.append(t - 0.03)
+        return reach
 
-    def clip(polygon, level, keep_above):  # the part of a polygon above or below a horizontal plane
-        out = []
-        for a, b in zip(polygon, polygon[1:] + polygon[:1]):
-            ina, inb = (a[2] >= level) == keep_above, (b[2] >= level) == keep_above
-            if ina:
-                out.append(a)
-            if ina != inb:
-                out.append(a + (level - a[2]) / (b[2] - a[2]) * (b - a))
-        return out
-
-    for f in faces:
-        corners = [top[v] for v in mesh.face_vertices(f)]
-        for k in range(len(corners) - 2):  # a fan of triangles
-            triangle = [corners[0], corners[k + 1], corners[k + 2]]
-            low, high = min(p[2] for p in triangle), max(p[2] for p in triangle)
-            for band in range(int((low - base) // RISE), int((high - base) // RISE) + 1):
-                bottom, upper = base + band * RISE, base + (band + 1) * RISE
-                piece = clip(clip(triangle, bottom, True), upper, False)
-                if len(piece) > 2:
-                    add([np.array([p[0], p[1], upper]) for p in piece])
-                    for a, b in zip(piece, piece[1:] + piece[:1]):  # the riser where the deck crosses the lower plane
-                        if abs(a[2] - bottom) < 1e-9 and abs(b[2] - bottom) < 1e-9 and band > 0:
-                            add([a, b, np.array([b[0], b[1], upper]), np.array([a[0], a[1], upper])])
-    return Mesh.from_vertices_and_faces(vertices, polygons)
+    boards = []
+    for foot, inward in feet:
+        u = inward / np.linalg.norm(inward)
+        w = np.array([-u[1], u[0]])
+        reach = 0.6 * np.linalg.norm(inward)
+        s = np.arange(0.25, reach, 0.01)  # from just inside the end of the deck
+        z = np.array([height(*(foot + t * u)) for t in s], dtype=float).ravel()
+        if np.isnan(z[0]):
+            continue
+        level, start = z[0], s[0]
+        first = across(foot + start * u, w)
+        for t, h in zip(s, z):
+            if np.isnan(h) or h < level - 0.01:
+                break
+            if h >= level + RISE:  # the deck has climbed one step: a tread from start to t, at the new level
+                a, b = across(foot + start * u, w), across(foot + t * u, w)
+                if t - start > RUN or max(b[0] / first[0], b[1] / first[1]) > 1.5:  # flat, or the leg opens into a node
+                    break
+                level += RISE
+                corners = [foot + start * u + a[0] * w, foot + t * u + b[0] * w, foot + t * u - b[1] * w, foot + start * u - a[1] * w]
+                boards.append(loft([[[*c, level - TREAD] for c in corners], [[*c, level] for c in corners]]))
+                start = t
+    return boards
 
 
 def joint_sections(mesh, owner):
@@ -494,26 +488,26 @@ def halves(mesh, lines, scale):
 
 
 def plates(mesh, supports, shoes, feet):
-    """The steel base plate under every foot (Dell'Endice et al. 2023, Fig. 15): a flat rectangle on the ground, along
-    the leg, under the end of the deck and the two steel shoes, PLATE thick, its top at the ground."""
+    """The foundation under every foot, as built on Striatus: one thin concrete slab on the ground, square to the leg,
+    under the end of the deck and its two steel shoes, PAD thick, MARGIN wider all round and a landing LANDING deep in
+    front of the first step. The steel base plate lies under the deck, out of sight, and is left out."""
     points = np.array(mesh.vertices_attributes("xyz"))
     ends = [p for shoe in shoes for p in np.array(shoe.vertices_attributes("xyz"))]
     result = []
     for foot, inward in feet:
         near = [points[v] for v in supports if np.linalg.norm(points[v][:2] - foot) < LEG]
-        near += [p for p in ends if np.linalg.norm(p[:2] - foot) < LEG and p[2] < min(q[2] for q in near) + 0.05] if near else []
         if not near:
             continue
-        ground = min(points[v][2] for v in supports if np.linalg.norm(points[v][:2] - foot) < LEG) - 0.5 * DEPTH
+        ground = min(q[2] for q in near) - 0.5 * DEPTH
+        near += [p for p in ends if np.linalg.norm(p[:2] - foot) < LEG and p[2] < ground + 0.05]
         u = inward / np.linalg.norm(inward)
         w = np.array([-u[1], u[0]])
         xy = np.array([q[:2] - foot for q in near])
         a, b = xy @ u, xy @ w
-        lo, hi = np.array([a.min() - 0.15, b.min() - 0.15]), np.array([a.max() + 0.25, b.max() + 0.15])
+        lo = np.array([a.min() - LANDING, b.min() - MARGIN])
+        hi = np.array([a.max() + MARGIN, b.max() + MARGIN])
         corners = [foot + x * u + y * w for x, y in ((lo[0], lo[1]), (hi[0], lo[1]), (hi[0], hi[1]), (lo[0], hi[1]))]
-        result.append(loft([[[*c, ground - PLATE] for c in corners], [[*c, ground] for c in corners]]))
-        pad = [foot + x * u + y * w for x, y in ((lo[0] - 0.3, lo[1] - 0.3), (hi[0] + 0.3, lo[1] - 0.3), (hi[0] + 0.3, hi[1] + 0.3), (lo[0] - 0.3, hi[1] + 0.3))]
-        result.append(loft([[[*c, ground - PLATE - PAD] for c in pad], [[*c, ground - PLATE] for c in pad]]))  # the concrete pad under it
+        result.append(loft([[[*c, ground - PAD] for c in corners], [[*c, ground] for c in corners]]))
     return result
 
 
@@ -551,7 +545,7 @@ def materialise(skeleton, form, lines):
             if sum(np.allclose(p[:2], e[:2]) for e in ends) == 1:
                 feet.append((scale * np.array(p[:2]), scale * (np.array(q[:2]) - np.array(p[:2]))))
     return {
-        "steps": steps(mesh, owner),
+        "steps": steps(mesh, feet),
         "plates": plates(mesh, supports, shoes, feet),
         "deck": deck_blocks(mesh, owner),
         "balustrades": [block for walls, _ in edges for block in walls],
@@ -592,15 +586,13 @@ def show(bridges, spacing=22.0, columns=3, view=None):
     for k, (name, parts) in enumerate(bridges.items()):
         move = Translation.from_vector([spacing * (k % columns), -spacing * (k // columns), 0])
         group = viewer.scene.add_group(name=name)
-        for key, shade in (("deck", 70), ("steps", 80), ("balustrades", 45), ("shoes", 15), ("plates", 25), ("floors", 85)):
+        for key, shade in (("deck", 70), ("steps", 30), ("balustrades", 45), ("shoes", 50), ("plates", 75), ("floors", 85)):
             for block in parts.get(key, []):
                 group.add(block.transformed(move), facecolor=Color.grey().lightened(shade), show_lines=False)
                 for edge in block.edges():
                     faces = block.edge_faces(edge)
-                    joint = key == "steps" and None in faces  # the edge of the steps of one deck block: a joint
-                    if joint or None not in faces and abs(np.dot(block.face_normal(faces[0]), block.face_normal(faces[1]))) < 0.5:
-                        line = Line(*block.edge_coordinates(edge)).transformed(move)
-                        group.add(line, linecolor=Color.grey().darkened(80 if joint else 50), linewidth=2 if joint else 1)
+                    if None not in faces and abs(np.dot(block.face_normal(faces[0]), block.face_normal(faces[1]))) < 0.5:
+                        group.add(Line(*block.edge_coordinates(edge)).transformed(move), linecolor=Color.grey().darkened(50), linewidth=1)
         for half in parts.get("halves", []):
             group.add(half.transformed(move), linecolor=Color.grey().darkened(30), linewidth=1)
         for tie in parts["ties"]:
