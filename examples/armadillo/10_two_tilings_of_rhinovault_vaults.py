@@ -498,7 +498,7 @@ def course_voussoirs(V, T, phi, levels, H, W, thick, boundary, place=None, colle
     nt /= np.linalg.norm(nt, axis=1)[:, None]
     nt[nt[:, 2] < 0] *= -1
     pmin, pmax = phi[T].min(1), phi[T].max(1)
-    blocks, prev_joints = [], np.zeros((0, 3))
+    blocks, found, prev_joints = [], [], np.zeros((0, 3))
     nb = len(levels) - 1
     for k in range(nb):
         lo, hi = levels[k], levels[k + 1]
@@ -507,6 +507,12 @@ def course_voussoirs(V, T, phi, levels, H, W, thick, boundary, place=None, colle
         tri = np.where((pmax >= lo) & (pmin <= hi))[0]
         mid = isolines(V, T, phi, (levels[k] + levels[k + 1]) / 2)
         mid = [(P, closed) for P, closed in mid if len(P) > 2]
+        # a middle line that runs almost all the way round and ends twice on the same free edge is closed over the
+        # gap: else the arc length of the band between its two ends jumps from 0 to the full length there, and the
+        # head joints of the whole course crowd into thin strips at that edge
+        for i, (P, closed) in enumerate(mid):
+            if not closed and np.linalg.norm(P[0] - P[-1]) < 0.15 * np.linalg.norm(np.diff(P, axis=0), axis=1).sum():
+                mid[i] = (np.vstack([P, P[:1]]), True)
         if not mid:
             continue
         bv = np.unique(T[tri])
@@ -559,6 +565,26 @@ def course_voussoirs(V, T, phi, levels, H, W, thick, boundary, place=None, colle
                 cuts = list(best[1]) if best else []
             if cuts:
                 new_joints.append(pts_at(P, np.array(cuts)))
+                # head joints straight: near every cut, arc length is replaced by the distance to the plane through
+                # the cut point square to the course (containing the surface normal), so the joint is one clean cut
+                xs = V[vs]
+                for c in cuts:
+                    pc = pts_at(P, np.array([c]))[0]
+                    tan = pts_at(P, np.array([c + 0.05]))[0] - pts_at(P, np.array([c - 0.05]))[0]
+                    near = np.linalg.norm(xs - pc, axis=1) < 0.3
+                    close = [t for t in tt if near[np.searchsorted(vs, T[t][0])]]
+                    nrm = nt[close].mean(0) if close else nt[tt].mean(0)
+                    nrm /= np.linalg.norm(nrm)
+                    tan -= (tan @ nrm) * nrm
+                    tan /= np.linalg.norm(tan) + 1e-12
+                    ds = s - c
+                    if closed:
+                        ds = (ds + L / 2) % L - L / 2
+                    m = np.abs(ds) < W / 3
+                    s[m] = c + (xs[m] - pc) @ tan
+                    if closed:
+                        s[m] %= L
+                sv = dict(zip(vs.tolist(), s))
             # intervals
             if closed and cuts:
                 iv = [(cuts[i], cuts[i + 1]) for i in range(len(cuts) - 1)] + [(cuts[-1], cuts[0] + L)]
@@ -607,12 +633,72 @@ def course_voussoirs(V, T, phi, levels, H, W, thick, boundary, place=None, colle
                         area[i] = 0
             for polys in pieces:
                 if polys:
-                    mesh, loops = solid(polys, thick)
-                    if collect is not None:
-                        collect.append((k, polys))
-                    blocks.append((len(blocks), mesh, loops))
+                    found.append((k, polys))
         prev_joints = np.vstack(new_joints) if new_joints else np.zeros((0, 3))
+    for k, polys in attach_fragments(found, 0.3 * H * W):
+        mesh, loops = solid(polys, thick)
+        if collect is not None:
+            collect.append((k, polys))
+        blocks.append((len(blocks), mesh, loops))
     return blocks
+
+
+def attach_fragments(found, small):
+    """A voussoir whose surface piece falls apart keeps its largest part; every other part (a thin strip where a
+    course runs out along a free edge, claimed by a far part of its course), and every voussoir smaller than small (the
+    thin tips of courses that run out next to the end of a support), joins the voussoir it shares the longest border
+    with, so no stack of thin strips is left."""
+    def key(p):
+        return tuple(np.round(p, 6))
+
+    parts = []                                           # (course, polys, area, main)
+    for k, polys in found:
+        n = len(polys)
+        parent = list(range(n))
+
+        def root(i):
+            while parent[i] != i:
+                parent[i] = parent[parent[i]]
+                i = parent[i]
+            return i
+
+        owner = {}
+        for i, poly in enumerate(polys):
+            for q in poly:
+                j = owner.setdefault(key(q[0]), i)
+                parent[root(i)] = root(j)
+        groups = {}
+        for i in range(n):
+            groups.setdefault(root(i), []).append(polys[i])
+        groups = sorted(groups.values(), key=lambda g: -sum(poly_area(p) for p in g))
+        for gi, g in enumerate(groups):
+            a = sum(poly_area(p) for p in g)
+            parts.append([k, g, a, gi == 0 and a >= small])
+    keys = [{key(q[0]) for p in g for q in p} for _, g, _, _ in parts]
+    owner = {}
+    for i, ks in enumerate(keys):
+        for x in ks:
+            owner.setdefault(x, []).append(i)
+    target = list(range(len(parts)))
+    for i in sorted((i for i in range(len(parts)) if not parts[i][3]), key=lambda i: parts[i][2]):
+        shared = {}
+        for x in keys[i]:
+            for j in owner[x]:
+                if j != i:
+                    shared[j] = shared.get(j, 0) + 1
+        if shared:
+            target[i] = max(shared, key=lambda j: (parts[j][3], shared[j]))
+    def final(i):
+        seen = set()
+        while target[i] != i and i not in seen:
+            seen.add(i)
+            i = target[i]
+        return i
+    out = {}
+    for i, (k, g, _, _) in enumerate(parts):
+        f = final(i)
+        out.setdefault(f, [parts[f][0], []])[1].extend(g)
+    return [tuple(v) for v in out.values()]
 
 
 def staggered_voussoirs(X, faces, supports, thick=THICK):
