@@ -15,7 +15,7 @@ The uneven tree of step 4 becomes a bridge in the way Striatus was materialised 
    wide at the foot and leaning in at the top, as the balustrade arches of Striatus, which lean towards each other and
    are held by the deck (Fig. 5). Their section is the hollow printed profile of Striatus traced from the print paths
    (Bhooshan et al. 2022, Fig. 14f): 1.22 m high, narrow at the top and leaning in, flaring out to a foot 0.6 m wide,
-   a ledge under the deck, its walls 25 mm thick with zigzag ribs inside. They are cut on the deck joints along the
+   a ledge under the deck, its walls 25 mm thick, hollow inside. They are cut on the deck joints along the
    edge, so every wall block matches one deck block of the tiling, and every block is lofted through its sections,
    flat at both ends.
 3. Smooth arches: the pattern is split in four once more, and every free edge is one smooth curve from foot to foot
@@ -52,10 +52,10 @@ SECTION = np.array([[0.06, 0.952], [0.0, 0.952], [-0.1, 0.852], [-0.04, 0.448], 
 
 PROFILE = SECTION  # the profile as printed: straight sides with sharp corners, as on Striatus
 CORNERS = [i for i in range(len(SECTION)) if np.degrees(np.arccos(np.clip((SECTION[i] - SECTION[i - 1]) @ (SECTION[(i + 1) % len(SECTION)] - SECTION[i]) / np.linalg.norm(SECTION[i] - SECTION[i - 1]) / np.linalg.norm(SECTION[(i + 1) % len(SECTION)] - SECTION[i]), -1, 1))) > 30]  # its sharp corners, drawn along the walls
-RIBS = np.array([[[-0.068, 0.756], [0.18, 0.42]], [[-0.02, 0.388], [0.192, 0.308]], [[0.052, 0.072], [0.432, 0.052]], [[0.064, -0.104], [0.18, -0.184]]])  # the zigzag ribs inside it (Fig. 14f)
 WALL = 0.025  # the thickness of the printed walls of the profile, in metres
 LEG = 3.0  # the widest a foot may be, in metres; a wider bridge is scaled down
-SMOOTH = 0.8  # the free edges are smoothed over about this length, in metres
+SMOOTH = (1.2, 1.2, 2.5)  # the free edges are smoothed over about this length in plan and in height, in metres, so
+# they turn as the B-spline boundary of the subdivided guide mesh of Striatus does, and rise and fall without waves
 REFINE = 1  # every face of the pattern split in four once more, so that the blocks are smooth
 SMALL = 0.4  # the area of a block too small to stand on its own, in square metres
 # The printed section of a deck block across the walkway, traced from Bhooshan et al. 2022, Fig. 13f: a top and a
@@ -220,6 +220,12 @@ def surface(skeleton, form, lines):
     return mesh, owner, supports, scale
 
 
+def gauss(gap, values, width):
+    """Values smoothed with a Gaussian of `width` over the distances `gap` between the points."""
+    weights = np.exp(-0.5 * (gap / width) ** 2)
+    return weights @ values / weights.sum(axis=1)
+
+
 def refined(mesh, owner, supports):
     """Every face split into quads at its centre and the middles of its edges, each owned by the block of its face;
     then every free edge made one smooth curve from foot to foot."""
@@ -245,7 +251,7 @@ def refined(mesh, owner, supports):
     supports = {index[v] for v in supports} | {k for pair, k in middle.items() if pair <= supports}
     fine = Mesh.from_vertices_and_faces([p.tolist() for p in points], faces)
     # every free edge one smooth curve from foot to foot, so that the balustrade on it is swept smoothly along the whole
-    # arch: the edge is smoothed with a Gaussian of SMOOTH m along its length, only the straight line of every foot
+    # arch: the edge is smoothed with a Gaussian of SMOOTH m along its length (longer in height), only the straight line of every foot
     # held, so the kinks at the corners of the blocks are gone and the edge runs on down to the corner of its foot
     # with the curvature of the arch, without turning flat along the ground
     on_ground = foot_edges(fine, supports)
@@ -304,20 +310,16 @@ def refined(mesh, owner, supports):
             if closed:  # around an opening: the curve wraps around
                 gap = np.abs(t[:-1, None] - t[None, :-1])
                 gap = np.minimum(gap, t[-1] - gap)
-                weights = np.exp(-0.5 * (gap / SMOOTH) ** 2)
-                smooth = weights @ xyz[:-1] / weights.sum(axis=1)[:, None]
+                smooth = np.stack([gauss(gap, xyz[:-1, c], width) for c, width in enumerate(SMOOTH)], axis=1)
                 for v, q in zip(chain[:-1], smooth):
                     fine.vertex_attributes(v, "xyz", q.tolist())
                 continue
-            for end in (t, t[-1] - t):  # the edge rises from each foot at least as steeply as 1.5 m up it, never flat
-                ramp = np.interp(1.5, end[::-1], xyz[::-1, 2]) if end[0] > end[-1] else np.interp(1.5, end, xyz[:, 2])
-                xyz[:, 2] = np.where(end < 1.5, np.maximum(xyz[:, 2], ramp * end / 1.5), xyz[:, 2])
             # smoothed with the curve run on beyond each end by its point reflection, so its ends and the directions
             # in which it leaves them are kept
             ts = np.concatenate([-t[:0:-1], t, 2 * t[-1] - t[-2::-1]])
             ps = np.concatenate([2 * xyz[0] - xyz[:0:-1], xyz, 2 * xyz[-1] - xyz[-2::-1]])
-            weights = np.exp(-0.5 * ((t[:, None] - ts[None, :]) / SMOOTH) ** 2)
-            smooth = weights @ ps / weights.sum(axis=1)[:, None]
+            # a short edge, as over a small arch, is smoothed over less, so it keeps its arch
+            smooth = np.stack([gauss(t[:, None] - ts[None, :], ps[:, c], min(width, t[-1] / 6)) for c, width in enumerate(SMOOTH)], axis=1)
             for v, q in zip(chain[1:-1], smooth[1:-1]):
                 fine.vertex_attributes(v, "xyz", q.tolist())
     return fine, owners, supports
@@ -456,22 +458,12 @@ def balustrade_blocks(mesh, chain, owner):
     sections = []
     for v, (out, z) in zip(chain, frames):
         sections.append([points[v] + x * out + y * z for x, y in PROFILE])
-    # the printed walls of the profile, as on Striatus: one smooth wall WALL thick along its outline, and the zigzag
-    # ribs inside, each a thin strip
-    ribs = []
-    for a, b in RIBS:  # each rib stops at the inside of the walls it joins, so nothing shows through them
-        d = (b - a) / np.linalg.norm(b - a)
-        ribs.append((a + 0.6 * WALL * d, b - 0.6 * WALL * d))
-    strips2d = []
-    for a, b in ribs:
-        across = np.array([b[1] - a[1], a[0] - b[0]]) / np.linalg.norm(b - a) * 0.5 * WALL
-        strips2d.append([a - across, b - across, b + across, a + across])
+    # the printed wall of the profile, WALL thick along its outline, hollow inside
     tangent = np.roll(PROFILE, -1, axis=0) - np.roll(PROFILE, 1, axis=0)
     normal = np.stack([tangent[:, 1], -tangent[:, 0]], axis=1) / np.linalg.norm(tangent, axis=1)[:, None]
     normal *= np.sign(np.sum(normal * (PROFILE - PROFILE.mean(axis=0))))  # outward
     rims = [PROFILE + 0.5 * WALL * normal, PROFILE - 0.5 * WALL * normal]
     rims = [[[points[v] + x * out + y * z for x, y in rim] for v, (out, z) in zip(chain, frames)] for rim in rims]
-    walls2d = [[[points[v] + x * out + y * z for x, y in strip] for v, (out, z) in zip(chain, frames)] for strip in strips2d]
     # the deck block along every edge of the chain, and the joints where it changes
     face_of = {}
     for f, block in zip(mesh.faces(), owner):
@@ -486,10 +478,9 @@ def balustrade_blocks(mesh, chain, owner):
     walls = []
     for start, end in zip(cuts, cuts[1:]):  # every block flat at both ends, its walls lofted along the edge
         outer, inner = (rim[start : end + 1] for rim in rims)
-        wall = joined([shell(outer, inner)] + [loft(strip[start : end + 1]) for strip in walls2d])
+        wall = shell(outer, inner)
         rows, count = len(outer), len(outer[0])  # its outline: the rings of its two flat ends and its sharp edges
         rings = [((k * rows + r) * count, count) for k in (0, 1) for r in (0, rows - 1)]
-        rings += [(2 * rows * count + (j * rows + r) * 4, 4) for j in range(len(walls2d)) for r in (0, rows - 1)]
         outline = [(a + i, a + (i + 1) % n) for a, n in rings for i in range(n)]
         outline += [(r * count + i, (r + 1) * count + i) for i in CORNERS for r in range(rows - 1)]  # its sharp edges
         wall.attributes["outline"] = outline
@@ -552,17 +543,6 @@ def joint_sections(mesh, owner):
             for block in pairs[frozenset(chain[:2])]:
                 result.setdefault(block, []).extend(lines)
     return result
-
-
-def loft(rings):
-    """A closed mesh through a row of sections with the same number of points, capped at both ends."""
-    count = len(rings[0])
-    polygons = []
-    for r in range(len(rings) - 1):
-        p, q = r * count, (r + 1) * count
-        polygons += [[p + i, p + (i + 1) % count, q + (i + 1) % count, q + i] for i in range(count)]
-    polygons += [list(range(count))[::-1], list(range((len(rings) - 1) * count, len(rings) * count))]
-    return Mesh.from_vertices_and_faces([list(map(float, p)) for ring in rings for p in ring], polygons)
 
 
 def shell(outer, inner):
