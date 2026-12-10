@@ -174,14 +174,30 @@ def walkway(lines, feet, foot, walk=WALK):
     ab = np.array([line.end[:2] for line in lines], float) - a
     leaves = [p for p, _ in feet]
     span, taper, fillet = walk
+    # a leg's line runs on past its foot, so that its edges reach the foot straight (no round end to bend them)
+    leaf = lambda q: any(np.linalg.norm(q - p) < 1e-6 for p in leaves)  # noqa: E731
+    low = np.array([-np.inf if leaf(q) else 0.0 for q in a])
+    high = np.array([np.inf if leaf(q) else 1.0 for q in a + ab])
 
     def edge(p):
-        t = np.clip(((p - a) * ab).sum(1) / (ab * ab).sum(1), 0, 1)
+        t = np.clip(((p - a) * ab).sum(1) / (ab * ab).sum(1), low, high)
         d = np.linalg.norm(a + t[:, None] * ab - p, axis=1)
         nearest = -fillet * np.log(np.exp(-d / fillet).sum())  # the smooth minimum: a round fillet at every node
         return nearest - min(span, foot + taper * min(np.linalg.norm(p - leaf) for leaf in leaves))
 
     return edge
+
+
+def onto_edge(edge, p):
+    """The point p in plan moved onto the designed edge (Newton along the gradient of `edge`)."""
+    p = np.array(p, float)
+    for _ in range(30):
+        value = edge(p)
+        if abs(value) < 1e-6:
+            break
+        g = np.array([edge(p + [1e-5, 0]) - value, edge(p + [0, 1e-5]) - value]) / 1e-5
+        p = p - value * g / (g @ g)
+    return p
 
 
 def designed(form, edge):
@@ -193,14 +209,7 @@ def designed(form, edge):
         if sum(1 for f in form.edge_faces((u, v)) if f is not None and form.face_attribute(f, "_is_loaded")) == 1:
             free.update((u, v))
     for v in free - fixed:
-        p = np.array(form.vertex_coordinates(v)[:2])
-        for _ in range(30):
-            value = edge(p)
-            g = np.array([edge(p + [1e-5, 0]) - value, edge(p + [0, 1e-5]) - value]) / 1e-5
-            p = p - value * g / (g @ g)
-            if abs(value) < 1e-6:
-                break
-        form.vertex_attributes(v, "xy", p.tolist())
+        form.vertex_attributes(v, "xy", onto_edge(edge, form.vertex_coordinates(v)[:2]).tolist())
         fixed.add(v)
     inside = [v for v in form.vertices() if v not in fixed]
     for _ in range(300):
@@ -256,11 +265,13 @@ def thrust(skeleton, lines, feet, half, rise, ladder=((0.0, STIFF),), rail=None,
     return form, force, scale
 
 
-def middle_surface(pattern, form, scale=1.0):
+def middle_surface(pattern, form, scale=1.0, edge=None):
     """The deck's middle surface: the pattern with the coordinates of the thrust network. The two corners of every foot,
     which compas_tna leaves out of the form diagram, go on the ground where the line of the foot meets the side edge of
     the leg run on straight, so the free edge reaches the ground without a kink (inferred). The whole is scaled by
-    `scale`. Returns the mesh and its vertices on the ground."""
+    `scale`. With a designed `edge`, the free edges are put back on it in plan (compas_tna moved them up to 0.15 m; the
+    legs then run straight to their feet as built, petras 2026-12-10: the handrail looked bent). Returns the mesh and its
+    vertices on the ground."""
     mesh = pattern.copy()
     ground = set()
     for v in mesh.vertices():
@@ -268,6 +279,10 @@ def middle_surface(pattern, form, scale=1.0):
             mesh.vertex_attributes(v, "xyz", form.vertex_coordinates(v))
             if form.vertex_attribute(v, "is_support"):
                 ground.add(v)
+    if edge:
+        for v in mesh.vertices_on_boundary():
+            if form.has_vertex(v) and v not in ground:
+                mesh.vertex_attributes(v, "xy", onto_edge(edge, mesh.vertex_coordinates(v)[:2]).tolist())
     for v in mesh.vertices():
         if form.has_vertex(v):
             continue
@@ -1295,7 +1310,7 @@ def bridge(lines, half=HALF, length=SEGMENT, rise=RISE, ladder=((0.0, STIFF),), 
     rail = CONCRETE * section_area(RAIL[0] + 0.5 * RAIL[1])  # the balustrades' weight, about 4 kN/m
     edge = walkway(lines, feet, foot, walk) if walk else None
     form, force, scale = thrust(skeleton, lines, feet, half, rise, ladder, rail, edge)
-    mesh, ground = middle_surface(skeleton.pattern, form)
+    mesh, ground = middle_surface(skeleton.pattern, form, edge=edge)
     factor = 1.0
     if widest:  # the width of every foot: the spread of the ground vertices nearest to its leaf
         by_foot = {}
@@ -1304,7 +1319,7 @@ def bridge(lines, half=HALF, length=SEGMENT, rise=RISE, ladder=((0.0, STIFF),), 
             by_foot.setdefault(min(range(len(feet)), key=lambda k: np.linalg.norm(feet[k][0] - xy)), []).append(xy)
         width = max(max(np.linalg.norm(a - b) for a in run for b in run) for run in by_foot.values())
         factor = min(1.0, widest / width)
-        mesh, ground = middle_surface(skeleton.pattern, form, factor)
+        mesh, ground = middle_surface(skeleton.pattern, form, factor, edge)
     straighten(mesh, block, spine)
     quads = grids(mesh, coarse, parent)
     block_of = {}
