@@ -4,26 +4,25 @@ The slide "Skeleton topologies as bridges" (BRG-teaching/Teaching, Striatus case
 as bridges: Y, X, star, H, a ring of four lines around an opening, and three open trees (forked tree, comb, chain).
 Their layout rules are the slide's own (step 4): every graph scaled up for room between its walkways, walkways 2.6 m
 wide at the nodes, lines cut into segments about one walkway long, the free edges relaxed as stiff cables with the faces
-pulling harder at the nodes (softened in steps until horizontal equilibrium holds), a 3.5 m crown, the whole bridge then
-scaled down evenly until its widest foot is 3 m across. Everything after the thrust network is step 7's, unchanged:
-one deck block per segment (a pentagon at every node, three in a Y; four at a node of four lines, and so on), joints
-split at the spine into two flat halves, deck depth from 0.25 m at the feet to 0.115 m at the crown, the balustrade
+pulling harder at the nodes (softened in steps until horizontal equilibrium holds), a 3.5 m crown (lowered to 2.8, 2.2
+or 1.8 m where a joint would bow more than 5 cm in plan or a balustrade fold by more than 25 deg between sections), the
+whole bridge then scaled down evenly until its widest foot is 3 m across. Everything after the thrust network is step 7's, unchanged:
+one deck block per segment (a pentagon at every node, three in a Y; four at a node of four lines, and so on), every
+joint one plane, the guide mesh made fair, every block a closed NURBS solid (laika_py), deck depth from 0.25 m at the feet to 0.115 m at the crown, the balustrade
 section as built swept along every free edge, cut at the middle of every deck block (staggered by half a block).
 
 What changes from graph to graph: the number of nodes and their valence (the number of blocks meeting at a node and
 of joint spokes radiating from it), the number of free edges (one balustrade arch each, from foot to foot, and a closed
 ring of balustrade around an opening, cut all round), and the number of blocks.
 
-    pip install compas compas_tna compas_skeleton compas_viewer
-    python 08_topology_variants.py
+    pip install compas compas_tna compas_skeleton scipy git+https://github.com/petrasvestartas/laika_py
+    python 08_topology_variants.py          # opens all eight in laika-viewer (github.com/petrasvestartas/laika)
     ONLY=Y python 08_topology_variants.py   # one graph only
 """
 import math
 import os
 
-from compas.colors import Color
 from compas.geometry import Line
-from compas.geometry import Translation
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SHOW_VARIANTS = globals().get("SHOW", True)
@@ -77,7 +76,10 @@ graphs = {
 # 2. the layout rules of the slide (step 4)
 WALKWAY = 1.3  # half the walkway at the nodes, before scaling
 LENGTH = 2.6  # segments about one walkway long: one deck block each
-CROWN = 3.5  # the rise of the deck, before scaling
+CROWNS = (3.5, 2.8, 2.2, 1.8)  # the rise of the deck, before scaling: the slide's 3.5 m, lowered step by step where
+# the blocks break (petras 2026-12-10: "if vertical equilibrium is too big make it low height")
+BOW = 0.05  # a joint half may bow this far in plan (m) from its straight chord (a steep, dished leg bends it)
+TURN = 25.0  # a balustrade may turn this far (deg) from one section to the next; more and its blocks fold
 WIDEST = 3.0  # the widest foot after scaling, in metres
 LADDER = ((25.0, 80.0), (12.5, 80.0), (6.25, 80.0), (3.125, 40.0), (0.0, 20.0))  # (pull at the nodes, stiff edges)
 
@@ -85,25 +87,23 @@ variants = {}
 for name, graph in graphs.items():
     if ONLY and name != ONLY:
         continue
-    variants[name] = bridge(graph, half=WALKWAY, length=LENGTH, rise=CROWN, ladder=LADDER, widest=WIDEST, foot=None)
-    report(f"8. {name} (scaled {variants[name]['factor']:.2f})", variants[name])
+    for crown in CROWNS:  # the highest crown whose blocks hold
+        parts = bridge(graph, half=WALKWAY, length=LENGTH, rise=crown, ladder=LADDER, widest=WIDEST, foot=None)
+        turn = max((max(arch["turns"]) for arch in parts["arches"] if arch["turns"]), default=0.0)
+        if parts["checks"]["bow"] <= BOW and turn <= TURN:
+            break
+    variants[name] = parts
+    report(f"8. {name} (crown {crown} m, scaled {parts['factor']:.2f})", parts)
+    parts["solids"] = breps(parts)
+    print(f"   {len(parts['solids'])} NURBS solids, {sum(solid.is_valid() and solid.is_solid() for solid in parts['solids'])} valid and closed")
 
-# viewer: the bridges on a grid, blocks in grey, darker balustrades, every block outlined
+# viewer: the bridges on a grid in the laika viewer
 if SHOW_VARIANTS:
-    from compas_viewer import Viewer
+    from laika_py import Xform
 
-    viewer = Viewer()
-    viewer.config.renderer.show_grid = False
     spacing, columns = 24.0, 4
-    for k, (name, parts) in enumerate(variants.items()):
-        move = Translation.from_vector([spacing * (k % columns), -spacing * (k // columns), 0])
-        group = viewer.scene.add_group(name=name)
-        blocks = [(mesh, 70) for mesh in parts["deck"].values()] + [(mesh, 45) for arch in parts["arches"] for mesh in arch["rails"]]
-        for mesh, shade in blocks:
-            group.add(mesh.transformed(move), facecolor=Color.grey().lightened(shade), show_lines=False)
-            for u, v in mesh.attributes["outline"]:
-                group.add(Line(mesh.vertex_coordinates(u), mesh.vertex_coordinates(v)).transformed(move), linecolor=Color.grey().darkened(50), linewidth=1)
-    middle = [spacing * (columns - 1) / 2, -spacing / 2, 0]
-    viewer.renderer.camera.target = middle
-    viewer.renderer.camera.position = [middle[0], middle[1] - 40, 45]
-    viewer.show()
+    solids = []
+    for k, parts in enumerate(variants.values()):
+        move = Xform.translation(MM * spacing * (k % columns), -MM * spacing * (k // columns), 0.0)
+        solids += [solid.transformed(move) for solid in parts["solids"]]
+    show(solids, "Striatus topologies")

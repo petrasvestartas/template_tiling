@@ -48,14 +48,21 @@ local file 14 is the paper's Fig. 18. This note uses the paper's numbers.
    density 7 against 1 inside (inferred: fitted to the as-built plan). Horizontal equilibrium uses the dual force
    diagram with the form diagram free to move a little (alpha 95). Vertical equilibrium is solved for a 2.2 m rise,
    with self-weight (t = 0.16 m equivalent solid, from step 1) plus the balustrade line load.
-5. **Joints straight in plan**: each joint (boundary to boundary across a walkway, or node to edge) is made straight
-   in plan, with its vertices put back on the thrust surface in height.
+5. **Fair guide mesh** (B Fig. 9 draws the guide mesh as a smooth subdivision surface; the thrust network alone is not
+   fair at the scale of a block):
+   - every foot is one straight line on the ground, its vertices evenly spaced;
+   - every free edge and every spine is one least-squares cubic B-spline (a span every 2 m), its vertices respread
+     evenly by arc length between the joints;
+   - every joint is one plane through its spine vertex (or node), square to the deck there and running across the
+     walkway. Its ends slide along the free-edge splines onto the plane, its other points are slid in plan onto it;
+   - the vertices inside each block are spread evenly between these lines (Laplacian).
 6. **Deck blocks**: a block is the faces of one segment's two coarse quads (B Figs. 7c, 10b): a pentagon at a node,
    three per node (B Fig. 7a). Each block is thickened along the vertex normals by the depth law (B Fig. 11b).
-7. **Interfaces**: each joint is split at the spine into halves. Each half is one plane, the best fit through the line
-   of the normal at its spine vertex. The other joint points are projected onto it, top and bottom (the planarisation
-   of B Figs. 13-14). The left and right halves meet exactly on the spine, and the three spokes of a node meet on the
-   node's normal. Both blocks of a joint use the same points.
+7. **Interfaces**: every joint is one plane (petras 2026-12-08: every joint section one plane), the one the guide mesh
+   was made fair on. B Fig. 7d fits two halves hinged at the spine; as built they are 0.9-8.9 deg apart, and one plane
+   reads as one clean cut. The top and bottom points of a joint slide along the walkway onto the plane (not square to
+   it, which would put kinks into the free edges and so into the balustrades). Both blocks of a joint use the same
+   points. A foot ends on the vertical plane through its straight ground line, deck and balustrade flush.
 8. **Balustrade guide curves**: the free edges of the deck middle surface, from foot to foot, or a closed loop around
    an opening.
 9. **Balustrade sections**: one section at every vertex of the free edge, about 0.4 m apart (the as-built model also has
@@ -64,7 +71,17 @@ local file 14 is the paper's Fig. 18. This note uses the paper's numbers.
    deck's top and bottom edge points, corners 12-13 (the kerb) sit at the walkway level, and corners 2-3 (the lip) sit
    below the deck's bottom edge.
 10. **Balustrade blocks**: a cut at the middle vertex of every deck block's run along the edge. Each block is a loft
-    through its sections, flat at both ends, and both neighbours share the cut section.
+    through its sections, flat at both ends, and both neighbours share the cut section. The last four sections before
+    a foot turn gradually into the foot's plane.
+11. **NURBS solids** (laika_py, petras 2026-12-10: "all blocks must be breps", "contours nurbs, continuous"):
+    - a deck block's top and bottom are two NURBS surfaces each, free edge to spine and spine to free edge, cubic
+      through the block's 9 x 5 grid, meeting smoothly (C1) on the spine. On the joint columns the two halves keep
+      their own tangents, so a joint at a node, which runs along two spokes meeting at an angle, stays in its plane;
+    - its free sides are pieces of one cubic spline per free edge (a knot at every section), the same curves as the
+      balustrade's inner corners, so deck and balustrade touch along their whole length without a slit;
+    - its joint faces are ruled between top and bottom curves that lie in the joint plane (planar);
+    - a balustrade block has one face per edge of its 14-corner section, each a piece of one spline per corner along
+      the whole arch (smooth across the balustrade joints, sharp along the section corners), and two planar ends.
 
 ## 3. Interfaces, exposed faces and print layers
 
@@ -89,7 +106,7 @@ local file 14 is the paper's Fig. 18. This note uses the paper's numbers.
 
 ## 4. Handrails
 
-- **Guide curve**: the free edge of the thrust network. Its curvature comes from the cable relaxation and horizontal
+- **Guide curve**: the free edge of the thrust network, made one cubic B-spline (step 5). Its curvature comes from the cable relaxation and horizontal
   equilibrium, which pull the edge into tight fans at the nodes and long, flatter arcs along the spans. The rail turns
   between sections by 4.4 deg (median), 10.4 deg (95th percentile) and 16.2 deg (maximum, in the fans at the nodes).
   The as-built figures are 4.7, 12.6 and 14.9 deg.
@@ -112,7 +129,12 @@ local file 14 is the paper's Fig. 18. This note uses the paper's numbers.
 The eight graphs are those of the slide. Their layout rules are the slide's: walkway half-width 1.3 m at the nodes,
 segments 2.6 m, a 3.5 m crown, a pull at the nodes that softens step by step until horizontal equilibrium holds within
 5 deg, and scaling until the widest foot is 3 m (no variant needed scaling). Everything after the thrust network is
-step 7's.
+step 7's. The crown is lowered (2.8, 2.2, 1.8 m) where the blocks would break: where a joint half bows more than 5 cm
+in plan (a steep, dished leg bends the joint plane's cut through the deck) or a balustrade turns more than 25 deg from
+one section to the next (petras 2026-12-10: "if vertical equilibrium is too big make it low height"). Chosen crowns:
+Y 2.2 m, X 1.8 m, star 1.8 m, H 3.5 m, ring 4 2.8 m, tree 2.2 m, comb 2.8 m, chain 3.5 m. All variants
+are valid closed solids, every joint one plane to 0.00 mm, joints within 5 cm of straight in plan, balustrades turning
+at most 21 deg between sections (star 20 deg, ring 21 deg at its tight opening).
 
 | variant | nodes (valence) | free edges | deck + balustrade blocks | what changes |
 |---|---|---|---|---|
@@ -126,8 +148,8 @@ step 7's.
 | chain | 3 (3) | 5 arches | 16 + 37 = 53 | three Y nodes in a row, the same block counts as Striatus |
 
 Inferred because the slide gives only one perspective per variant: the spoke layout at 4- and 6-valent nodes, the
-closed ring rail, and the block lengths. On the X and star the two halves of some joints next to the high-valence node
-kink by up to 43 deg (unresolved: Striatus has no such node).
+closed ring rail, and the block lengths. Inside the ring compas_skeleton meshes only the outer side of each line, so
+the ring's blocks are one coarse quad wide and the ring balustrade stands on their spine edge (inferred).
 
 ## 6. Verification (Striatus, rebuilt against as built)
 
@@ -142,11 +164,13 @@ kink by up to 43 deg (unresolved: Striatus has no such node).
 | rail top above the lowest point | 3.51 m | 3.50 m (3dm). B Fig. 2: 3.5 m | documented, matched |
 | deck depth | 0.249 -> 0.115 m | 0.25 -> 0.11 m (3dm) | documented law |
 | rail height above the deck | 0.71 -> 1.14 m per arch | 0.6-1.22 m, 4 cm RMS about the law | documented, law inferred |
-| joint planarity | 0.00 mm after projection (40 mm before) | 3dm 0-16 mm (the mesh before planarisation, B Fig. 13a) | documented method |
-| left / right kink of joint halves | 0.3 deg median, 2.2 deg max | 0.9-8.9 deg | documented |
-| balustrade on the deck edge | 0.00 mm | 0.0 mm (65 % of the deck side vertices are balustrade vertices) | documented |
+| joint planarity | one plane per joint, 0.00 mm after (7 mm before, from the top/bottom offsets) | 3dm 0-16 mm (the mesh before planarisation, B Fig. 13a) | documented method |
+| left / right kink of joint halves | 0 deg (one plane) | 0.9-8.9 deg | inferred (petras: one plane) |
+| joints in plan | bow at most 3 cm from straight | straight polygonal outlines (B Fig. 7) | documented |
+| solids | 53 closed NURBS BReps (laika_py), all valid; deck 6.53 m3, balustrades 12.29 m3 | balustrades 12.5 m3 (3dm) | documented, -2 % |
+| balustrade on the deck edge | 0.00 mm (the same spline) | 0.0 mm (65 % of the deck side vertices are balustrade vertices) | documented |
 | balustrade joints from deck joints | 0.49-0.92 m (median 0.72) | 0.35-0.83 m | documented |
-| rail turn between sections | 4.4 / 10.4 / 16.2 deg (median / p95 / max) | 4.7 / 12.6 / 14.9 deg | documented |
+| rail turn between sections | at most 10.8 deg | 4.7 / 12.6 / 14.9 deg (median / p95 / max) | documented |
 
 The comparison views are kept out of this public repository because they include the private model: plan, two
 elevations, two perspectives and five sections, as built against rebuilt. They are in the project's shared folder,
@@ -161,16 +185,18 @@ elevations, two perspectives and five sections, as built against rebuilt. They a
 - Block print paths, hollow cells and stiffeners (B Figs. 15-18) are not generated.
 - Neoprene, foil and sanding tolerances are not documented. Steel shoes, ties and foundations are left out.
 - The variants' 2.6 m walkways, 3.5 m crown and 3 m widest foot are the slide's rules, not Striatus's.
+- The renders draw each solid 2 mm smaller about its centre so that the shared joint faces do not fight in the depth
+  buffer (display only; the model has no gaps).
 
 ## Run
 
 ```bash
-pip install compas compas_tna compas_skeleton compas_viewer
+pip install compas compas_tna compas_skeleton scipy git+https://github.com/petrasvestartas/laika_py
 cd examples/striatus
-python 07_reconstruction.py      # Striatus rebuilt, checks printed, shown in compas_viewer (about 20 s)
-python 08_topology_variants.py   # the eight variants, checks printed, shown on a grid (about 3.5 min)
+python 07_reconstruction.py      # Striatus rebuilt as 53 NURBS solids, checks printed, opened in laika-viewer (about 40 s)
+python 08_topology_variants.py   # the eight variants, checks printed, opened on a grid in laika-viewer (about 10 min)
 ```
 
 Every rule is a named constant at the top of `07_reconstruction.py` (SEGMENT, HALF, FOOT, STIFF, RISE, DEPTH, RAIL,
-SECTION) or of `08_topology_variants.py` (WALKWAY, LENGTH, CROWN, WIDEST, LADDER). `bridge(lines, ...)` takes any spine
+SECTION) or of `08_topology_variants.py` (WALKWAY, LENGTH, CROWNS, BOW, TURN, WIDEST, LADDER). `bridge(lines, ...)` takes any spine
 graph. In 08, `ONLY=H python 08_topology_variants.py` builds a single variant.

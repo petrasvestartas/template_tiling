@@ -13,11 +13,11 @@ through data/templates/striatus/striatus_form_diagram.json, which is derived fro
    and the weight of the balustrade arches hanging on the free edges (they lean on the deck, Dell'Endice et al. 2023).
 3. Deck blocks. A block is the faces of one segment's two coarse quads (B Figs. 7c, 10b): a pentagon at a node,
    three in a Y (B Fig. 7a). Thickened along the vertex normals (B Fig. 11b) by a depth that falls from 0.25 m at the
-   feet to 0.115 m at the crown (3dm, 1.2 cm RMS). Every joint is split at the spine into a left and a right half,
-   each one plane (B Fig. 7d: P_sl, P_sr, P_el, P_er), fitted through the normal at the spine, so the halves of a
-   joint meet on the spine and the three spokes of a node meet on the node's normal; every joint vertex is moved onto
-   its plane (the planarisation of B Figs. 13-14). Both blocks of a joint share the same points: no gap is modelled
-   (the as-built model has none; the neoprene pads of B are not in it).
+   feet to 0.115 m at the crown (3dm, 1.2 cm RMS). Every joint is one plane through its spine vertex, square to the
+   deck there, shared by both blocks: B Fig. 7d fits two planes per joint (P_sl, P_sr), but on the as-built model
+   they are 0.9-8.9 deg apart and a single plane reads as one clean cut. Both blocks of a joint share the same points:
+   no gap is modelled (the as-built model has none; the neoprene pads of B are not in it). A foot ends on a vertical
+   plane through its straight line on the ground, deck and balustrade flush.
 4. Balustrades. Every free edge, from foot to foot or around an opening, carries a balustrade arch. A section at every
    vertex of the edge (as the as-built sections, one per mesh edge), its plane square to the edge, its up axis plumb
    (3dm: 4 deg from the tangent, 4 deg from plumb, medians over 133 sections). The section is the 14-corner profile
@@ -27,19 +27,27 @@ through data/templates/striatus/striatus_form_diagram.json, which is derived fro
    deck block's side face (3dm: same points). The arches are cut at the middle of every deck block they stand on,
    staggered by half a block against the deck joints (B Fig. 10c: stride offset by two; 3dm: 37 balustrade blocks,
    their joints 0.35-0.83 m from the deck joints). Every cut is one section plane, shared by both blocks.
+5. Fair guide mesh. Before the blocks are cut, the subdivided mesh is made fair as B Fig. 9 draws it (a smooth
+   subdivision surface): every free edge and every spine one smooth cubic B-spline, every joint straight in plan, every
+   foot one straight line on the ground, the vertices in between spread evenly.
+6. NURBS solids (laika_py). Every block is a closed BRep of NURBS faces: a deck block's top and bottom are two
+   surfaces each, free edge to spine and spine to free edge, cubic through its grid of points and smooth across the
+   spine; its free sides are pieces of one cubic spline per free edge, the same curves as the balustrade's inner
+   corners, so deck and balustrade touch along their whole length; its joints are ruled between top and bottom
+   curves that lie in the joint plane. A balustrade block has one face per edge of its section, each a piece of one
+   spline per section corner along the whole arch (smooth across its joints), and its two planar end sections.
 
 It prints the checks: block counts against 16 + 37 = 53 as built, the largest distance of a joint point from its plane
 before and after planarisation, the kink between the left and right halves of the joints, matching interfaces, the
 turn of the rail between sections, and the distance of the rebuilt deck from the deck as built.
 
-    pip install compas compas_tna compas_skeleton compas_viewer
-    python 07_reconstruction.py
+    pip install compas compas_tna compas_skeleton scipy git+https://github.com/petrasvestartas/laika_py
+    python 07_reconstruction.py     # opens the solids in laika-viewer (github.com/petrasvestartas/laika)
 """
 import json
 import os
 
 import numpy as np
-from compas.colors import Color
 from compas.datastructures import Mesh
 from compas.geometry import Line
 from compas_skeleton.datastructures import Skeleton
@@ -79,6 +87,8 @@ SECTION = np.array([
 _q = SECTION[:, [0, 2]] + SECTION[:, [1, 3]] * 0.9
 _a, _b = np.roll(_q, 1, axis=0) - _q, np.roll(_q, -1, axis=0) - _q
 SHARP = [k for k in range(len(_q)) if np.degrees(np.arccos(_a[k] @ _b[k] / np.linalg.norm(_a[k]) / np.linalg.norm(_b[k]))) < 150]  # corners turning by 30 deg or more
+BLEND = 4  # inferred: the rail turns into the plane of the foot over its last four sections
+SPAN = 2.0  # inferred: one span of the fitted free edges and spines every 2 m, smooth at the scale of a block
 LIP = (-0.04, -0.075)  # inferred: corners 2 and 3 this far below the bottom edge of the deck, as at a 0.19 m deck
 
 
@@ -119,8 +129,9 @@ def guide_mesh(lines, half, length, foot=None):
     parents = list(coarse.faces())
     for _ in range(DENSITY):
         parents = [f for f in parents for _ in range(4)]
-    block = {}
+    block, parent_of = {}, {}
     for face, parent in zip(sorted(pattern.faces()), parents):
+        parent_of[face] = parent
         nodes = [coarse.vertex_attribute(v, "node") for v in coarse.face_vertices(parent)]
         spine = [i for i in range(4) if nodes[i] is not None and nodes[(i + 1) % 4] is not None][0]
         block[face] = tuple(sorted((nodes[spine], nodes[(spine + 1) % 4])))
@@ -133,7 +144,7 @@ def guide_mesh(lines, half, length, foot=None):
             if ends.count(tuple(np.round(p[:2], 6))) == 1:
                 d = np.array(p[:2]) - np.array(q[:2])
                 feet.append((np.array(p[:2]), d / np.linalg.norm(d)))
-    return skeleton, block, spine, feet
+    return skeleton, block, spine, feet, parent_of, coarse
 
 
 def relax(form, nodes, pull, stiff):
@@ -285,6 +296,9 @@ def deck(mesh, block, spine, ground, crown):
     low = min(mesh.vertex_coordinates(v)[2] for v in ground)
     depth = {v: DEPTH[0] + DEPTH[1] * np.clip((points[index[v]][2] - low) / (crown - low), 0, 1) for v in mesh.vertices()}
     normal = {v: np.array(mesh.vertex_normal(v)) for v in mesh.vertices()}
+    for _ in range(10):  # the normals made fair as well, so that top and bottom are as smooth as the middle surface
+        normal = {v: normal[v] + sum(normal[w] for w in mesh.vertex_neighbors(v)) for v in mesh.vertices()}
+        normal = {v: n / np.linalg.norm(n) for v, n in normal.items()}
     top = {v: points[index[v]] + 0.5 * depth[v] * normal[v] for v in mesh.vertices()}
     bottom = {v: points[index[v]] - 0.5 * depth[v] * normal[v] for v in mesh.vertices()}
     # the joints: edges between faces of two blocks, chained between ends (the spine, the boundary, the nodes)
@@ -308,12 +322,25 @@ def deck(mesh, block, spine, ground, crown):
                 done.add(frozenset((chain[-1], onward)))
                 chain.append(onward)
             halves.append((pair_of[frozenset(chain[:2])], chain))
-    # every half one plane: through the normal at its spine end if it has one, else the best fit
+    # every joint one plane (petras 2026-12-08: every joint section one plane): the two halves of a joint across a
+    # walkway together, through the normal at their spine vertex; a spoke of a node through the node's normal
+    merged = {}
+    for pair, chain in halves:
+        hinge = next((v for v in (chain[0], chain[-1]) if v in spine), None)
+        key = (pair, hinge) if hinge is not None else (pair, chain[0], chain[-1])
+        if key in merged:
+            first = merged[key][1]
+            merged[key] = (pair, (first[::-1] if first[0] == hinge else first) + (chain[1:] if chain[0] == hinge else chain[::-1][1:]))
+        else:
+            merged[key] = (pair, chain)
+    halves = list(merged.values())
     planes, before, kinks = [], 0.0, []
     for pair, chain in halves:
         cloud = np.array([top[v] for v in chain] + [bottom[v] for v in chain])
-        hinge = next((v for v in (chain[0], chain[-1]) if v in spine), None)
-        if hinge is not None:
+        hinge = next((v for v in chain if v in spine), None)
+        if (pair, hinge) in mesh.attributes.get("joint_planes", {}):  # the plane the guide mesh was made fair on
+            n, d = mesh.attributes["joint_planes"][(pair, hinge)]
+        elif hinge is not None:
             n, d = onto_plane(cloud, 0.5 * (top[hinge] + bottom[hinge]), top[hinge] - bottom[hinge])
         else:
             centre = cloud.mean(axis=0)
@@ -321,16 +348,27 @@ def deck(mesh, block, spine, ground, crown):
             d = n @ centre
         before = max(before, np.abs(cloud @ n - d).max())
         planes.append((pair, chain, n, d, hinge))
-    # the joint points onto their planes: a point on one plane moves onto it, a point on the spine stays (it lies on
-    # all its planes by construction)
+    # the joint points onto their planes: a point on one plane slides onto it, a point on several (a node) moves onto
+    # all of them at once
     on = {}
     for pair, chain, n, d, hinge in planes:
         for v in chain:
-            if v != hinge:
-                on.setdefault(v, []).append((n, d))
+            on.setdefault(v, []).append((n, d))
+    joint_of = {}
+    for pair, chain, n, d, hinge in planes:
+        for k, v in enumerate(chain):
+            joint_of.setdefault(v, set()).update(chain[max(0, k - 1): k + 2])
     for v, around in on.items():
-        if v in spine:
-            continue
+        across = [w for w in mesh.vertex_neighbors(v) if w not in joint_of[v]]
+        if len(around) == 1 and len(across) == 2:  # one plane: slide along the walkway (across the joint, on the deck
+            # and, at a free edge, along it) rather than square to the plane, so that the deck's surface and its free
+            # edges stay smooth (petras 2026-12-10: no wiggly rails)
+            (n, d), = around
+            t = points[index[across[0]]] - points[index[across[1]]]
+            if abs(n @ t) > 0.3 * np.linalg.norm(t):
+                for side in (top, bottom):
+                    side[v] = side[v] - t * (n @ side[v] - d) / (n @ t)
+                continue
         m = np.array([n for n, _ in around])
         d = np.array([d for _, d in around])
         for side in (top, bottom):
@@ -399,7 +437,7 @@ def section_area(height):
     return 0.5 * abs(np.sum(q[:, 0] * np.roll(q[:, 1], -1) - np.roll(q[:, 0], -1) * q[:, 1]))
 
 
-def balustrades(mesh, block, chain, top, bottom):
+def balustrades(mesh, block, chain, top, bottom, ends=None):
     """The balustrade arch on one free edge: a section at every vertex, square to the edge and plumb, its two inner
     corners the deck's edge; cut at the middle of every deck block along the edge. Returns the rail blocks, the sections,
     the cut indices and the turn of the rail between sections in degrees."""
@@ -410,14 +448,27 @@ def balustrades(mesh, block, chain, top, bottom):
     z = p[:, 2]
     zeta = (z - z.min()) / max(z.max() - z.min(), 1e-9)
     height = RAIL[0] + RAIL[1] * zeta
-    sections, turns, previous = [], [], None
+    tangents = []
     for i, v in enumerate(path):
         a, b = (i - 1) % n if closed else max(i - 1, 0), (i + 1) % n if closed else min(i + 1, n - 1)
         t = p[b] - p[a]
         e = top[v] - bottom[v]
         e /= np.linalg.norm(e)
         t = t - (t @ e) * e  # square to the edge, through the deck's edge line at this vertex
-        t /= np.linalg.norm(t)
+        tangents.append(t / np.linalg.norm(t))
+    # at a foot the last section lies in the end face of the deck block, so deck and rail end flush on one straight
+    # line; the sections turn into it over the last BLEND sections
+    for end, step in ((0, 1), (n - 1, -1)):
+        if closed or not ends or path[end] not in ends:
+            continue
+        foot = ends[path[end]] if ends[path[end]] @ tangents[end] > 0 else -ends[path[end]]
+        for k in range(min(BLEND, n // 2)):
+            w = 1.0 - k / BLEND
+            t = (1 - w) * tangents[end + step * k] + w * foot
+            tangents[end + step * k] = t / np.linalg.norm(t)
+    sections, turns, previous = [], [], None
+    for i, v in enumerate(path):
+        t = tangents[i]
         up = np.array([0.0, 0.0, 1.0]) - t[2] * t
         up /= np.linalg.norm(up)
         out = np.cross(up, t)
@@ -464,6 +515,8 @@ def balustrades(mesh, block, chain, top, bottom):
             polygons += [[r * count + (k + 1) % count, r * count + k, (r + 1) * count + k, (r + 1) * count + (k + 1) % count] for k in range(count)]
         polygons += [list(range(count)), list(range((len(rings) - 1) * count, len(rings) * count))[::-1]]
         rail = Mesh.from_vertices_and_faces(vertices, polygons)
+        rail.attributes["rings"] = rings
+        rail.attributes["span"] = (a, b)
         last = (len(rings) - 1) * count  # its outline: the two end sections and the sharp corners along it
         rail.attributes["outline"] = [(r + k, r + (k + 1) % count) for r in (0, last) for k in range(count)]
         rail.attributes["outline"] += [(r * count + k, (r + 1) * count + k) for k in SHARP for r in range(len(rings) - 1)]
@@ -471,11 +524,590 @@ def balustrades(mesh, block, chain, top, bottom):
     return rails, sections, cuts, turns, height
 
 
+def grids(mesh, coarse, parent):
+    """Every coarse quad as the grid of its pattern vertices, (2^DENSITY + 1) square: row 0 on the spine, from its first
+    spine corner to the second, the last row on the outside (the free edge)."""
+    n = 2 ** DENSITY + 1
+    faces_of = {}
+    for f, c in parent.items():
+        faces_of.setdefault(c, []).append(f)
+    result = {}
+    for c, faces in faces_of.items():
+        corners = coarse.face_vertices(c)
+        nodes = [coarse.vertex_attribute(v, "node") for v in corners]
+        k = [i for i in range(4) if nodes[i] is not None and nodes[(i + 1) % 4] is not None][0]
+        corners = corners[k:] + corners[:k]
+        halfedges = {}
+        for f in faces:
+            fv = mesh.face_vertices(f)
+            for u, v in zip(fv, fv[1:] + fv[:1]):
+                halfedges[(u, v)] = f
+        onward = {u: v for u, v in halfedges if (v, u) not in halfedges}
+        row = [corners[0]]
+        while row[-1] != corners[1]:
+            row.append(onward[row[-1]])
+        grid = [row]
+        for _ in range(1, n):
+            new = [None] * n
+            for i in range(n - 1):
+                fv = mesh.face_vertices(halfedges[(grid[-1][i], grid[-1][i + 1])])
+                s = fv.index(grid[-1][i])
+                fv = fv[s:] + fv[:s]
+                new[i], new[i + 1] = fv[3], fv[2]
+            grid.append(new)
+        result[c] = grid
+    return result
+
+
+def block_grids(quads, block_of):
+    """Every deck block as one grid: rows across the walkway from the free edge on one side, over the spine, to the free
+    edge on the other; columns along the spine. Its first and last column are its two joints (or a foot)."""
+    pairs = {}
+    for c, grid in quads.items():
+        pairs.setdefault(block_of[c], []).append(grid)
+    result = {}
+    for name, quads in pairs.items():
+        if len(quads) == 1:  # a segment of a ring of the graph: the skeleton meshes only its outer side
+            result[name] = quads[0][::-1]
+            continue
+        a, b = quads
+        assert a[0] == b[0][::-1]
+        result[name] = a[::-1] + [row[::-1] for row in b[1:]]
+    return result
+
+
+def fitted(points, spans, keep=(), curve_too=False):
+    """A least-squares cubic B-spline through points, by chord length, with `spans` spans, the ends kept. Returns the
+    points moved onto it, the indices in `keep` at their own parameter and the rest spread evenly by arc length between
+    them, so that a block's grid is even along it."""
+    from scipy.interpolate import make_lsq_spline
+
+    points = np.asarray(points, dtype=float)
+    if len(points) < 5:
+        return points
+    t = np.concatenate([[0.0], np.cumsum(np.linalg.norm(np.diff(points, axis=0), axis=1))])
+    t /= t[-1]
+    spans = max(1, min(len(points) - 4, spans))
+    knots = np.concatenate([[0.0] * 4, np.linspace(0, 1, spans + 1)[1:-1], [1.0] * 4])
+    weights = np.ones(len(points))
+    weights[[0, -1]] = 1e6
+    spline = make_lsq_spline(t, points, knots, k=3, w=weights)
+    dense = np.linspace(0, 1, 2001)
+    curve = spline(dense)
+    arc = np.concatenate([[0.0], np.cumsum(np.linalg.norm(np.diff(curve, axis=0), axis=1))])
+    at = np.interp(t, dense, arc)
+    keep = sorted({0, len(points) - 1, *keep})
+    for a, b in zip(keep, keep[1:]):
+        at[a: b + 1] = np.linspace(at[a], at[b], b - a + 1)
+    out = np.array([np.interp(at, arc, curve[:, k]) for k in range(3)]).T
+    out[[0, -1]] = points[[0, -1]]
+    return (out, curve, arc, at) if curve_too else out
+
+
+def respread(curve, arc, at, keep, moved):
+    """Points along a dense curve (`arc` its arc length) at arc positions `at`, the indices in `moved` (index -> new arc
+    position) moved and the others spread evenly by arc length between the kept ones again."""
+    at = np.array(at, dtype=float)
+    for i, a in moved.items():
+        at[i] = a
+    keep = sorted({0, len(at) - 1, *keep})
+    for a, b in zip(keep, keep[1:]):
+        at[a: b + 1] = np.linspace(at[a], at[b], b - a + 1)
+    return np.array([np.interp(at, arc, curve[:, k]) for k in range(3)]).T
+
+
+def smooth(mesh, block, parent, ground, quads):
+    """The guide mesh made fair before the blocks are cut: every foot one straight line on the ground, every free edge
+    and every spine one smooth cubic B-spline (a span every SPAN metres), every joint straight in plan and a smooth
+    cubic in height, the vertices inside each coarse quad spread evenly between them (inferred: B Fig. 9 draws the
+    guide mesh as a smooth subdivision surface; the thrust network alone is not fair at the scale of a block)."""
+    xyz = {v: np.array(mesh.vertex_coordinates(v)) for v in mesh.vertices()}
+    fixed = set()
+    # the feet: the ground vertices of every foot evenly on the straight line between its two corners
+    feet = []
+    for name, rows in block_grids(quads, {c: block[next(f for f, p in parent.items() if p == c)] for c in quads}).items():
+        for column in (0, -1):
+            line = [row[column] for row in rows]
+            if all(v in ground for v in line):
+                feet.append(line)
+    for line in feet:
+        a, b = xyz[line[0]], xyz[line[-1]]
+        for k, v in enumerate(line):
+            xyz[v] = a + (b - a) * k / (len(line) - 1)
+        fixed.update(line)
+    # the free edges, then the spines, each one smooth curve between fixed ends
+    joint_edges = {}
+    for u, v in mesh.edges():
+        f, g = mesh.edge_faces((u, v))
+        if f is not None and g is not None and block[f] != block[g]:
+            joint_edges.setdefault(u, []).append(v)
+            joint_edges.setdefault(v, []).append(u)
+    edges_dense = []  # (vertices, dense curve, its arc length, arc position of every vertex, joint indices)
+    for chain in free_edges(mesh, ground):
+        closed = chain[0] == chain[-1]
+        points = np.array([xyz[v] for v in chain])
+        length = np.linalg.norm(np.diff(points, axis=0), axis=1).sum()
+        half = len(chain) // 2
+        parts = [chain[: half + 1], chain[half:]] if closed else [chain]  # a loop: fitted as two halves
+        for part in parts:
+            p = np.array([xyz[v] for v in part])
+            keep = [i for i, w in enumerate(part) if w in joint_edges]
+            out, curve, arc, at = fitted(p, round(length / len(parts) / SPAN), keep, curve_too=True)
+            for v, q in zip(part, out):
+                xyz[v] = q
+            edges_dense.append((part, curve, arc, at, keep))
+        fixed.update(chain)
+    spine_edges = {}
+    for u, v in mesh.edges():
+        f, g = mesh.edge_faces((u, v))
+        if f is not None and g is not None and block[f] == block[g] and parent[f] != parent[g]:
+            spine_edges.setdefault(u, []).append(v)
+            spine_edges.setdefault(v, []).append(u)
+
+    def chains(graph, stop):
+        ends = {v for v, around in graph.items() if len(around) != 2 or v in stop}
+        done, result = set(), []
+        for start in ends:
+            for step in graph[start]:
+                if frozenset((start, step)) in done:
+                    continue
+                chain = [start, step]
+                done.add(frozenset((start, step)))
+                while chain[-1] not in ends:
+                    onward = next(w for w in graph[chain[-1]] if w != chain[-2])
+                    done.add(frozenset((chain[-1], onward)))
+                    chain.append(onward)
+                result.append(chain)
+        return result
+
+    nodes = {v for v, around in joint_edges.items() if len(around) >= 3}
+    spines = chains(spine_edges, fixed | nodes)
+    for chain in spines:
+        points = np.array([xyz[v] for v in chain])
+        length = np.linalg.norm(np.diff(points, axis=0), axis=1).sum()
+        for v, q in zip(chain, fitted(points, round(length / SPAN), [i for i, w in enumerate(chain) if w in joint_edges])):
+            xyz[v] = q
+    for chain in spines:
+        fixed.update(chain)
+    # the joints: each one plane (petras 2026-12-08: every joint section one plane) through its spine vertex (or its
+    # node), square to the deck there and running across the walkway: its two ends on the free edges slid along them
+    # onto it, the points between straight in plan and a smooth cubic in height first, then slid in plan onto it
+    def normal_at(v):
+        n = np.zeros(3)
+        for f in mesh.vertex_faces(v):
+            p = np.array([xyz[w] for w in mesh.face_vertices(f)])
+            n += np.sum(np.cross(p - p.mean(axis=0), np.roll(p, -1, axis=0) - p.mean(axis=0)), axis=0)
+        return n / np.linalg.norm(n)
+
+    on_edge = {v for part, *_ in edges_dense for v in part}
+    joints = {}
+    for chain in chains(joint_edges, fixed):
+        if chain[-1] in on_edge and chain[0] not in on_edge:
+            chain = chain[::-1]
+        f, g = mesh.edge_faces((chain[0], chain[1]))
+        hub = chain[-1]  # the spine vertex or node (or, inside a ring, the other free edge)
+        joints.setdefault((frozenset((block[f], block[g])), hub), []).append(chain)
+    planes = []
+    for (pair, hub), group in joints.items():
+        across = xyz[group[-1][0]] - xyz[group[0][0]] if len(group) == 2 else xyz[hub] - xyz[group[0][0]]
+        n = np.cross(across, normal_at(hub))
+        n /= np.linalg.norm(n)
+        planes.append((n, n @ xyz[hub], group))
+    moved_on = {}
+    for n, d, group in planes:
+        for chain in group:
+            if chain[0] in on_edge and chain[0] != chain[-1]:
+                moved_on[chain[0]] = (n, d)
+    for k, (part, curve, arc, at, keep) in enumerate(edges_dense):
+        moves = {}
+        for i, v in enumerate(part):
+            if v in moved_on and 0 < i < len(part) - 1:
+                n, d = moved_on[v]
+                side = curve @ n - d
+                cross = np.where(np.sign(side[:-1]) != np.sign(side[1:]))[0]
+                if len(cross):
+                    j = cross[np.argmin(np.abs(arc[cross] - at[i]))]
+                    s_ = side[j] / (side[j] - side[j + 1])
+                    moves[i] = arc[j] + s_ * (arc[j + 1] - arc[j])
+        for v, q in zip(part, respread(curve, arc, at, keep, moves)):
+            xyz[v] = q
+    for n, d, group in planes:
+        for chain in group:
+            old = np.array([mesh.vertex_coordinates(v) for v in chain])
+            t = np.concatenate([[0.0], np.cumsum(np.linalg.norm(np.diff(old[:, :2], axis=0), axis=1))])
+            t /= t[-1]
+            old[:, 2] = np.interp(np.linspace(0, 1, len(chain)), t, old[:, 2])
+            t = np.linspace(0, 1, len(chain))  # evenly along the joint
+            a, b = xyz[chain[0]], xyz[chain[-1]]
+            z = old[:, 2] + (a[2] - old[0, 2]) * (1 - t) + (b[2] - old[-1, 2]) * t
+            if len(chain) >= 4:
+                z = np.polyval(np.polyfit(t, z, 3, w=[1e6] + [1] * (len(chain) - 2) + [1e6]), t)
+            flat = np.array([n[0], n[1], 0.0])
+            for v, s_, h in zip(chain[1:-1], t[1:-1], z[1:-1]):
+                p = np.array([*((1 - s_) * a[:2] + s_ * b[:2]), h])
+                if abs(n @ flat) > 0.2:
+                    p = p - flat * (n @ p - d) / (n @ flat)
+                xyz[v] = p
+            fixed.update(chain)
+    mesh.attributes["joint_planes"] = {key: (n, d) for key, (n, d, _) in zip(joints, planes)}  # for deck()
+    # inside: every free vertex the mean of its neighbours, until it settles
+    inside = [v for v in mesh.vertices() if v not in fixed and v not in ground]
+    for _ in range(200):
+        for v in inside:
+            xyz[v] = np.mean([xyz[w] for w in mesh.vertex_neighbors(v)], axis=0)
+    moved = max(np.linalg.norm(xyz[v] - np.array(mesh.vertex_coordinates(v))) for v in mesh.vertices())
+    for v in mesh.vertices():
+        mesh.vertex_attributes(v, "xyz", xyz[v].tolist())
+    return moved
+
+
+# ----------------------------------------------------------------------------------------------------------------------
+# BReps (laika_py): every block one closed NURBS solid, built from the same points as the meshes
+# ----------------------------------------------------------------------------------------------------------------------
+MM = 1000.0  # laika works in millimetres
+
+
+def _greville_inverse(count):
+    """The inverse of the collocation matrix of a clamped uniform cubic (or lower) B-spline with `count` control points
+    at its Greville abscissae: control points = inverse @ points interpolates the points."""
+    from scipy.interpolate import BSpline
+
+    p = min(3, count - 1)
+    knots = np.concatenate([[0.0] * (p + 1), np.arange(1, count - p), [float(count - p)] * (p + 1)])
+    greville = np.array([knots[k + 1: k + p + 1].mean() for k in range(count)])
+    greville[-1] = count - p - 1e-12
+    matrix = BSpline.design_matrix(greville, knots, p).toarray()
+    return np.linalg.inv(matrix), p
+
+
+def _point(p):
+    from laika_py import Point
+
+    return Point(*(float(x) * MM for x in p))
+
+
+def _uv(a, b, domain):
+    from laika_py import NurbsCurve
+    from laika_py import Point
+
+    line = NurbsCurve()
+    line.create_clamped_uniform(3, 2, [Point(a[0], a[1], 0.0), Point(b[0], b[1], 0.0)], 1.0)
+    line.set_domain(*domain)
+    return line
+
+
+def _knots(count):
+    """The full clamped uniform cubic knot vector for `count` control points (or of degree count - 1 when fewer than 4)."""
+    p = min(3, count - 1)
+    return np.concatenate([[0.0] * (p + 1), np.arange(1, count - p), [float(count - p)] * (p + 1)]), p
+
+
+def _laika_curve(knots, cvs):
+    """A laika NURBS curve from a full knot vector and its control points (metres)."""
+    from laika_py import NurbsCurve
+
+    cvs = np.asarray(cvs, dtype=float)
+    p = len(knots) - len(cvs) - 1
+    curve = NurbsCurve()
+    curve.create_curve(3, False, p + 1, len(cvs))
+    for i, k in enumerate(knots[1:-1]):
+        curve.set_nurbsknot(i, float(k))
+    for i, q in enumerate(cvs):
+        curve.set_cv(i, _point(q))
+    return curve
+
+
+def _laika_surface(knots_u, knots_v, cvs):
+    """A laika NURBS surface from full knot vectors and its control point grid (metres)."""
+    from laika_py import NurbsSurface
+
+    cvs = np.asarray(cvs, dtype=float)
+    rows, cols = cvs.shape[:2]
+    pu, pv = len(knots_u) - rows - 1, len(knots_v) - cols - 1
+    surface = NurbsSurface()
+    surface.create_raw(3, False, pu + 1, pv + 1, rows, cols)
+    for i, k in enumerate(knots_u[1:-1]):
+        surface.set_nurbsknot(0, i, float(k))
+    for i, k in enumerate(knots_v[1:-1]):
+        surface.set_nurbsknot(1, i, float(k))
+    for i in range(rows):
+        for j in range(cols):
+            surface.set_cv(i, j, _point(cvs[i, j]))
+    return surface
+
+
+def _across(points):
+    """Control points interpolating `points` with a clamped uniform cubic at its Greville abscissae, and its knots."""
+    inverse, _ = _greville_inverse(len(points))
+    knots, _ = _knots(len(points))
+    return np.einsum("ik,k...->i...", inverse, np.asarray(points, dtype=float)), knots
+
+
+def _across_spine(points):
+    """Control points and knots across the two halves of a block (rows 0 .. last of control points along the spine):
+    each half (free edge to spine, spine to free edge) a cubic with a knot at every row, meeting on the spine row. Inside the
+    block the halves share the tangent of one spline through all rows there (C1, no crease); on the two joint columns
+    each half keeps its own, because a block's joint at a node runs along two different spokes that meet at an angle
+    on the spine, and one cubic across both would wave out of the joint plane."""
+    from scipy.interpolate import CubicSpline
+    from scipy.interpolate import make_interp_spline
+
+    points = np.asarray(points, dtype=float)
+    if len(points) <= 2 ** DENSITY + 1:  # one part only
+        x = np.arange(len(points), dtype=float)
+        own = CubicSpline(x, points, axis=0)
+        part = make_interp_spline(x, points, k=3, bc_type=([(1, own(0.0, 1))], [(1, own(x[-1], 1))]), axis=0)
+        return [(part.c, part.t)]
+    m = (len(points) - 1) // 2
+    whole = CubicSpline(np.arange(len(points), dtype=float), points, axis=0)
+    shared = whole(float(m), 1)
+    x = np.arange(m + 1, dtype=float)
+    halves = []
+    for half, at in ((points[: m + 1], m), (points[m:], 0)):
+        own = CubicSpline(x, half, axis=0)
+        tangent = shared.copy()
+        tangent[0], tangent[-1] = own(float(at), 1)[0], own(float(at), 1)[-1]
+        start, end = (own(0.0, 1), tangent) if at else (tangent, own(float(m), 1))
+        halves.append(make_interp_spline(x, half, k=3, bc_type=([(1, start)], [(1, end)]), axis=0))
+    return [(half.c, half.t) for half in halves]
+
+
+def piece(spline, a, b):
+    """The span [a, b] of a cubic spline with a knot at every integer (a scipy CubicSpline) as a clamped B-spline over
+    [0, |b - a|]: the same curve, so two pieces of one spline meet exactly and smoothly. Reversed when b < a."""
+    from scipy.interpolate import make_interp_spline
+
+    lo, hi = min(a, b), max(a, b)
+    x = np.arange(lo, hi + 1, dtype=float)
+    part = make_interp_spline(x, spline(x), k=3, bc_type=([(1, spline(lo, 1))], [(1, spline(hi, 1))]))
+    knots, cvs = part.t - lo, part.c
+    if b < a:
+        knots, cvs = (hi - lo) - knots[::-1], cvs[::-1]
+    return knots, cvs
+
+
+def row_curve(points, start=None, end=None):
+    """A row of a deck block's grid as a cubic spline with a knot at every point (as `piece`), its end tangents given
+    (from the free edge it lies on) or its own (not-a-knot)."""
+    from scipy.interpolate import CubicSpline
+    from scipy.interpolate import make_interp_spline
+
+    points = np.asarray(points, dtype=float)
+    x = np.arange(len(points), dtype=float)
+    own = CubicSpline(x, points)
+    start = own(0, 1) if start is None else start
+    end = own(x[-1], 1) if end is None else end
+    part = make_interp_spline(x, points, k=3, bc_type=([(1, start)], [(1, end)]))
+    return part.t, part.c
+
+
+class _Solid:
+    """A laika BRep assembled from four-sided faces on their full uv rectangles, edges shared by key."""
+
+    def __init__(self, name):
+        from laika_py import BRep
+
+        self.brep = BRep()
+        self.brep.name = name
+        self.vertices, self.edges, self.faces = {}, {}, []
+
+    def vertex(self, key, p):
+        if key not in self.vertices:
+            self.vertices[key] = self.brep.add_vertex(_point(p))
+        return self.vertices[key]
+
+    def edge(self, key, start, end, curve):
+        """An edge from vertex `start` to `end` (keys) along `curve`, a laika curve running that way."""
+        if key not in self.edges:
+            self.edges[key] = (self.brep.add_edge(self.brep.add_curve_3d(curve), self.vertices[start], self.vertices[end]), start)
+        return self.edges[key]
+
+    def face(self, surface, sides, outward, probe=(0.5, 0.5)):
+        """A face on the whole uv rectangle of `surface`; `sides` are four (edge key, vertex key it is entered from) in
+        the order v = v0, u = u1, v = v1, u = u0 (counter-clockwise in uv). Oriented so that its normal at `probe`
+        (fractions of the domain) points along `outward`."""
+        from laika_py.brep import BRepOrientation
+        from laika_py.brep import BRepRef
+
+        b = self.brep
+        si = b.add_surface(surface)
+        (u0, u1), (v0, v1) = surface.domain(0), surface.domain(1)
+        corners = [(u0, v0), (u1, v0), (u1, v1), (u0, v1)]
+        refs = []
+        for k, (key, start) in enumerate(sides):
+            ei, first = self.edges[key]
+            forward = first == start
+            a, c = corners[k], corners[(k + 1) % 4]
+            domain = b.m_curves_3d[b.m_edges[ei].curve_3d_index].domain()
+            b.add_pcurve(ei, si, b.add_curve_2d(_uv(a, c, domain) if forward else _uv(c, a, domain)))
+            refs.append(BRepRef(ei, BRepOrientation.Forward if forward else BRepOrientation.Reversed))
+        fi = b.add_face(si, [BRepRef(b.add_wire(refs), BRepOrientation.Forward)])
+        normal = surface.normal_at(u0 + probe[0] * (u1 - u0), v0 + probe[1] * (v1 - v0))
+        self.faces.append(BRepRef(fi, BRepOrientation.Forward if np.dot([normal[0], normal[1], normal[2]], outward) > 0 else BRepOrientation.Reversed))
+
+    def polygon_face(self, keys, points, outward):
+        """A planar face on the polygon `points`, bounded by the edges `keys` ((edge key, vertex key entered from)) in
+        the polygon's order, oriented along `outward`."""
+        from laika_py import Vector
+        from laika_py.brep import BRepOrientation
+        from laika_py.brep import BRepRef
+        from laika_py.brep import _planar_patch_through
+        from laika_py.brep import _project_to_patch
+
+        b = self.brep
+        points = np.asarray(points, dtype=float)
+        centre = points.mean(axis=0)
+        normal = np.sum(np.cross(points - centre, np.roll(points, -1, axis=0) - centre), axis=0)  # Newell: the polygon
+        normal /= np.linalg.norm(normal)  # runs counter-clockwise around it
+        xa = points[1] - points[0]
+        xa = xa - (xa @ normal) * normal
+        xa /= np.linalg.norm(xa)
+        ya = np.cross(normal, xa)
+        patch = _planar_patch_through([_point(p) for p in points], _point(centre), Vector(*xa), Vector(*ya))
+        si = b.add_surface(patch)
+        refs = []
+        for key, start in keys:
+            ei, first = self.edges[key]
+            b.add_pcurve(ei, si, b.add_curve_2d(_project_to_patch(b.m_curves_3d[b.m_edges[ei].curve_3d_index], patch)))
+            refs.append(BRepRef(ei, BRepOrientation.Forward if first == start else BRepOrientation.Reversed))
+        fi = b.add_face(si, [BRepRef(b.add_wire(refs), BRepOrientation.Forward)])
+        self.faces.append(BRepRef(fi, BRepOrientation.Forward if normal @ outward > 0 else BRepOrientation.Reversed))
+
+    def solid(self):
+        from laika_py.brep import BRepOrientation
+        from laika_py.brep import BRepRef
+
+        shell = self.brep.add_shell(self.faces)
+        self.brep.add_solid([BRepRef(shell, BRepOrientation.Forward)])
+        return self.brep
+
+
+def _box(name, top, bottom, knots_v, grid_top, grid_bottom):
+    """A deck block as a solid from its top and bottom surfaces, each given as one or two parts ((control grid, knots
+    across), from the free edge to the spine and from the spine to the other free edge; `knots_v` along the spine):
+    the top and bottom faces of every part, the two free sides, and the two joints (or foot) of one face per part,
+    ruled between their top and bottom curves (the parts of a joint lie in one plane). The parts meet smoothly on the
+    spine. A block of one part (inside a ring of the graph, where the skeleton has no quads) ends free on its spine."""
+    s = _Solid(name)
+    G, H = np.asarray(grid_top), np.asarray(grid_bottom)  # the points, for the outward directions
+    n, j = len(top), len(G[0]) // 2
+    size = (len(G) - 1) // n  # rows of the grid per part
+    for layer, parts in (("t", top), ("b", bottom)):
+        for h, (P, ku) in enumerate(parts):
+            for r, i in ((h, 0), (h + 1, -1)):
+                s.vertex((layer, r, 0), P[i, 0])
+                s.vertex((layer, r, 1), P[i, -1])
+            s.edge((layer, "c0", h), (layer, h, 0), (layer, h + 1, 0), _laika_curve(ku, P[:, 0]))
+            s.edge((layer, "cL", h), (layer, h, 1), (layer, h + 1, 1), _laika_curve(ku, P[:, -1]))
+            for r, i in ((h, 0), (h + 1, -1)):
+                s.edge((layer, "row", r), (layer, r, 0), (layer, r, 1), _laika_curve(knots_v, P[i, :]))
+    for r in range(n + 1):
+        for c in (0, 1):
+            s.edge(("v", r, c), ("t", r, c), ("b", r, c), _laika_curve([0, 0, 1, 1], [s_top for s_top in (top[min(r, n - 1)][0][0 if r < n else -1, 0 if c == 0 else -1], bottom[min(r, n - 1)][0][0 if r < n else -1, 0 if c == 0 else -1])]))
+    for h, ((PT, ku), (PB, _)) in enumerate(zip(top, bottom)):
+        i = h * size + size // 2
+        up = G[i, j] - H[i, j]
+        for layer, P, outward in (("t", PT, up), ("b", PB, -up)):
+            s.face(_laika_surface(ku, knots_v, P), [((layer, "c0", h), (layer, h, 0)), ((layer, "row", h + 1), (layer, h + 1, 0)), ((layer, "cL", h), (layer, h + 1, 1)), ((layer, "row", h), (layer, h, 1))], outward)
+        for c, key, top_cvs, bottom_cvs, outward in ((0, "c0", PT[:, 0], PB[:, 0], G[i, 0] - G[i, 1]), (1, "cL", PT[:, -1], PB[:, -1], G[i, -1] - G[i, -2])):
+            s.face(_laika_surface(ku, [0, 0, 1, 1], np.stack([top_cvs, bottom_cvs], axis=1)), [(("t", key, h), ("t", h, c)), (("v", h + 1, c), ("t", h + 1, c)), (("b", key, h), ("b", h + 1, c)), (("v", h, c), ("b", h, c))], outward)
+    for r, i, k, outward in ((0, 0, 0, G[0, j] - G[1, j]), (n, -1, -1, G[-1, j] - G[-2, j])):
+        PT, PB = top[k][0], bottom[k][0]
+        s.face(_laika_surface(knots_v, [0, 0, 1, 1], np.stack([PT[i, :], PB[i, :]], axis=1)), [(("t", "row", r), ("t", r, 0)), (("v", r, 1), ("t", r, 1)), (("b", "row", r), ("b", r, 1)), (("v", r, 0), ("b", r, 0))], outward)
+    return s.solid()
+
+
+def deck_brep(name, rows, top, bottom, edges):
+    """One deck block as a closed NURBS solid of six faces: the top and the bottom one surface each through the block's
+    grid (cubic along the spine with a knot at every grid point, cubic across), two free sides and two joint (or foot)
+    faces, each ruled between its top and bottom curve. A free side's curves are pieces of the free edge's own spline
+    (`edges`: vertex -> (top spline, bottom spline, index along the free edge)), the same curves as the balustrade's
+    inner corners, so deck and rail touch exactly; a joint face is planar because both its curves lie in the joint
+    plane, and both blocks of a joint build the same curve from the same points."""
+    grids = {}
+    for layer, side in (("t", top), ("b", bottom)):
+        curves = []
+        for r, row in enumerate(rows):
+            points = [side[v] for v in row]
+            if row[0] in edges and row[-1] in edges and r in (0, len(rows) - 1):
+                splines, first, last = edges[row[0]], edges[row[0]][2], edges[row[-1]][2]
+                spline = splines[0 if layer == "t" else 1]
+                if abs(last - first) != len(row) - 1:  # a closed free edge passing its start
+                    period = spline.x[-1] - spline.x[0]
+                    last = last + period if last < first else last - period
+                knots, cvs = piece(spline, first, last)
+            else:
+                knots, cvs = row_curve(points)
+            curves.append(cvs)
+        grids[layer] = _across_spine(np.array(curves))
+    return _box(f"deck {name}", grids["t"], grids["b"], knots, [[top[v] for v in row] for row in rows], [[bottom[v] for v in row] for row in rows])
+
+
+def rail_brep(name, splines, a, b):
+    """One balustrade block, from section `a` to section `b` of its arch, as a closed NURBS solid: on every edge of the
+    profile one face, a piece of the arch's spline through every section along the rail (smooth
+    across the block joints too) and straight across between the corners (the viewer draws the sharp ones as edges,
+    the others stay smooth); the two end sections are its planar joint faces. `splines` holds one spline per corner."""
+    count = len(splines)
+    pieces = [piece(spline, a, b) for spline in splines]
+    knots = pieces[0][0]
+    C = np.stack([cvs for _, cvs in pieces], axis=1)  # along x corners x 3
+    first, last = np.array([s(a) for s in splines]), np.array([s(b) for s in splines])
+    middle = np.array([s(0.5 * (a + b)) for s in splines])
+    turn = np.sum(np.cross(middle - middle.mean(axis=0), np.roll(middle, -1, axis=0) - middle.mean(axis=0)), axis=0)
+    s = _Solid(f"rail {name}")
+    for end, ring in (("a", first), ("b", last)):
+        for k in range(count):
+            s.vertex((end, k), ring[k])
+    for k in range(count):
+        s.edge(("along", k), ("a", k), ("b", k), _laika_curve(knots, C[:, k]))
+    strips = [(k, (k + 1) % count) for k in range(count)]  # one face per profile edge (a face across several edges
+    # of the profile, straight between them, does not tessellate in the laika viewer)
+    span = {a_: [k % count for k in range(a_, (b_ if b_ > a_ else b_ + count) + 1)] for a_, b_ in strips}
+    for end, ring in (("a", first), ("b", last)):
+        for a_, b_ in strips:
+            s.edge(("across", end, a_), (end, a_), (end, b_), _laika_curve(np.concatenate([[0.0], np.arange(len(span[a_])), [len(span[a_]) - 1.0]]), ring[span[a_]]))
+    for a_, b_ in strips:
+        grid = C[:, span[a_]]
+        k0, k1 = span[a_][0], span[a_][1]  # outward: square to the strip's first edge in the section, away from the ring
+        outward = np.cross(middle[k1] - middle[k0], turn)
+        probe = (0.5, 0.5 / (len(span[a_]) - 1))
+        s.face(_laika_surface(knots, np.concatenate([[0.0], np.arange(grid.shape[1]), [grid.shape[1] - 1.0]]), grid), [(("along", a_), ("a", a_)), (("across", "b", a_), ("b", a_)), (("along", b_), ("b", b_)), (("across", "a", a_), ("a", b_))], outward, probe)
+    for end, ring, outward in (("a", first, -np.mean([s_(a, 1) for s_ in splines], axis=0)), ("b", last, np.mean([s_(b, 1) for s_ in splines], axis=0))):
+        s.polygon_face([(("across", end, a_), (end, a_)) for a_, _ in strips], ring, outward)
+    return s.solid()
+
+
+def arch_splines(sections, closed):
+    """One cubic spline per profile corner through the sections of a balustrade arch, a knot at every section (periodic
+    around an opening)."""
+    from scipy.interpolate import CubicSpline
+
+    R = np.asarray(sections, dtype=float)
+    if closed:
+        R = np.concatenate([R, R[:1]])
+    x = np.arange(len(R), dtype=float)
+    return [CubicSpline(x, R[:, k], bc_type="periodic" if closed else "not-a-knot") for k in range(R.shape[1])]
+
+
+def breps(parts):
+    """Every block of a bridge as a laika BRep: the deck blocks, then the balustrade blocks."""
+    edges = {}
+    for arch in parts["arches"]:
+        for i, v in enumerate(arch["path"]):
+            edges[v] = (arch["splines"][0], arch["splines"][1], i)
+    result = [deck_brep(name, rows, parts["top"], parts["bottom"], edges) for name, rows in parts["rows"].items()]
+    for k, arch in enumerate(parts["arches"]):
+        for r, rail in enumerate(arch["rails"]):
+            result.append(rail_brep(f"{k}.{r}", arch["splines"], *rail.attributes["span"]))
+    return result
+
+
 def bridge(lines, half=HALF, length=SEGMENT, rise=RISE, ladder=((0.0, STIFF),), widest=None, foot=FOOT):
     """The whole chain for one spine graph: guide mesh, thrust network, deck blocks, balustrade arches. `widest`, if
     given, scales the bridge down evenly until its widest foot is that wide, in metres (the rule of the topology slide).
     Returns a dict of everything a check or a view needs."""
-    skeleton, block, spine, feet = guide_mesh(lines, half, length, foot)
+    skeleton, block, spine, feet, parent, coarse = guide_mesh(lines, half, length, foot)
     rail = CONCRETE * section_area(RAIL[0] + 0.5 * RAIL[1])  # the balustrades' weight, about 4 kN/m
     form, force, scale = thrust(skeleton, lines, feet, half, rise, ladder, rail)
     mesh, ground = middle_surface(skeleton.pattern, form)
@@ -489,17 +1121,74 @@ def bridge(lines, half=HALF, length=SEGMENT, rise=RISE, ladder=((0.0, STIFF),), 
         factor = min(1.0, widest / width)
         mesh, ground = middle_surface(skeleton.pattern, form, factor)
     straighten(mesh, block, spine)
+    quads = grids(mesh, coarse, parent)
+    block_of = {}
+    for f, c in parent.items():
+        block_of[c] = block[f]
+    moved = smooth(mesh, block, parent, ground, quads)
     crown = max(mesh.vertex_coordinates(v)[2] for v in mesh.vertices())
     blocks, top, bottom, planes, checks = deck(mesh, block, spine, ground, crown)
+    checks["smoothed"] = moved
+    bow = 0.0  # how far a joint bows in plan from the straight line between its ends (a steep, dished leg bends it)
+    for _, chain, _, _, hinge in planes:
+        k = chain.index(hinge) if hinge in chain else 0
+        for part in (chain[: k + 1], chain[k:]):  # each half, free edge to spine
+            if len(part) < 3:
+                continue
+            p = np.array([mesh.vertex_coordinates(v)[:2] for v in part])
+            line = p[-1] - p[0]
+            u = line / np.linalg.norm(line)
+            bow = max(bow, np.abs(u[0] * (p[:, 1] - p[0, 1]) - u[1] * (p[:, 0] - p[0, 0])).max())
+    checks["bow"] = bow
+    rows = block_grids(quads, block_of)
+    ends = {}  # every foot ends on a vertical plane through its straight line on the ground (inferred: the as-built
+    # feet stand on flat steel plates; petras 2026-12-10: foot ends straight): deck and rail end flush on it
+    for name, grid in rows.items():
+        for column, inner in ((0, 1), (-1, -2)):
+            line = [row[column] for row in grid]
+            if not all(v in ground for v in line):
+                continue
+            a, b = np.array(mesh.vertex_coordinates(line[0])), np.array(mesh.vertex_coordinates(line[-1]))
+            n = np.cross(b - a, [0.0, 0.0, 1.0])
+            n /= np.linalg.norm(n)
+            d = np.mean([np.array(mesh.vertex_coordinates(row[column])) - np.array(mesh.vertex_coordinates(row[inner])) for row in grid], axis=0)
+            if n @ d < 0:
+                n = -n
+            for v in line:
+                for side in (top, bottom):
+                    side[v] = side[v] - ((side[v] - a) @ n) / (d @ n) * d
+                ends[v] = n
     arches = []
     for chain in free_edges(mesh, ground):
-        rails, sections, cuts, turns, height = balustrades(mesh, block, chain, top, bottom)
-        arches.append({"chain": chain, "rails": rails, "sections": sections, "cuts": cuts, "turns": turns, "height": height})
+        rails, sections, cuts, turns, height = balustrades(mesh, block, chain, top, bottom, ends)
+        closed = chain[0] == chain[-1]
+        arches.append({"chain": chain, "path": chain[:-1] if closed else chain, "rails": rails, "sections": sections, "cuts": cuts, "turns": turns, "height": height, "splines": arch_splines(sections, closed)})
     return {
         "lines": lines, "skeleton": skeleton, "form": form, "force": force, "scale": scale, "factor": factor,
         "mesh": mesh, "ground": ground, "block": block, "spine": spine, "deck": blocks, "planes": planes,
-        "top": top, "bottom": bottom, "arches": arches, "checks": checks,
+        "top": top, "bottom": bottom, "arches": arches, "checks": checks, "rows": rows,
     }
+
+
+def show(solids, name):
+    """The solids in the laika viewer: saved as a laika session (millimetres) in the temp folder and opened with
+    `laika-viewer` (on the PATH, or LAIKA_VIEWER); switch its display to arctic (view.display_mode style=arctic)."""
+    import shutil
+    import subprocess
+    import tempfile
+
+    from laika_py import Session
+
+    session = Session(name)
+    for solid in solids:
+        session.add_brep(solid)
+    path = os.path.join(tempfile.gettempdir(), name.replace(" ", "_") + ".pb")
+    session.pb_dump(path)
+    viewer = os.environ.get("LAIKA_VIEWER") or shutil.which("laika-viewer")
+    if viewer:
+        subprocess.Popen([viewer, path])
+    else:
+        print(f"   saved {path}: open it in the laika viewer (github.com/petrasvestartas/laika)")
 
 
 def report(name, parts):
@@ -510,7 +1199,7 @@ def report(name, parts):
     seam = max(np.abs(np.array(a["sections"][i][:2]) - np.array([parts["top"][a["chain"][i]], parts["bottom"][a["chain"][i]]])).max() for a in parts["arches"] for i in range(len(a["sections"])))
     print(f"{name}: {len(parts['deck'])} deck blocks + {rails} balustrade blocks = {len(parts['deck']) + rails} on {len(parts['arches'])} arches")
     print(f"   joints {c['joints']} in {c['halves']} plane halves: off their plane {1000 * c['before']:.0f} mm before, {1000 * c['after']:.2f} mm after; left/right kink {np.median(c['kinks']) if c['kinks'] else 0:.1f} deg median, {max(c['kinks'], default=0):.1f} max")
-    print(f"   rail turns at most {turn:.1f} deg between sections; rail on deck edge to {1000 * seam:.2f} mm; rail height {min(a['height'].min() for a in parts['arches']):.2f}-{max(a['height'].max() for a in parts['arches']):.2f} m")
+    print(f"   joints bow at most {100 * c['bow']:.0f} cm in plan; rail turns at most {turn:.1f} deg between sections; rail on deck edge to {1000 * seam:.2f} mm; rail height {min(a['height'].min() for a in parts['arches']):.2f}-{max(a['height'].max() for a in parts['arches']):.2f} m")
 
 
 # 1. the spine graph of Striatus: three branch nodes and five feet, read off the plan as built (as step 3)
@@ -534,20 +1223,8 @@ if globals().get("RUN_STRIATUS", True):
     print(f"   deck {np.sqrt(np.nanmean(dz ** 2)):.2f} m RMS in height from the deck as built where they overlap in plan; crown {xyz[:, 2].max():.2f} m, as built {built[:, 2].max():.2f} m")
     print("   as built: 16 deck + 37 balustrade = 53 blocks (Bhooshan et al. 2022)")
 
+    solids = breps(striatus)
+    volume = [solid.volume() / MM ** 3 for solid in solids]
+    print(f"   {len(solids)} NURBS solids, {sum(solid.is_valid() and solid.is_solid() for solid in solids)} valid and closed; deck {sum(volume[:16]):.2f} m3, balustrades {sum(volume[16:]):.2f} m3")
     if SHOW:
-        from compas_viewer import Viewer
-
-        viewer = Viewer()
-        viewer.config.renderer.show_grid = False
-        group = viewer.scene.add_group(name="Striatus rebuilt")
-
-        blocks = [(mesh, 70) for mesh in striatus["deck"].values()] + [(mesh, 45) for arch in striatus["arches"] for mesh in arch["rails"]]
-        for mesh, shade in blocks:  # grey blocks, darker balustrades, each outlined, no lines inside a block
-            group.add(mesh, facecolor=Color.grey().lightened(shade), show_lines=False)
-            for u, v in mesh.attributes["outline"]:
-                group.add(Line(mesh.vertex_coordinates(u), mesh.vertex_coordinates(v)), linecolor=Color.grey().darkened(50), linewidth=1)
-        box = striatus["mesh"].aabb()
-        middle = [box.xmin + box.xsize / 2, box.ymin + box.ysize / 2, 1.0]
-        viewer.renderer.camera.target = middle
-        viewer.renderer.camera.position = [middle[0] - 6, middle[1] - 16, 11]
-        viewer.show()
+        show(solids, "Striatus rebuilt")
