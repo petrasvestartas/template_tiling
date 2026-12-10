@@ -51,7 +51,8 @@ local file 14 is the paper's Fig. 18. This note uses the paper's numbers.
 5. **Fair guide mesh** (B Fig. 9 draws the guide mesh as a smooth subdivision surface; the thrust network alone is not
    fair at the scale of a block):
    - every foot is one straight line on the ground, its vertices evenly spaced;
-   - every free edge and every spine is one least-squares cubic B-spline (a span every 2 m), its vertices respread
+   - every free edge and every spine is one least-squares cubic B-spline with a span every 5 m, so a few control points
+     each: these are the guide curves of B Fig. 8a, from which everything else is built; their vertices respread
      evenly by arc length between the joints;
    - every joint is one plane through its spine vertex (or node), square to the deck there and running across the
      walkway. Its ends slide along the free-edge splines onto the plane, its other points are slid in plan onto it;
@@ -61,8 +62,10 @@ local file 14 is the paper's Fig. 18. This note uses the paper's numbers.
 7. **Interfaces**: every joint is one plane (petras 2026-12-08: every joint section one plane), the one the guide mesh
    was made fair on. B Fig. 7d fits two halves hinged at the spine; as built they are 0.9-8.9 deg apart, and one plane
    reads as one clean cut. The top and bottom points of a joint slide along the walkway onto the plane (not square to
-   it, which would put kinks into the free edges and so into the balustrades). Both blocks of a joint use the same
-   points. A foot ends on the vertical plane through its straight ground line, deck and balustrade flush.
+   it, which would put kinks into the free edges and so into the balustrades). The top and the bottom edge of every
+   joint is then one parabola in its plane between its two ends (petras: few control points, arcs or parabolas): across
+   a walkway from free edge to free edge, or a node spoke from the node to the free edge. Both blocks of a joint use
+   the same points. A foot ends on the vertical plane through its straight ground line, deck and balustrade flush.
 8. **Balustrade guide curves**: the free edges of the deck middle surface, from foot to foot, or a closed loop around
    an opening.
 9. **Balustrade sections**: one section at every vertex of the free edge, about 0.4 m apart (the as-built model also has
@@ -70,9 +73,12 @@ local file 14 is the paper's Fig. 18. This note uses the paper's numbers.
    the deck's edge line) and its up axis is plumb. The 14-corner section is evaluated at H(zeta). Corners 0-1 are the
    deck's top and bottom edge points, corners 12-13 (the kerb) sit at the walkway level, and corners 2-3 (the lip) sit
    below the deck's bottom edge.
-10. **Balustrade blocks**: a cut at the middle vertex of every deck block's run along the edge. Each block is a loft
-    through its sections, flat at both ends, and both neighbours share the cut section. The last four sections before
-    a foot turn gradually into the foot's plane.
+10. **Balustrade blocks** (petras 2026-12-10: "construct sections in relation to these continuous lines and then cut
+    them"): the section frames come from one smooth curve fitted through the edge (a span every 5 m), not from
+    neighbouring points; near a foot they turn smoothly (smoothstep over 1.5 m) into the foot's plane. Every outer
+    corner of the section is then one least-squares cubic B-spline along the whole arch (a span every 5 m), the inner
+    two the deck's edge spline. A cut at the middle vertex of every deck block's run is the section plane there, each
+    line met where it crosses it; both neighbours share the cut.
 11. **NURBS solids** (laika_py, petras 2026-12-10: "all blocks must be breps", "contours nurbs, continuous"):
     - a deck block's top and bottom are two NURBS surfaces each, free edge to spine and spine to free edge, cubic
       through the block's 9 x 5 grid, meeting smoothly (C1) on the spine. On the joint columns the two halves keep
@@ -132,9 +138,10 @@ segments 2.6 m, a 3.5 m crown, a pull at the nodes that softens step by step unt
 step 7's. The crown is lowered (2.8, 2.2, 1.8 m) where the blocks would break: where a joint half bows more than 5 cm
 in plan (a steep, dished leg bends the joint plane's cut through the deck) or a balustrade turns more than 25 deg from
 one section to the next (petras 2026-12-10: "if vertical equilibrium is too big make it low height"). Chosen crowns:
-Y 2.2 m, X 1.8 m, star 1.8 m, H 3.5 m, ring 4 2.8 m, tree 2.2 m, comb 2.8 m, chain 3.5 m. All variants
-are valid closed solids, every joint one plane to 0.00 mm, joints within 5 cm of straight in plan, balustrades turning
-at most 21 deg between sections (star 20 deg, ring 21 deg at its tight opening).
+Y 2.2 m, X 2.2 m, star 1.8 m, H 3.5 m, ring 4 2.8 m, tree 2.2 m, comb 2.8 m, chain 3.5 m. All variants are valid
+closed solids, every joint one plane to 0.00 mm and within 5 cm of straight in plan, balustrades turning at most 24 deg
+between sections; the star, at the lowest crown of the ladder, still turns 32 deg in the tight bays between its six legs
+(unresolved: a six-way node leaves too little room between the legs at these walkway widths).
 
 | variant | nodes (valence) | free edges | deck + balustrade blocks | what changes |
 |---|---|---|---|---|
@@ -170,7 +177,7 @@ the ring's blocks are one coarse quad wide and the ring balustrade stands on the
 | solids | 53 closed NURBS BReps (laika_py), all valid; deck 6.53 m3, balustrades 12.29 m3 | balustrades 12.5 m3 (3dm) | documented, -2 % |
 | balustrade on the deck edge | 0.00 mm (the same spline) | 0.0 mm (65 % of the deck side vertices are balustrade vertices) | documented |
 | balustrade joints from deck joints | 0.49-0.92 m (median 0.72) | 0.35-0.83 m | documented |
-| rail turn between sections | at most 10.8 deg | 4.7 / 12.6 / 14.9 deg (median / p95 / max) | documented |
+| rail turn between sections | at most 13.5 deg | 4.7 / 12.6 / 14.9 deg (median / p95 / max) | documented |
 
 The comparison views are kept out of this public repository because they include the private model: plan, two
 elevations, two perspectives and five sections, as built against rebuilt. They are in the project's shared folder,

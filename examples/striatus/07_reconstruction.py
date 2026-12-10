@@ -27,9 +27,11 @@ through data/templates/striatus/striatus_form_diagram.json, which is derived fro
    deck block's side face (3dm: same points). The arches are cut at the middle of every deck block they stand on,
    staggered by half a block against the deck joints (B Fig. 10c: stride offset by two; 3dm: 37 balustrade blocks,
    their joints 0.35-0.83 m from the deck joints). Every cut is one section plane, shared by both blocks.
-5. Fair guide mesh. Before the blocks are cut, the subdivided mesh is made fair as B Fig. 9 draws it (a smooth
-   subdivision surface): every free edge and every spine one smooth cubic B-spline, every joint straight in plan, every
-   foot one straight line on the ground, the vertices in between spread evenly.
+5. Guide curves (B Fig. 8a). Before the blocks are cut, the subdivided mesh is driven by a few long curves: every free
+   edge and every spine one cubic B-spline with a span every 5 m (a few control points), every foot one straight line
+   on the ground, every joint one plane with its top and bottom edge one parabola, the vertices in between spread
+   evenly. The handrail is built on the same idea: one curve per section corner along the arch, cut by the section
+   planes.
 6. NURBS solids (laika_py). Every block is a closed BRep of NURBS faces: a deck block's top and bottom are two
    surfaces each, free edge to spine and spine to free edge, cubic through its grid of points and smooth across the
    spine; its free sides are pieces of one cubic spline per free edge, the same curves as the balustrade's inner
@@ -87,8 +89,8 @@ SECTION = np.array([
 _q = SECTION[:, [0, 2]] + SECTION[:, [1, 3]] * 0.9
 _a, _b = np.roll(_q, 1, axis=0) - _q, np.roll(_q, -1, axis=0) - _q
 SHARP = [k for k in range(len(_q)) if np.degrees(np.arccos(_a[k] @ _b[k] / np.linalg.norm(_a[k]) / np.linalg.norm(_b[k]))) < 150]  # corners turning by 30 deg or more
-BLEND = 4  # inferred: the rail turns into the plane of the foot over its last four sections
-SPAN = 2.0  # inferred: one span of the fitted free edges and spines every 2 m, smooth at the scale of a block
+BLEND = 1.5  # inferred: the rail turns smoothly into the plane of the foot over its last 1.5 m
+SPAN = 5.0  # the guide curves (free edges, spines, handrail lines) one cubic B-spline with a span every 5 m: a few control points each (B Fig. 8a; petras 2026-12-10)
 LIP = (-0.04, -0.075)  # inferred: corners 2 and 3 this far below the bottom edge of the deck, as at a 0.19 m deck
 
 
@@ -374,6 +376,24 @@ def deck(mesh, block, spine, ground, crown):
         for side in (top, bottom):
             x = side[v]
             side[v] = x - m.T @ np.linalg.solve(m @ m.T + 1e-12 * np.eye(len(around)), m @ x - d)
+    # every joint edge, top and bottom, one parabola in its plane between its two ends (petras 2026-12-10: few control
+    # points, arcs or parabolas, no wiggly lines): across a walkway from free edge to free edge over the spine, a node
+    # spoke from the node to the free edge; the ends stay, the points between move square to the chord in the plane
+    for pair, chain, n, d, hinge in planes:
+        if len(chain) < 3:
+            continue
+        for side in (top, bottom):
+            a, b = side[chain[0]], side[chain[-1]]
+            chord = b - a
+            span = np.linalg.norm(chord)
+            u = chord / span
+            w = np.cross(n, u)
+            x = np.array([(side[v] - a) @ u for v in chain])
+            y = np.array([(side[v] - a) @ w for v in chain])
+            h = x * (span - x)
+            k = (h[1:-1] @ y[1:-1]) / max(h[1:-1] @ h[1:-1], 1e-12)
+            for v, xi in zip(chain[1:-1], x[1:-1]):
+                side[v] = a + xi * u + k * xi * (span - xi) * w
     after = max(np.abs(np.array([top[v] for v in chain] + [bottom[v] for v in chain]) @ n - d).max() for _, chain, n, d, _ in planes)
     # the kink between the left and right half of every joint across a walkway
     by_pair = {}
@@ -448,22 +468,43 @@ def balustrades(mesh, block, chain, top, bottom, ends=None):
     z = p[:, 2]
     zeta = (z - z.min()) / max(z.max() - z.min(), 1e-9)
     height = RAIL[0] + RAIL[1] * zeta
+    # the frame of every section from one smooth curve through the edge (a least-squares cubic B-spline, a span every
+    # SPAN), not from neighbouring points, so that every corner of the section runs along the arch as a smooth
+    # curve (petras 2026-12-10: handrails controlled by continuous curves)
+    from scipy.interpolate import make_lsq_spline
+
+    q = np.concatenate([p, p[:1]]) if closed else p
+    s_ = np.concatenate([[0.0], np.cumsum(np.linalg.norm(np.diff(q, axis=0), axis=1))])
+    length = s_[-1]
+    if closed:  # periodic: three turns of the loop, fitted, the middle one used
+        q3, s3 = np.concatenate([q[:-1]] * 3 + [q[:1]]), np.concatenate([s_[:-1] - length, s_[:-1], s_[:-1] + length, [2 * length]])
+        spans = max(1, int(round(3 * length / SPAN)))
+        inner = np.linspace(s3[0], s3[-1], spans + 1)[1:-1]
+        guide = make_lsq_spline(s3, q3, np.concatenate([[s3[0]] * 4, inner, [s3[-1]] * 4]), k=3)
+    else:
+        spans = max(1, min(n - 4, int(round(length / SPAN))))
+        inner = np.linspace(0, length, spans + 1)[1:-1]
+        weights = np.ones(n)
+        weights[[0, -1]] = 1e6
+        guide = make_lsq_spline(s_, q, np.concatenate([[0.0] * 4, inner, [length] * 4]), k=3, w=weights)
     tangents = []
     for i, v in enumerate(path):
-        a, b = (i - 1) % n if closed else max(i - 1, 0), (i + 1) % n if closed else min(i + 1, n - 1)
-        t = p[b] - p[a]
+        t = guide(s_[i], 1)
         e = top[v] - bottom[v]
         e /= np.linalg.norm(e)
         t = t - (t @ e) * e  # square to the edge, through the deck's edge line at this vertex
         tangents.append(t / np.linalg.norm(t))
     # at a foot the last section lies in the end face of the deck block, so deck and rail end flush on one straight
-    # line; the sections turn into it over the last BLEND sections
+    # line; the sections turn into it smoothly (smoothstep in arc length) over the last BLEND metres
     for end, step in ((0, 1), (n - 1, -1)):
         if closed or not ends or path[end] not in ends:
             continue
         foot = ends[path[end]] if ends[path[end]] @ tangents[end] > 0 else -ends[path[end]]
-        for k in range(min(BLEND, n // 2)):
-            w = 1.0 - k / BLEND
+        for k in range(n // 2):
+            x = abs(s_[end + step * k] - s_[end]) / BLEND
+            if x >= 1:
+                break
+            w = 1 - x * x * (3 - 2 * x)
             t = (1 - w) * tangents[end + step * k] + w * foot
             tangents[end + step * k] = t / np.linalg.norm(t)
     sections, turns, previous = [], [], None
@@ -487,6 +528,23 @@ def balustrades(mesh, block, chain, top, bottom, ends=None):
         if previous is not None:
             turns.append(np.degrees(np.arccos(np.clip(previous @ t, -1, 1))))
         previous = t
+    # the handrail's edges as continuous lines (petras 2026-12-10: "construct sections in relation to these continuous
+    # lines and then cut them"): every outer corner of the section one least-squares cubic B-spline along the whole
+    # arch, its ends kept; the two inner corners are the deck's edge, already one spline each
+    S = np.array(sections)
+    if closed:
+        Sq, sq = np.concatenate([S] * 3 + [S[:1]]), np.concatenate([s_[:-1] - length, s_[:-1], s_[:-1] + length, [2 * length]])
+        knots = guide.t
+    else:
+        Sq, sq = S, s_
+        knots = np.concatenate([[0.0] * 4, np.linspace(0, length, max(1, min(n - 4, int(round(length / SPAN)))) + 1)[1:-1], [length] * 4])
+    weights = np.ones(len(sq))
+    if not closed:
+        weights[[0, -1]] = 1e6
+    lines_ = {c: make_lsq_spline(sq, Sq[:, c], knots, k=3, w=weights) for c in range(2, S.shape[1])}
+    for i in range(n):
+        for c, line in lines_.items():
+            sections[i][c] = line(s_[i])
     # the cuts: at the middle vertex of every deck block's run along the edge (stride offset by half)
     owner = []
     for u, v in zip(chain, chain[1:]):
@@ -505,6 +563,22 @@ def balustrades(mesh, block, chain, top, bottom, ends=None):
         spans = [(a, b) for a, b in zip([0] + cuts, cuts + [n - 1])]
     else:
         spans = [(a, b if b > a else b + n) for a, b in zip(cuts, cuts[1:] + cuts[:1])]
+    for i in set(cuts) | ({0, n - 1} if not closed else set()):  # every cut a plane through the lines: the section
+        # plane at the cut (square to the edge, through the deck's edge line), each line met where it crosses it
+        normal, origin = tangents[i], p[i]
+        for c, line in lines_.items():
+            a_, b_ = s_[i] - 0.5, s_[i] + 0.5
+            fa, fb = (line(a_) - origin) @ normal, (line(b_) - origin) @ normal
+            if fa * fb > 0:
+                continue
+            for _ in range(50):
+                m_ = 0.5 * (a_ + b_)
+                fm = (line(m_) - origin) @ normal
+                if fa * fm <= 0:
+                    b_ = m_
+                else:
+                    a_, fa = m_, fm
+            sections[i][c] = line(0.5 * (a_ + b_))
     rails = []
     for a, b in spans:
         rings = [sections[i % n] for i in range(a, b + 1)]
@@ -618,7 +692,7 @@ def respread(curve, arc, at, keep, moved):
 
 def smooth(mesh, block, parent, ground, quads):
     """The guide mesh made fair before the blocks are cut: every foot one straight line on the ground, every free edge
-    and every spine one smooth cubic B-spline (a span every SPAN metres), every joint straight in plan and a smooth
+    and every spine one smooth cubic B-spline with few control points (a span every SPAN metres), every joint straight in plan and a smooth
     cubic in height, the vertices inside each coarse quad spread evenly between them (inferred: B Fig. 9 draws the
     guide mesh as a smooth subdivision surface; the thrust network alone is not fair at the scale of a block)."""
     xyz = {v: np.array(mesh.vertex_coordinates(v)) for v in mesh.vertices()}
