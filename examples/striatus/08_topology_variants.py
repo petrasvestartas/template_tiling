@@ -111,7 +111,7 @@ for name, graph in graphs.items():
     if ONLY and name != ONLY:
         continue
     for crown in CROWNS:  # the highest crown whose blocks hold
-        parts = bridge(graph, half=WALKWAY, length=LENGTH, rise=crown, ladder=LADDER, widest=WIDEST, foot=None)
+        parts = bridge(graph, half=WALKWAY, length=LENGTH, rise=crown, ladder=LADDER, widest=WIDEST, foot=None, walk=None)
         turn = max((max(arch["turns"]) for arch in parts["arches"] if arch["turns"]), default=0.0)
         if parts["checks"]["bow"] <= BOW and turn <= TURN:
             break

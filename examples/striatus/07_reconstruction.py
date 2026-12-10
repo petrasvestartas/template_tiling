@@ -8,8 +8,11 @@ through data/templates/striatus/striatus_form_diagram.json, which is derived fro
 1. Guide mesh. The spine graph of Striatus (three branch nodes, five feet, read off the plan as built) is cut into
    segments of about SEGMENT; compas_skeleton builds two coarse quads per segment, one either side of the spine
    (B Fig. 9b), and subdivides them twice, so every block has four spine edges (B Fig. 10b, stride 4).
-2. Global form. compas_tna: supports on the end edges of the feet, free edges relaxed as cables, horizontal
-   equilibrium with the dual force diagram, vertical equilibrium for the rise as built. Loads: the deck's own weight
+2. Global form. The plan is designed first, as on Striatus: the deck's edge at a constant distance from the spine graph,
+   0.62 m on the spans, narrowing to 0.43 m at the feet (0.10 m per metre up a leg), filleted at the nodes by a smooth
+   minimum of radius 0.45 m (WALK; 3dm: the walkway between the balustrades is nearly constant, 1.45-1.7 m). compas_tna
+   starts from that plan: supports on the end edges of the feet, horizontal equilibrium with the dual force diagram
+   (the free edges move up to about 0.15 m), vertical equilibrium for the rise as built. Loads: the deck's own weight
    and the weight of the balustrade arches hanging on the free edges (they lean on the deck, Dell'Endice et al. 2023).
 3. Deck blocks. A block is the faces of one segment's two coarse quads (B Figs. 7c, 10b): a pentagon at a node,
    three in a Y (B Fig. 7a). Thickened along the vertex normals (B Fig. 11b) by a depth that falls from 0.25 m at the
@@ -89,6 +92,10 @@ SECTION = np.array([
 _q = SECTION[:, [0, 2]] + SECTION[:, [1, 3]] * 0.9
 _a, _b = np.roll(_q, 1, axis=0) - _q, np.roll(_q, -1, axis=0) - _q
 SHARP = [k for k in range(len(_q)) if np.degrees(np.arccos(_a[k] @ _b[k] / np.linalg.norm(_a[k]) / np.linalg.norm(_b[k]))) < 150]  # corners turning by 30 deg or more
+WALK = (0.62, 0.10, 0.45)  # documented (3dm): the plan as built is one rule, the deck's edge at a constant distance from
+# the spine graph: 0.62 m on the spans, 0.43 m (FOOT) at a foot widening 0.10 m per metre up the leg, the branches
+# filleted at the nodes by a smooth minimum of the distances to the lines of radius 0.45 m (petras 2026-12-10: walkways
+# of constant width as built)
 SPAN = 5.0  # the guide curves (free edges, spines, handrail lines) one cubic B-spline with a span every 5 m: a few control points each (B Fig. 8a; petras 2026-12-10)
 LIP = (-0.04, -0.075)  # inferred: corners 2 and 3 this far below the bottom edge of the deck, as at a 0.19 m deck
 
@@ -161,7 +168,48 @@ def relax(form, nodes, pull, stiff):
     relax_boundary_openings(form, list(form.vertices_where(is_support=True)))
 
 
-def thrust(skeleton, lines, feet, half, rise, ladder=((0.0, STIFF),), rail=None):
+def walkway(lines, feet, foot, walk=WALK):
+    """The designed plan: a function of a point in plan, zero on the deck's edge (WALK), negative inside."""
+    a = np.array([line.start[:2] for line in lines], float)
+    ab = np.array([line.end[:2] for line in lines], float) - a
+    leaves = [p for p, _ in feet]
+    span, taper, fillet = walk
+
+    def edge(p):
+        t = np.clip(((p - a) * ab).sum(1) / (ab * ab).sum(1), 0, 1)
+        d = np.linalg.norm(a + t[:, None] * ab - p, axis=1)
+        nearest = -fillet * np.log(np.exp(-d / fillet).sum())  # the smooth minimum: a round fillet at every node
+        return nearest - min(span, foot + taper * min(np.linalg.norm(p - leaf) for leaf in leaves))
+
+    return edge
+
+
+def designed(form, edge):
+    """The form diagram's free edges moved onto the designed edge (Newton along the gradient), the inside spread
+    between them as a net of force density 1 (Laplacian, boundary fixed): the plan that compas_tna then holds."""
+    fixed = set(form.vertices_where(is_support=True))
+    free = set()  # the vertices of the free edges: edges of one loaded face (the openings are faces of compas_tna too)
+    for u, v in form.edges_where(_is_edge=True):
+        if sum(1 for f in form.edge_faces((u, v)) if f is not None and form.face_attribute(f, "_is_loaded")) == 1:
+            free.update((u, v))
+    for v in free - fixed:
+        p = np.array(form.vertex_coordinates(v)[:2])
+        for _ in range(30):
+            value = edge(p)
+            g = np.array([edge(p + [1e-5, 0]) - value, edge(p + [0, 1e-5]) - value]) / 1e-5
+            p = p - value * g / (g @ g)
+            if abs(value) < 1e-6:
+                break
+        form.vertex_attributes(v, "xy", p.tolist())
+        fixed.add(v)
+    inside = [v for v in form.vertices() if v not in fixed]
+    for _ in range(300):
+        xy = {v: np.mean([form.vertex_coordinates(w)[:2] for w in form.vertex_neighbors(v)], axis=0) for v in inside}
+        for v, p in xy.items():
+            form.vertex_attributes(v, "xy", p.tolist())
+
+
+def thrust(skeleton, lines, feet, half, rise, ladder=((0.0, STIFF),), rail=None, edge=None):
     """compas_tna on the pattern: supports on the end edges of the feet, free edges relaxed, horizontal equilibrium
     with the dual force diagram (the form allowed to move a little), vertical equilibrium for `rise`. `ladder` is a
     list of (pull, stiff) tried in turn until horizontal equilibrium holds within 5 degrees. `rail` is the weight of the
@@ -178,7 +226,11 @@ def thrust(skeleton, lines, feet, half, rise, ladder=((0.0, STIFF),), rail=None)
             if any(abs((xy - foot) @ d) < 0.05 and np.linalg.norm(xy - foot) < half + 0.15 for foot, d in feet):
                 form.vertex_attribute(vertex, "is_support", True)  # on the end edge of a leg, square to it
         form.update_boundaries()
-        relax(form, nodes, pull, stiff)
+        if edge:  # the designed plan as the start of compas_tna (held exactly, alpha 100, the legs' cross edges would
+            # need tension: alpha 95 lets the free edges move by up to about 0.15 m)
+            designed(form, edge)
+        else:
+            relax(form, nodes, pull, stiff)
         for edge in form.edges():
             form.edge_attribute(edge, "q", 1.0)
         if rail:  # the balustrades hang on the free edges (edges of one loaded face), by the length of edge around a vertex
@@ -1200,13 +1252,14 @@ def breps(parts):
     return result
 
 
-def bridge(lines, half=HALF, length=SEGMENT, rise=RISE, ladder=((0.0, STIFF),), widest=None, foot=FOOT):
+def bridge(lines, half=HALF, length=SEGMENT, rise=RISE, ladder=((0.0, STIFF),), widest=None, foot=FOOT, walk=WALK):
     """The whole chain for one spine graph: guide mesh, thrust network, deck blocks, balustrade arches. `widest`, if
     given, scales the bridge down evenly until its widest foot is that wide, in metres (the rule of the topology slide).
     Returns a dict of everything a check or a view needs."""
     skeleton, block, spine, feet, parent, coarse = guide_mesh(lines, half, length, foot)
     rail = CONCRETE * section_area(RAIL[0] + 0.5 * RAIL[1])  # the balustrades' weight, about 4 kN/m
-    form, force, scale = thrust(skeleton, lines, feet, half, rise, ladder, rail)
+    edge = walkway(lines, feet, foot, walk) if walk else None
+    form, force, scale = thrust(skeleton, lines, feet, half, rise, ladder, rail, edge)
     mesh, ground = middle_surface(skeleton.pattern, form)
     factor = 1.0
     if widest:  # the width of every foot: the spread of the ground vertices nearest to its leaf
