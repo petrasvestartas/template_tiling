@@ -14,8 +14,8 @@ Striatus (Bhooshan et al. 2022, Fig. 7a).
 
 - C: a back and two arms, a leg at both corners (two nodes, four feet: the H of step 8).
 - L: a stem and an arm, a leg at the corner (one node, three feet: the Y).
-- A: two legs that meet at the apex, a leg above it, and a crossbar of two halves that end on two feet face to face
-  (three nodes, five feet).
+- A: two legs that meet at the apex, a leg above it, and a crossbar of two halves that turn down into two long feet
+  inside the letter (three nodes, five feet).
 - U: a base and two arms, a leg at both corners (two nodes, four feet).
 - D: a stem, and a bowl of two arms that turn at a corner leg and come down to two feet face to face (four nodes,
   six feet).
@@ -59,10 +59,10 @@ LEG = 2.8  # a corner leg runs this far out and this far up or down, in grid uni
 letters = {
     "C": letter({"T": (0, 6), "B": (0, -6), "a": (8.5, 5.5), "b": (8.5, -5.5), "s": (-LEG, 6 + LEG), "t": (-LEG, -6 - LEG)}, ["TB", "Ta", "Bb", "Ts", "Bt"]),
     "L": letter({"B": (0, -6), "a": (0, 6 + LEG), "b": (8, -6), "t": (-LEG, -6 - LEG)}, ["Ba", "Bb", "Bt"]),
-    "A": letter({"T": (0, 6), "P": (-6.2, -3.8), "Q": (6.2, -3.8), "a": (-8.6, -6 - LEG), "b": (8.6, -6 - LEG), "s": (0, 7 + LEG), "c": (-2.4, -3.8), "d": (2.4, -3.8)}, ["TP", "TQ", "Ts", "Pa", "Qb", "Pc", "Qd"]),
-    "U": letter({"P": (-4, -6), "Q": (4, -6), "a": (-4.3, 6 + LEG), "b": (4.3, 6 + LEG), "s": (-4 - LEG, -6 - LEG), "t": (4 + LEG, -6 - LEG)}, ["PQ", "Pa", "Qb", "Ps", "Qt"]),
+    "A": letter({"T": (0, 6), "P": (-6.2, -3.8), "Q": (6.2, -3.8), "a": (-8.6, -6 - LEG), "b": (8.6, -6 - LEG), "s": (0, 7 + LEG), "c": (-2.6, -7.0), "d": (2.6, -7.0)}, ["TP", "TQ", "Ts", "Pa", "Qb", "Pc", "Qd"]),
+    "U": letter({"P": (-4, -6), "Q": (4, -6), "a": (-4.3, 6 + LEG), "b": (4.3, 6 + LEG), "s": (-4 - 3.6, -6 - 2.0), "t": (4 + 3.6, -6 - 2.0)}, ["PQ", "Pa", "Qb", "Ps", "Qt"]),
     "D": letter({"T": (0, 6), "B": (0, -6), "P": (8, 4.8), "Q": (8, -4.8), "s": (-LEG, 6 + LEG), "t": (-LEG, -6 - LEG), "u": (8 + LEG, 4.8 + LEG), "v": (8 + LEG, -4.8 - LEG), "c": (8.4, 0.7), "d": (8.4, -0.7)}, ["TB", "TP", "QB", "Ts", "Bt", "Pu", "Qv", "Pc", "Qd"]),
-    "E": letter({"T": (0, 6), "M": (2, 0), "B": (0, -6), "a": (10.5, 7.4), "m": (6.5, 0), "b": (10.5, -7.4), "s": (-LEG, 6 + LEG), "t": (-LEG, -6 - LEG)}, ["TM", "MB", "Ta", "Mm", "Bb", "Ts", "Bt"]),
+    "E": letter({"T": (0, 6), "M": (2, 0), "B": (0, -6), "a": (10.5, 7.4), "m": (7.5, 0), "b": (10.5, -7.4), "s": (-LEG, 6 + LEG), "t": (-LEG, -6 - LEG)}, ["TM", "MB", "Ta", "Mm", "Bb", "Ts", "Bt"]),
 }
 
 # 2. the layout rules: Striatus's own (step 7), with a wider walkway and wider feet
