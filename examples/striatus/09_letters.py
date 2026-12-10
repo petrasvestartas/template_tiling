@@ -24,8 +24,8 @@ Striatus (Bhooshan et al. 2022, Fig. 7a).
 
 All six stand between the same two lines, 9.6 m apart (the baseline and the cap height of the corners), so that a
 letter with its legs is about as large as Striatus (16 m by 12 m) and the balustrade as tall against it. They are
-built with Striatus's own numbers (step 7): a walkway 1.8 m wide at the nodes, its free edges relaxed as cables of
-Striatus's force density (the plan as built: 1.5-1.7 m between the rails), blocks 1.7 m long, its depth and
+built with Striatus's own numbers (step 7): a walkway 1.8 m wide at the nodes, its free edges relaxed as cables, of
+Striatus's force density at the nodes and stiffer along the legs so that no stroke necks, blocks 1.7 m long, its depth and
 balustrade, feet 1.2 m wide, and one crown for all six (1.8 m, lowered to 1.6 m if a joint of any letter bows more
 than 5 cm in plan or a balustrade folds by more than 25 deg between sections).
 Everything after the thrust network (compas_tna) is step 7's, unchanged.
@@ -69,7 +69,25 @@ letters = {
 WALKWAY = HALF  # half the walkway at the nodes
 NARROW = 0.6  # half the width of a foot
 BLOCK = SEGMENT  # the length of a deck block: Striatus's 1.7 m
-EDGES = STIFF  # force density of the free edges against 1 inside: Striatus's 7, fitted to its plan as built
+EDGES = 22.0  # force density of the free edges along the legs against 1 inside: stiff, so that a leg stays wide
+CORNER = STIFF  # ... and at the nodes: Striatus's 7 (fitted to its plan as built), so that a corner does not fill out
+REACH = 2.5  # metres from a node over which the free edges stiffen from CORNER to EDGES (a Gaussian)
+
+
+def relax(form, nodes, pull, stiff):
+    """Step 7's relaxation of the plan with the force densities of the free edges set by region: CORNER near a
+    node, `stiff` (EDGES) along the legs, a smooth blend between. The form diagram's free edges are cables, so a
+    stiffer cable sags less and keeps its stroke wide; a softer one lets the corner between two strokes stay open."""
+    for edge in form.edges():
+        form.edge_attribute(edge, "q", 1.0)
+    for edge in form.edges_where(_is_edge=True):
+        if sum(1 for f in form.edge_faces(edge) if f is not None and form.face_attribute(f, "_is_loaded")) == 1:
+            middle = np.array(form.edge_midpoint(edge)[:2])
+            near = min([np.linalg.norm(middle - node) for node in nodes] or [np.inf])
+            w = np.exp(-((near / REACH) ** 2))
+            form.edge_attribute(edge, "q", CORNER * w + stiff * (1 - w))
+    relax_boundary_openings(form, list(form.vertices_where(is_support=True)))
+
 CROWNS = (1.8, 1.6)  # the rise of the deck: as built, lowered where the blocks break
 BOW = 0.05  # a joint half may bow this far in plan (m) from its straight chord
 TURN = 25.0  # a balustrade may turn this far (deg) from one section to the next
