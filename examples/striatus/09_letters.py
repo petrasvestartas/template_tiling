@@ -19,8 +19,8 @@ Striatus (Bhooshan et al. 2022, Fig. 7a).
 - U: a base and two arms, a leg at both corners (two nodes, four feet).
 - D: a stem, and a bowl of two arms that turn at a corner leg and come down to two feet face to face (four nodes,
   six feet).
-- E: a back bent in at the waist, so that the middle arm is balanced without a leg, and two arms, a leg at both
-  corners (three nodes, five feet).
+- E: a back bent in at the waist, so that the middle arm is balanced without a leg, a short middle arm between
+  two long arms, so that the two openings cut deep and the back stays slim, a leg at both corners (three nodes, five feet).
 
 All six stand between the same two lines, 9.6 m apart (the baseline and the cap height of the corners), so that a
 letter with its legs is about as large as Striatus (16 m by 12 m) and the balustrade as tall against it. They are
@@ -62,7 +62,7 @@ letters = {
     "A": letter({"T": (0, 6), "P": (-6.2, -3.8), "Q": (6.2, -3.8), "a": (-8.6, -6 - LEG), "b": (8.6, -6 - LEG), "s": (0, 7 + LEG), "c": (-2.4, -3.8), "d": (2.4, -3.8)}, ["TP", "TQ", "Ts", "Pa", "Qb", "Pc", "Qd"]),
     "U": letter({"P": (-4, -6), "Q": (4, -6), "a": (-4.3, 6 + LEG), "b": (4.3, 6 + LEG), "s": (-4 - LEG, -6 - LEG), "t": (4 + LEG, -6 - LEG)}, ["PQ", "Pa", "Qb", "Ps", "Qt"]),
     "D": letter({"T": (0, 6), "B": (0, -6), "P": (8, 4.8), "Q": (8, -4.8), "s": (-LEG, 6 + LEG), "t": (-LEG, -6 - LEG), "u": (8 + LEG, 4.8 + LEG), "v": (8 + LEG, -4.8 - LEG), "c": (8.4, 0.7), "d": (8.4, -0.7)}, ["TB", "TP", "QB", "Ts", "Bt", "Pu", "Qv", "Pc", "Qd"]),
-    "E": letter({"T": (0, 6), "M": (1.3, 0), "B": (0, -6), "a": (8.5, 7.4), "m": (9.5, 0), "b": (8.5, -7.4), "s": (-LEG, 6 + LEG), "t": (-LEG, -6 - LEG)}, ["TM", "MB", "Ta", "Mm", "Bb", "Ts", "Bt"]),
+    "E": letter({"T": (0, 6), "M": (2, 0), "B": (0, -6), "a": (10.5, 7.4), "m": (6.5, 0), "b": (10.5, -7.4), "s": (-LEG, 6 + LEG), "t": (-LEG, -6 - LEG)}, ["TM", "MB", "Ta", "Mm", "Bb", "Ts", "Bt"]),
 }
 
 # 2. the layout rules: Striatus's own (step 7), with a wider walkway and wider feet
