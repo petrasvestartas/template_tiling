@@ -5,8 +5,8 @@ only, so at every node the lines must pull in all directions (a foot on every si
 (the three arms of an E all point right, the two strokes of an L both leave their corner into one quarter). Two rules
 make every letter a bridge of the same family as Striatus, a tree of nodes of three lines with a foot on every leaf:
 
-    every corner of a letter gets one leg, 4 m long, pointing away from the letter;
-    a closed stroke is left open by a gap between two feet (the apex of the A, the bowl of the D).
+    every corner of a letter gets one leg, 3 m long, pointing away from the letter;
+    a closed stroke is left open by a gap between two feet (the crossbar of the A, the bowl of the D).
 
 The strokes are the walkways, their free ends are feet, and the corner legs are the feet that balance them; in plan the
 legs read as the serifs of the letter. Every node is a node of three lines, three pentagonal blocks around it, as in
@@ -14,16 +14,18 @@ Striatus (Bhooshan et al. 2022, Fig. 7a).
 
 - C: a back and two arms, a leg at both corners (two nodes, four feet: the H of step 8).
 - L: a stem and an arm, a leg at the corner (one node, three feet: the Y).
-- A: two legs flared below a crossbar and run up to two feet side by side at the apex (two nodes, four feet).
+- A: two legs that meet at the apex, a leg above it, and a crossbar of two halves that end on two feet face to face
+  (three nodes, five feet).
 - U: a base and two arms, a leg at both corners (two nodes, four feet).
 - D: a stem, and a bowl of two arms that turn at a corner leg and come down to two feet face to face (four nodes,
   six feet).
 - E: a back bent in at the waist, so that the middle arm is balanced without a leg, and two arms, a leg at both
   corners (three nodes, five feet).
 
-All six stand between the same two lines, 12 m apart (the baseline and the cap height of the corners; Striatus is
-16 m by 12 m), and are built with one set of numbers: Striatus's own blocks, crown, depth and balustrade (step 7), a
-walkway 3 m wide at the nodes narrowing to feet 2 m wide, the free edges relaxed as cables (the curved balustrade
+All six stand between the same two lines, 9.6 m apart (the baseline and the cap height of the corners), so that a
+letter with its legs is about as large as Striatus (16 m by 12 m) and the balustrade as tall against it. They are
+built with one set of numbers: Striatus's own crown, depth and balustrade (step 7), a walkway
+2.4 m wide at the nodes narrowing to feet 2 m wide, the free edges relaxed as cables (the curved balustrade
 arches of Striatus, from foot to foot), and the same crown for all six (the 2.2 m of Striatus, lowered to 1.8 m if a
 joint of any letter bows more than 5 cm in plan or a balustrade folds by more than 25 deg between sections).
 Everything after the thrust network (compas_tna) is step 7's, unchanged.
@@ -52,21 +54,22 @@ def letter(points, strokes):
 
 # 1. the six letters on one grid: corners on the baseline (y = -6) and the cap height (y = 6), arms 8.5 wide, every
 # corner leg 2.8 out and 2.8 up or down (capital letters name the nodes, small letters the feet)
-GRID = 1.0  # metres per unit of the letter grid
-LEG = 2.8  # a corner leg runs this far out and this far up or down, in grid units (4 m long)
+GRID = 0.8  # metres per unit of the letter grid: 9.6 m from baseline to cap height (Striatus is 16 m by 12 m over its feet)
+LEG = 2.8  # a corner leg runs this far out and this far up or down, in grid units (3.2 m long)
 letters = {
     "C": letter({"T": (0, 6), "B": (0, -6), "a": (8.5, 5.5), "b": (8.5, -5.5), "s": (-LEG, 6 + LEG), "t": (-LEG, -6 - LEG)}, ["TB", "Ta", "Bb", "Ts", "Bt"]),
     "L": letter({"B": (0, -6), "a": (0, 6 + LEG), "b": (8, -6), "t": (-LEG, -6 - LEG)}, ["Ba", "Bb", "Bt"]),
-    "A": letter({"P": (-4.2, -3), "Q": (4.2, -3), "a": (-8.5, -6 - LEG), "b": (8.5, -6 - LEG), "c": (-2.3, 6 + LEG), "d": (2.3, 6 + LEG)}, ["PQ", "Pa", "Qb", "Pc", "Qd"]),
+    "A": letter({"T": (0, 6), "P": (-6.2, -3.8), "Q": (6.2, -3.8), "a": (-8.6, -6 - LEG), "b": (8.6, -6 - LEG), "s": (0, 7 + LEG), "c": (-2.4, -3.8), "d": (2.4, -3.8)}, ["TP", "TQ", "Ts", "Pa", "Qb", "Pc", "Qd"]),
     "U": letter({"P": (-4, -6), "Q": (4, -6), "a": (-4.3, 6 + LEG), "b": (4.3, 6 + LEG), "s": (-4 - LEG, -6 - LEG), "t": (4 + LEG, -6 - LEG)}, ["PQ", "Pa", "Qb", "Ps", "Qt"]),
-    "D": letter({"T": (0, 6), "B": (0, -6), "P": (7, 4.6), "Q": (7, -4.6), "s": (-LEG, 6 + LEG), "t": (-LEG, -6 - LEG), "u": (7 + LEG, 4.6 + LEG), "v": (7 + LEG, -4.6 - LEG), "c": (7.3, 0.8), "d": (7.3, -0.8)}, ["TB", "TP", "QB", "Ts", "Bt", "Pu", "Qv", "Pc", "Qd"]),
-    "E": letter({"T": (0, 6), "M": (1.3, 0), "B": (0, -6), "a": (8.5, 7.4), "m": (8, 0), "b": (8.5, -7.4), "s": (-LEG, 6 + LEG), "t": (-LEG, -6 - LEG)}, ["TM", "MB", "Ta", "Mm", "Bb", "Ts", "Bt"]),
+    "D": letter({"T": (0, 6), "B": (0, -6), "P": (8, 4.8), "Q": (8, -4.8), "s": (-LEG, 6 + LEG), "t": (-LEG, -6 - LEG), "u": (8 + LEG, 4.8 + LEG), "v": (8 + LEG, -4.8 - LEG), "c": (8.4, 0.7), "d": (8.4, -0.7)}, ["TB", "TP", "QB", "Ts", "Bt", "Pu", "Qv", "Pc", "Qd"]),
+    "E": letter({"T": (0, 6), "M": (1.3, 0), "B": (0, -6), "a": (8.5, 7.4), "m": (9.5, 0), "b": (8.5, -7.4), "s": (-LEG, 6 + LEG), "t": (-LEG, -6 - LEG)}, ["TM", "MB", "Ta", "Mm", "Bb", "Ts", "Bt"]),
 }
 
-# 2. the layout rules: Striatus's own (step 7), with a wider walkway
-WALKWAY = 1.5  # half the walkway at the nodes
+# 2. the layout rules: Striatus's own (step 7), with a wider walkway and wider feet
+WALKWAY = 1.2  # half the walkway at the nodes
 NARROW = 1.0  # half the width of a foot
-EDGES = 20.0  # force density of the free edges against 1 inside: stiffer than Striatus's 7, for the longer strokes
+BLOCK = 2.0  # the length of a deck block: about as long against the walkway as in Striatus (1.7 m on 1.8 m)
+EDGES = 20.0  # force density of the free edges against 1 inside: stiffer than Striatus's 7, so that no leg necks
 CROWNS = (RISE, 1.8)  # the rise of the deck: as built, lowered where the blocks break
 BOW = 0.05  # a joint half may bow this far in plan (m) from its straight chord
 TURN = 25.0  # a balustrade may turn this far (deg) from one section to the next
@@ -77,7 +80,7 @@ for crown in CROWNS:
     for name, graph in letters.items():
         if ONLY and name != ONLY:
             continue
-        parts = bridge(graph, half=WALKWAY, rise=crown, ladder=((0.0, EDGES),), foot=NARROW, walk=None)
+        parts = bridge(graph, half=WALKWAY, length=BLOCK, rise=crown, ladder=((0.0, EDGES),), foot=NARROW, walk=None)
         turn = max((max(arch["turns"]) for arch in parts["arches"] if arch["turns"]), default=0.0)
         word[name] = parts
         if parts["checks"]["bow"] > BOW or turn > TURN:
@@ -93,7 +96,8 @@ for name, parts in word.items():
     print(f"   {len(parts['solids'])} NURBS solids, {sum(solid.is_valid() and solid.is_solid() for solid in parts['solids'])} valid and closed")
 
 # viewer: the letters side by side in the laika viewer, the same gap between every two; every edge of a balustrade
-# block is added as a curve too, so that every kink of its section shows as a line along the rail
+# block (one BRep face per side of its section) is added as a curve too, because the viewer hides an edge between two
+# faces that meet at a shallow angle: every corner of the section shows as a line along the rail
 GAP = 3.0  # metres between the outlines of two letters
 solids, x = [], 0.0
 for name, parts in word.items():
