@@ -89,7 +89,6 @@ SECTION = np.array([
 _q = SECTION[:, [0, 2]] + SECTION[:, [1, 3]] * 0.9
 _a, _b = np.roll(_q, 1, axis=0) - _q, np.roll(_q, -1, axis=0) - _q
 SHARP = [k for k in range(len(_q)) if np.degrees(np.arccos(_a[k] @ _b[k] / np.linalg.norm(_a[k]) / np.linalg.norm(_b[k]))) < 150]  # corners turning by 30 deg or more
-BLEND = 1.5  # inferred: the rail turns smoothly into the plane of the foot over its last 1.5 m
 SPAN = 5.0  # the guide curves (free edges, spines, handrail lines) one cubic B-spline with a span every 5 m: a few control points each (B Fig. 8a; petras 2026-12-10)
 LIP = (-0.04, -0.075)  # inferred: corners 2 and 3 this far below the bottom edge of the deck, as at a 0.19 m deck
 
@@ -494,19 +493,6 @@ def balustrades(mesh, block, chain, top, bottom, ends=None):
         e /= np.linalg.norm(e)
         t = t - (t @ e) * e  # square to the edge, through the deck's edge line at this vertex
         tangents.append(t / np.linalg.norm(t))
-    # at a foot the last section lies in the end face of the deck block, so deck and rail end flush on one straight
-    # line; the sections turn into it smoothly (smoothstep in arc length) over the last BLEND metres
-    for end, step in ((0, 1), (n - 1, -1)):
-        if closed or not ends or path[end] not in ends:
-            continue
-        foot = ends[path[end]] if ends[path[end]] @ tangents[end] > 0 else -ends[path[end]]
-        for k in range(n // 2):
-            x = abs(s_[end + step * k] - s_[end]) / BLEND
-            if x >= 1:
-                break
-            w = 1 - x * x * (3 - 2 * x)
-            t = (1 - w) * tangents[end + step * k] + w * foot
-            tangents[end + step * k] = t / np.linalg.norm(t)
     sections, turns, previous = [], [], None
     for i, v in enumerate(path):
         t = tangents[i]
@@ -563,11 +549,18 @@ def balustrades(mesh, block, chain, top, bottom, ends=None):
         spans = [(a, b) for a, b in zip([0] + cuts, cuts + [n - 1])]
     else:
         spans = [(a, b if b > a else b + n) for a, b in zip(cuts, cuts[1:] + cuts[:1])]
-    for i in set(cuts) | ({0, n - 1} if not closed else set()):  # every cut a plane through the lines: the section
-        # plane at the cut (square to the edge, through the deck's edge line), each line met where it crosses it
-        normal, origin = tangents[i], p[i]
+    foot_planes = {}  # at a foot the lines run on with the arch's curvature and are cut by the foot's plane,
+    # so deck and rail end flush on one straight line, the end section a sharp polygon (petras 2026-12-10)
+    for end in (0, n - 1):
+        if not closed and ends and path[end] in ends:
+            foot_planes[end] = ends[path[end]]
+    sigma = {c: np.array(s_[:n], dtype=float) for c in lines_}  # where every section meets every line (arc length)
+    for i in set(cuts) | set(foot_planes):  # every cut a plane through the lines: the section plane at the cut (square
+        # to the edge, through the deck's edge line), or the foot's plane, each line met where it crosses it
+        normal, origin = foot_planes.get(i, tangents[i]), p[i]
+        reach = 1.5 if i in foot_planes else 0.5
         for c, line in lines_.items():
-            a_, b_ = s_[i] - 0.5, s_[i] + 0.5
+            a_, b_ = s_[i] - reach, s_[i] + reach
             fa, fb = (line(a_) - origin) @ normal, (line(b_) - origin) @ normal
             if fa * fb > 0:
                 continue
@@ -578,7 +571,8 @@ def balustrades(mesh, block, chain, top, bottom, ends=None):
                     b_ = m_
                 else:
                     a_, fa = m_, fm
-            sections[i][c] = line(0.5 * (a_ + b_))
+            sigma[c][i] = 0.5 * (a_ + b_)
+            sections[i][c] = line(sigma[c][i])
     rails = []
     for a, b in spans:
         rings = [sections[i % n] for i in range(a, b + 1)]
@@ -595,7 +589,8 @@ def balustrades(mesh, block, chain, top, bottom, ends=None):
         rail.attributes["outline"] = [(r + k, r + (k + 1) % count) for r in (0, last) for k in range(count)]
         rail.attributes["outline"] += [(r * count + k, (r + 1) * count + k) for k in SHARP for r in range(len(rings) - 1)]
         rails.append(rail)
-    return rails, sections, cuts, turns, height
+    guide = {"lines": lines_, "sigma": sigma, "length": length if closed else None}
+    return rails, sections, cuts, turns, height, guide
 
 
 def grids(mesh, coarse, parent):
@@ -1152,16 +1147,44 @@ def rail_brep(name, splines, a, b):
     return s.solid()
 
 
-def arch_splines(sections, closed):
-    """One cubic spline per profile corner through the sections of a balustrade arch, a knot at every section (periodic
-    around an opening)."""
+class _Along:
+    """A handrail line as a function of the section index: the point where section x meets the line (its arc length
+    sigma, smooth and monotone between the sections), with its derivative, like a scipy spline (s(x), s(x, 1))."""
+
+    def __init__(self, line, x, sigma):
+        from scipy.interpolate import PchipInterpolator
+
+        self.line, self.sigma = line, PchipInterpolator(x, sigma)
+        self.x = x
+
+    def __call__(self, x, nu=0):
+        s = self.sigma(x)
+        return self.line(s) if nu == 0 else self.line(s, 1) * np.asarray(self.sigma(x, 1))[..., None]
+
+
+def arch_splines(sections, closed, guide=None):
+    """One curve per profile corner along a balustrade arch, as a function of the section index: the two inner corners
+    (the deck's edge) a cubic spline through the sections, a knot at every section (periodic around an opening); the
+    others the handrail's own continuous lines (`guide`), met by the sections where they cut them."""
     from scipy.interpolate import CubicSpline
 
     R = np.asarray(sections, dtype=float)
+    n = len(R)
     if closed:
         R = np.concatenate([R, R[:1]])
     x = np.arange(len(R), dtype=float)
-    return [CubicSpline(x, R[:, k], bc_type="periodic" if closed else "not-a-knot") for k in range(R.shape[1])]
+    result = [CubicSpline(x, R[:, k], bc_type="periodic" if closed else "not-a-knot") for k in range(R.shape[1])]
+    if guide:
+        for c, line in guide["lines"].items():
+            sig = guide["sigma"][c]
+            if closed:  # three turns, so that a rail across the start of the loop finds its line
+                L = guide["length"]
+                xs = np.arange(-n, 2 * n + 1, dtype=float)
+                sg = np.concatenate([sig - L, sig, sig + L, [sig[0] + 2 * L]])
+            else:
+                xs, sg = np.arange(n, dtype=float), sig
+            result[c] = _Along(line, xs, sg)
+    return result
 
 
 def breps(parts):
@@ -1215,7 +1238,7 @@ def bridge(lines, half=HALF, length=SEGMENT, rise=RISE, ladder=((0.0, STIFF),), 
             bow = max(bow, np.abs(u[0] * (p[:, 1] - p[0, 1]) - u[1] * (p[:, 0] - p[0, 0])).max())
     checks["bow"] = bow
     rows = block_grids(quads, block_of)
-    ends = {}  # every foot ends on a vertical plane through its straight line on the ground (inferred: the as-built
+    ends = {}  # every foot ends on a plane through its straight line on the ground, square to the leg (inferred: the as-built
     # feet stand on flat steel plates; petras 2026-12-10: foot ends straight): deck and rail end flush on it
     for name, grid in rows.items():
         for column, inner in ((0, 1), (-1, -2)):
@@ -1223,20 +1246,19 @@ def bridge(lines, half=HALF, length=SEGMENT, rise=RISE, ladder=((0.0, STIFF),), 
             if not all(v in ground for v in line):
                 continue
             a, b = np.array(mesh.vertex_coordinates(line[0])), np.array(mesh.vertex_coordinates(line[-1]))
-            n = np.cross(b - a, [0.0, 0.0, 1.0])
-            n /= np.linalg.norm(n)
             d = np.mean([np.array(mesh.vertex_coordinates(row[column])) - np.array(mesh.vertex_coordinates(row[inner])) for row in grid], axis=0)
-            if n @ d < 0:
-                n = -n
+            line_ = (b - a) / np.linalg.norm(b - a)
+            n = d - (d @ line_) * line_  # square to the leg, through the straight ground line (tilted with the leg)
+            n /= np.linalg.norm(n)
             for v in line:
                 for side in (top, bottom):
                     side[v] = side[v] - ((side[v] - a) @ n) / (d @ n) * d
                 ends[v] = n
     arches = []
     for chain in free_edges(mesh, ground):
-        rails, sections, cuts, turns, height = balustrades(mesh, block, chain, top, bottom, ends)
+        rails, sections, cuts, turns, height, guide = balustrades(mesh, block, chain, top, bottom, ends)
         closed = chain[0] == chain[-1]
-        arches.append({"chain": chain, "path": chain[:-1] if closed else chain, "rails": rails, "sections": sections, "cuts": cuts, "turns": turns, "height": height, "splines": arch_splines(sections, closed)})
+        arches.append({"chain": chain, "path": chain[:-1] if closed else chain, "rails": rails, "sections": sections, "cuts": cuts, "turns": turns, "height": height, "splines": arch_splines(sections, closed, guide)})
     return {
         "lines": lines, "skeleton": skeleton, "form": form, "force": force, "scale": scale, "factor": factor,
         "mesh": mesh, "ground": ground, "block": block, "spine": spine, "deck": blocks, "planes": planes,

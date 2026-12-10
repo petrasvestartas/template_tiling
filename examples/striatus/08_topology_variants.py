@@ -55,6 +55,27 @@ def tree():
     return lines
 
 
+def long_legs(lines, minimum):
+    """Every leg (a line ending in a leaf) lengthened along itself to at least `minimum`, so that it can ramp down
+    gently to its foot (petras 2026-12-10: never such short legs)."""
+    ends = [tuple(np.round(p[:2], 6)) for line in lines for p in (line.start, line.end)]
+    result = []
+    for line in lines:
+        a, b = np.array(line.start, dtype=float), np.array(line.end, dtype=float)
+        if ends.count(tuple(np.round(b[:2], 6))) == 1:
+            pass
+        elif ends.count(tuple(np.round(a[:2], 6))) == 1:
+            a, b = b, a
+        else:
+            result.append(line)
+            continue
+        length = np.linalg.norm(b - a)
+        if length < minimum:
+            b = a + (b - a) * minimum / length
+        result.append(Line(a.tolist(), b.tolist()))
+    return result
+
+
 def grow(lines, factor):
     return [Line([factor * x for x in line.start], [factor * x for x in line.end]) for line in lines]
 
@@ -72,6 +93,8 @@ graphs = {
     "comb": grow([Line([-6, 1, 0], [-2.5, 0, 0]), Line([-2.5, 0, 0], [2, 0, 0]), Line([2, 0, 0], [5.5, 2.5, 0]), Line([-2.5, 0, 0], [-4, -4.5, 0]), Line([2, 0, 0], [3.5, -5.5, 0])], 1.4),
     "chain": grow([Line([-5, 1, 0], [0, -0.5, 0]), Line([0, -0.5, 0], [4.5, 1.5, 0]), Line([-5, 1, 0], [-8, 4, 0]), Line([-5, 1, 0], [-7, -3.5, 0]), Line([0, -0.5, 0], [1, -5.5, 0]), Line([4.5, 1.5, 0], [7.5, 4, 0]), Line([4.5, 1.5, 0], [6.5, -2.5, 0])], 1.3),
 }
+
+graphs = {name: long_legs(graph, 6.0) for name, graph in graphs.items()}  # every leg at least 6 m long
 
 # 2. the layout rules of the slide (step 4)
 WALKWAY = 1.3  # half the walkway at the nodes, before scaling

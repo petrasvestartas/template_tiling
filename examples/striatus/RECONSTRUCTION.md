@@ -65,7 +65,7 @@ local file 14 is the paper's Fig. 18. This note uses the paper's numbers.
    it, which would put kinks into the free edges and so into the balustrades). The top and the bottom edge of every
    joint is then one parabola in its plane between its two ends (petras: few control points, arcs or parabolas): across
    a walkway from free edge to free edge, or a node spoke from the node to the free edge. Both blocks of a joint use
-   the same points. A foot ends on the vertical plane through its straight ground line, deck and balustrade flush.
+   the same points. A foot ends on the plane through its straight ground line, square to the leg, deck and balustrade flush.
 8. **Balustrade guide curves**: the free edges of the deck middle surface, from foot to foot, or a closed loop around
    an opening.
 9. **Balustrade sections**: one section at every vertex of the free edge, about 0.4 m apart (the as-built model also has
@@ -75,10 +75,12 @@ local file 14 is the paper's Fig. 18. This note uses the paper's numbers.
    below the deck's bottom edge.
 10. **Balustrade blocks** (petras 2026-12-10: "construct sections in relation to these continuous lines and then cut
     them"): the section frames come from one smooth curve fitted through the edge (a span every 5 m), not from
-    neighbouring points; near a foot they turn smoothly (smoothstep over 1.5 m) into the foot's plane. Every outer
+    neighbouring points. Every outer
     corner of the section is then one least-squares cubic B-spline along the whole arch (a span every 5 m), the inner
     two the deck's edge spline. A cut at the middle vertex of every deck block's run is the section plane there, each
-    line met where it crosses it; both neighbours share the cut.
+    line met where it crosses it; both neighbours share the cut, and each balustrade block's faces are the lines
+    themselves between its two cuts. At a foot the lines run on with the arch and are cut by the foot plane (through
+    the straight ground line, square to the leg), so the end section is the same sharp polygon, deck and rail flush.
 11. **NURBS solids** (laika_py, petras 2026-12-10: "all blocks must be breps", "contours nurbs, continuous"):
     - a deck block's top and bottom are two NURBS surfaces each, free edge to spine and spine to free edge, cubic
       through the block's 9 x 5 grid, meeting smoothly (C1) on the spine. On the joint columns the two halves keep
@@ -138,10 +140,11 @@ segments 2.6 m, a 3.5 m crown, a pull at the nodes that softens step by step unt
 step 7's. The crown is lowered (2.8, 2.2, 1.8 m) where the blocks would break: where a joint half bows more than 5 cm
 in plan (a steep, dished leg bends the joint plane's cut through the deck) or a balustrade turns more than 25 deg from
 one section to the next (petras 2026-12-10: "if vertical equilibrium is too big make it low height"). Chosen crowns:
-Y 2.2 m, X 2.2 m, star 1.8 m, H 3.5 m, ring 4 2.8 m, tree 2.2 m, comb 2.8 m, chain 3.5 m. All variants are valid
-closed solids, every joint one plane to 0.00 mm and within 5 cm of straight in plan, balustrades turning at most 24 deg
-between sections; the star, at the lowest crown of the ladder, still turns 32 deg in the tight bays between its six legs
-(unresolved: a six-way node leaves too little room between the legs at these walkway widths).
+Y 2.2 m, X 2.2 m, star 1.8 m, H 3.5 m, ring 4 2.8 m, tree 2.8 m, comb 2.8 m, chain 3.5 m. Every leg is at least 6 m long
+from its node (petras 2026-12-10: short legs cannot ramp). All variants are valid closed solids, every joint one plane to
+0.00 mm and within 5 cm of straight in plan, balustrades turning at most 17 deg between sections; the star, at the
+lowest crown of the ladder, still turns 32 deg in the tight bays between its six legs (unresolved: a six-way node leaves
+too little room between the legs at these walkway widths).
 
 | variant | nodes (valence) | free edges | deck + balustrade blocks | what changes |
 |---|---|---|---|---|
