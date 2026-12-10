@@ -217,6 +217,7 @@ def thrust(skeleton, lines, feet, half, rise, ladder=((0.0, STIFF),), rail=None,
     pattern = skeleton.pattern
     ends = [tuple(np.round(p[:2], 6)) for line in lines for p in (line.start, line.end)]
     nodes = [np.array(p) for p in set(ends) if ends.count(p) >= 3]
+    plan = edge  # kept under its own name: the loops below reuse `edge` for the edges of the form diagram
     for pull, stiff in ladder:
         form = FormDiagram.from_mesh(pattern)
         for vertex in form.vertices():
@@ -226,9 +227,9 @@ def thrust(skeleton, lines, feet, half, rise, ladder=((0.0, STIFF),), rail=None,
             if any(abs((xy - foot) @ d) < 0.05 and np.linalg.norm(xy - foot) < half + 0.15 for foot, d in feet):
                 form.vertex_attribute(vertex, "is_support", True)  # on the end edge of a leg, square to it
         form.update_boundaries()
-        if edge:  # the designed plan as the start of compas_tna (held exactly, alpha 100, the legs' cross edges would
+        if plan:  # the designed plan as the start of compas_tna (held exactly, alpha 100, the legs' cross edges would
             # need tension: alpha 95 lets the free edges move by up to about 0.15 m)
-            designed(form, edge)
+            designed(form, plan)
         else:
             relax(form, nodes, pull, stiff)
         for edge in form.edges():
@@ -529,7 +530,7 @@ def balustrades(mesh, block, chain, top, bottom, ends=None):
     length = s_[-1]
     if closed:  # periodic: three turns of the loop, fitted, the middle one used
         q3, s3 = np.concatenate([q[:-1]] * 3 + [q[:1]]), np.concatenate([s_[:-1] - length, s_[:-1], s_[:-1] + length, [2 * length]])
-        spans = max(1, int(round(3 * length / SPAN)))
+        spans = 3 * max(4, int(round(length / SPAN)))  # the same knots on every turn
         inner = np.linspace(s3[0], s3[-1], spans + 1)[1:-1]
         guide = make_lsq_spline(s3, q3, np.concatenate([[s3[0]] * 4, inner, [s3[-1]] * 4]), k=3)
     else:
@@ -580,6 +581,8 @@ def balustrades(mesh, block, chain, top, bottom, ends=None):
     if not closed:
         weights[[0, -1]] = 1e6
     lines_ = {c: make_lsq_spline(sq, Sq[:, c], knots, k=3, w=weights) for c in range(2, S.shape[1])}
+    if closed:  # one curve all round: the middle turn, met again after every turn of the loop
+        lines_ = {c: _Loop(line, length) for c, line in lines_.items()}
     for i in range(n):
         for c, line in lines_.items():
             sections[i][c] = line(s_[i])
@@ -643,6 +646,16 @@ def balustrades(mesh, block, chain, top, bottom, ends=None):
         rails.append(rail)
     guide = {"lines": lines_, "sigma": sigma, "length": length if closed else None}
     return rails, sections, cuts, turns, height, guide
+
+
+class _Loop:
+    """A closed guide line: the middle turn of a spline fitted over three turns of a loop, periodic in its arc length."""
+
+    def __init__(self, line, length):
+        self.line, self.length = line, length
+
+    def __call__(self, s, nu=0):
+        return self.line(np.mod(s, self.length), nu)
 
 
 def grids(mesh, coarse, parent):
@@ -725,6 +738,30 @@ def fitted(points, spans, keep=(), curve_too=False):
     return (out, curve, arc, at) if curve_too else out
 
 
+def fitted_loop(points, spans, keep=()):
+    """As `fitted`, for a closed loop (the first point repeated at the end): one cubic B-spline all round, fitted over
+    three turns of the loop with the middle one used, so that the loop has no seam and no corner anywhere."""
+    from scipy.interpolate import make_lsq_spline
+
+    points = np.asarray(points, dtype=float)
+    t = np.concatenate([[0.0], np.cumsum(np.linalg.norm(np.diff(points, axis=0), axis=1))])
+    length = t[-1]
+    t3 = np.concatenate([t[:-1] - length, t[:-1], t[:-1] + length, [2 * length]])
+    p3 = np.concatenate([points[:-1]] * 3 + [points[:1]])
+    spans = max(4, min((len(points) - 1) // 2, spans))
+    knots = np.concatenate([[t3[0]] * 4, np.linspace(t3[0], t3[-1], 3 * spans + 1)[1:-1], [t3[-1]] * 4])
+    spline = make_lsq_spline(t3, p3, knots, k=3)
+    dense = np.linspace(0, length, 2001)
+    curve = spline(dense)
+    curve -= np.outer(dense / length, curve[-1] - curve[0])  # closed exactly
+    arc = np.concatenate([[0.0], np.cumsum(np.linalg.norm(np.diff(curve, axis=0), axis=1))])
+    at = np.interp(t, dense, arc)
+    keep = sorted({0, len(points) - 1, *keep})
+    for a, b in zip(keep, keep[1:]):
+        at[a: b + 1] = np.linspace(at[a], at[b], b - a + 1)
+    return np.array([np.interp(at, arc, curve[:, k]) for k in range(3)]).T, curve, arc, at
+
+
 def respread(curve, arc, at, keep, moved):
     """Points along a dense curve (`arc` its arc length) at arc positions `at`, the indices in `moved` (index -> new arc
     position) moved and the others spread evenly by arc length between the kept ones again."""
@@ -768,12 +805,10 @@ def smooth(mesh, block, parent, ground, quads):
         closed = chain[0] == chain[-1]
         points = np.array([xyz[v] for v in chain])
         length = np.linalg.norm(np.diff(points, axis=0), axis=1).sum()
-        half = len(chain) // 2
-        parts = [chain[: half + 1], chain[half:]] if closed else [chain]  # a loop: fitted as two halves
-        for part in parts:
+        for part in [chain]:
             p = np.array([xyz[v] for v in part])
             keep = [i for i, w in enumerate(part) if w in joint_edges]
-            out, curve, arc, at = fitted(p, round(length / len(parts) / SPAN), keep, curve_too=True)
+            out, curve, arc, at = fitted_loop(p, round(length / SPAN), keep) if closed else fitted(p, round(length / SPAN), keep, curve_too=True)
             for v, q in zip(part, out):
                 xyz[v] = q
             edges_dense.append((part, curve, arc, at, keep))
